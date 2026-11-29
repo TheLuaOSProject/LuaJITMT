@@ -88,13 +88,13 @@ typedef unsigned int (WINAPI *WMM_TPFUNC)(unsigned int);
 
 /* Profiler state. */
 typedef struct ProfileState {
-  global_State *g;		/* VM state that started the profiler. */
+  uintptr_t lifecycle;		/* Owning VM and phase, published together. */
   global_State *poll_g;		/* VM whose JIT loops require owner polls. */
   luaJIT_profile_callback cb;	/* Profiler callback. */
   void *data;			/* Profiler callback data. */
   SBuf sb;			/* String buffer for stack dumps. */
   int interval;			/* Sample interval in milliseconds. */
-  uint32_t state;		/* Serialized lifecycle state. */
+  uint32_t changes;		/* Wake same-VM lifecycle waiters. */
   uint32_t callbacks;		/* Active callbacks using callback data. */
   uint32_t callback_tid;	/* OS thread currently in a callback. */
   TGState *callback_tg;		/* Exact TG currently invoking callback. */
@@ -133,22 +133,30 @@ static ProfileState profile_state;
 #define LJ_PROFILE_STARTING	1u
 #define LJ_PROFILE_ACTIVE	2u
 #define LJ_PROFILE_STOPPING	3u
+#define LJ_PROFILE_PHASE_MASK	((uintptr_t)3u)
 
-static LJ_AINLINE uint32_t profile_state_load_acq(ProfileState *ps)
+LJ_STATIC_ASSERT((GG_OFS(g) & LJ_PROFILE_PHASE_MASK) == 0);
+
+static LJ_AINLINE uintptr_t profile_state_word(global_State *g, uint32_t phase)
 {
-  return la_load32_acq(&ps->state);
+  return (uintptr_t)g | phase;
 }
 
-static LJ_AINLINE void profile_state_store_rel(ProfileState *ps, uint32_t state)
+static LJ_AINLINE global_State *profile_state_owner(uintptr_t word)
 {
-  la_store32_rel(&ps->state, state);
-  la_futex_wake(&ps->state, INT_MAX);
+  return (global_State *)(word & ~LJ_PROFILE_PHASE_MASK);
 }
 
-static LJ_AINLINE int profile_state_cas(ProfileState *ps, uint32_t *oldp,
-					uint32_t state)
+static LJ_AINLINE uintptr_t profile_state_load_acq(ProfileState *ps)
 {
-  return la_cas32(&ps->state, oldp, state, LA_ACQ_REL, LA_ACQ);
+  return la_loaduptr_acq(&ps->lifecycle);
+}
+
+static LJ_AINLINE void profile_state_store_rel(ProfileState *ps, uintptr_t word)
+{
+  la_storeuptr_rel(&ps->lifecycle, word);
+  (void)la_add32_acqrel(&ps->changes, 1);
+  la_futex_wake(&ps->changes, INT_MAX);
 }
 
 static uint32_t profile_futex_wait_l(lua_State *L, uint32_t *addr,
@@ -161,21 +169,21 @@ static uint32_t profile_futex_wait_l(lua_State *L, uint32_t *addr,
   return actions;
 }
 
-static void profile_state_wait_l(lua_State *L, ProfileState *ps, uint32_t state)
+static void profile_state_wait_l(lua_State *L, ProfileState *ps, uintptr_t word)
 {
-  uint32_t actions = profile_futex_wait_l(L, &ps->state, state);
-  if (actions)
-    lj_safepoint_checkstop(L, actions);
+  uint32_t changes = la_load32_acq(&ps->changes);
+  if (profile_state_load_acq(ps) == word) {
+    uint32_t actions = profile_futex_wait_l(L, &ps->changes, changes);
+    if (actions)
+      lj_safepoint_checkstop(L, actions);
+  }
 }
 
-static LJ_AINLINE global_State *profile_g_load_acq(ProfileState *ps)
+static LJ_AINLINE global_State *profile_active_owner(ProfileState *ps)
 {
-  return (global_State *)la_loadptr_acq((void *const *)&ps->g);
-}
-
-static LJ_AINLINE void profile_g_store_rel(ProfileState *ps, global_State *g)
-{
-  la_storeptr_rel((void **)&ps->g, g);
+  uintptr_t word = profile_state_load_acq(ps);
+  return (word & LJ_PROFILE_PHASE_MASK) == LJ_PROFILE_ACTIVE ?
+	 profile_state_owner(word) : NULL;
 }
 
 static LJ_AINLINE global_State *profile_poll_g_load_acq(ProfileState *ps)
@@ -198,8 +206,7 @@ int lj_profile_poll_required(global_State *g)
 
 static LJ_AINLINE int profile_state_active_g(ProfileState *ps, global_State *g)
 {
-  return profile_state_load_acq(ps) == LJ_PROFILE_ACTIVE &&
-	 profile_g_load_acq(ps) == g;
+  return profile_state_load_acq(ps) == profile_state_word(g, LJ_PROFILE_ACTIVE);
 }
 
 static void profile_callback_leave(ProfileState *ps);
@@ -563,9 +570,9 @@ int lj_profile_pending(lua_State *L)
 #if !LJ_THR_TG_SIGNAL_CACHE
 static void profile_trigger(ProfileState *ps)
 {
-  global_State *g = profile_g_load_acq(ps);
+  global_State *g = profile_active_owner(ps);
   int st;
-  if (!g || !profile_state_active_g(ps, g)) return;
+  if (!g) return;
 #if LJ_PROFILE_TGLOCAL
   {
     TGState *tg = lj_thr_get_tg();
@@ -1091,8 +1098,8 @@ PROFILE_SIGNAL_SCOPE void profile_signal(int sig)
   /* The handler publishes only atomics. profile_request is the final release
   ** edge; the owner VM's poll/request acquire check enters normal context,
   ** exchanges the request, and only there installs a dispatch overlay. */
-  g = profile_g_load_acq(ps);
-  if (g && profile_state_active_g(ps, g)) {
+  g = profile_active_owner(ps);
+  if (g) {
     if (!tg || tg->gl != g) {
       lua_State *cur;
       /* Independent main states can share a pthread. Stop drains this handler
@@ -1369,21 +1376,20 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
     }
   }
   for (;;) {
-    uint32_t state = profile_state_load_acq(ps);
-    global_State *owner = profile_g_load_acq(ps);
-    if (state == LJ_PROFILE_IDLE) {
-      uint32_t expect = LJ_PROFILE_IDLE;
-      if (profile_state_cas(ps, &expect, LJ_PROFILE_STARTING))
+    uintptr_t word = profile_state_load_acq(ps);
+    if (word == LJ_PROFILE_IDLE) {
+      if (la_casuptr(&ps->lifecycle, &word,
+		     profile_state_word(g, LJ_PROFILE_STARTING), LA_ACQ_REL, LA_ACQ))
 	break;
       continue;
     }
-    if (state == LJ_PROFILE_ACTIVE) {
-      if (owner != g)
-	return;  /* Profiler in use by another VM. */
+    if (profile_state_owner(word) != g)
+      return;  /* Another VM owns the timer, including during setup/drain. */
+    if ((word & LJ_PROFILE_PHASE_MASK) == LJ_PROFILE_ACTIVE) {
       luaJIT_profile_stop(L);
       continue;
     }
-    profile_state_wait_l(L, ps, state);
+    profile_state_wait_l(L, ps, word);
   }
 #if LJ_HASJIT
 #if LJ_THR_TG_SIGNAL_CACHE
@@ -1456,8 +1462,7 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 #else
   profile_timer_start(ps);
 #endif
-  profile_g_store_rel(ps, g);
-  profile_state_store_rel(ps, LJ_PROFILE_ACTIVE);
+  profile_state_store_rel(ps, profile_state_word(g, LJ_PROFILE_ACTIVE));
 }
 
 int lj_profile_active(lua_State *L)
@@ -1478,24 +1483,21 @@ uint32_t lj_profile_stop_hs(lua_State *L)
 #if LJ_PROFILE_SIGPROF
   /* A raw/foreign fork may bypass atfork. Repair its copied handler count
   ** before an inherited ACTIVE profiler can enter the drain path. */
-  if (profile_state_load_acq(ps) == LJ_PROFILE_IDLE)
+  if (profile_state_owner(profile_state_load_acq(ps)) != g)
     return 0;
   (void)profile_process_repair();
 #endif
   for (;;) {
-    uint32_t state = profile_state_load_acq(ps);
-    global_State *owner = profile_g_load_acq(ps);
-    if (state == LJ_PROFILE_IDLE)
+    uintptr_t word = profile_state_load_acq(ps);
+    if (profile_state_owner(word) != g)
       return 0;
-    if (state == LJ_PROFILE_ACTIVE) {
-      uint32_t expect = LJ_PROFILE_ACTIVE;
-      if (owner != g)
-	return 0;  /* Only stop profiler if started by this VM. */
-      if (profile_state_cas(ps, &expect, LJ_PROFILE_STOPPING))
+    if ((word & LJ_PROFILE_PHASE_MASK) == LJ_PROFILE_ACTIVE) {
+      if (la_casuptr(&ps->lifecycle, &word,
+		     profile_state_word(g, LJ_PROFILE_STOPPING), LA_ACQ_REL, LA_ACQ))
 	break;
       continue;
     }
-    profile_state_wait_l(L, ps, state);
+    profile_state_wait_l(L, ps, word);
   }
   actions = profile_timer_stop(ps, L);
 #if LJ_PROFILE_SIGPROF
@@ -1526,7 +1528,6 @@ uint32_t lj_profile_stop_hs(lua_State *L)
   profile_data_store_rel(ps, NULL);
   (void)profile_samples_xchg(ps, 0);
   profile_vmstate_store_rel(ps, 'N');
-  profile_g_store_rel(ps, NULL);
   profile_state_store_rel(ps, LJ_PROFILE_IDLE);
 #if LJ_HASJIT && LJ_THR_TG_SIGNAL_CACHE
   if (flush_errcode != 0)

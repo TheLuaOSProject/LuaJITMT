@@ -335,6 +335,11 @@ return function(add)
             "t-profile-independent-states.c", {
               cflags = flags, timeout = "20s"
             })
+          build.compile_and_run_c(t, t:tmp("lj_t-profile-independent-progress"),
+            "t-profile-independent-progress.c", {
+              cflags = flags, timeout = "20s",
+              libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=setitimer" }
+            })
           build.compile_and_run_c(t, t:tmp("lj_t-posix-signal-cell-reuse"),
             "t-posix-signal-cell-reuse.c", {
               cflags = flags,
