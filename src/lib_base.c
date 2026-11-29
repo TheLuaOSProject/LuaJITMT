@@ -704,6 +704,7 @@ LJLIB_CF(coroutine_isyieldable)
 
 LJLIB_CF(coroutine_create)
 {
+  lj_gc_check(L);
   if (!(L->base < L->top && tvisfunc(L->base)))
     lj_err_argt(L, 1, LUA_TFUNCTION);
   (void)lj_state_pushthread(L, funcV(L->base));

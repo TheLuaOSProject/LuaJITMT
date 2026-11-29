@@ -730,6 +730,21 @@ static void api_checkclaim(lua_State *L, LJStateClaim *claim)
     lj_err_callermsg(api_errstate(L), "thread busy");
 }
 
+/* Collect before sampling the constructor's environment, arguments or roots.
+** A finalizer can call Lua again or throw. Return any temporary claim on a
+** suspended target and run the collector on this caller's stack. */
+static void api_check_allocation(lua_State *L)
+{
+  if (LJ_UNLIKELY(lj_gc_should_step(G(L)))) {
+    LJStateClaim claim;
+    lua_State *errL;
+    api_checkclaim(L, &claim);
+    errL = api_errstate(L);
+    lj_state_dropclaim(&claim);
+    lj_gc_step_top(errL);
+  }
+}
+
 static void api_checkstack1_claimed(lua_State *L, lua_State *errL,
 				    LJStateClaim *claim)
 {
@@ -1821,6 +1836,7 @@ LUA_API void lua_pushlstring(lua_State *L, const char *str, size_t len)
   api_checkclaim(L, &preclaim);
   lj_state_dropclaim(&preclaim);
   errL = api_errstate(L);
+  lj_gc_check(errL);
   s = api_str_new_rooted(errL, str, len, &root);
   if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(&root);
@@ -1846,6 +1862,7 @@ LUA_API void lua_pushstring(lua_State *L, const char *str)
     api_checkclaim(L, &preclaim);
     lj_state_dropclaim(&preclaim);
     errL = api_errstate(L);
+    lj_gc_check(errL);
     s = api_str_newz_rooted(errL, str, &root);
   }
   if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
@@ -1880,6 +1897,7 @@ LUA_API const char *lua_pushvfstring(lua_State *L, const char *fmt,
   api_checkclaim(L, &preclaim);
   lj_state_dropclaim(&preclaim);
   errL = api_errstate(L);
+  lj_gc_check(errL);
   if (LJ_UNLIKELY(!lj_tg_root_anchor_reserve_nothrow(errL, L2TG(errL))))
     lj_err_mem(errL);
   s = lj_strfmt_vstr(errL, fmt, argp);
@@ -1920,6 +1938,7 @@ LUA_API void lua_pushcclosure(lua_State *L, lua_CFunction f, int n)
   TGState *construct_tg;
   uint32_t anchoridx;
   int nup = n;
+  api_check_allocation(L);
   api_checkclaim(L, &preclaim);
   lj_checkapi_slot(n);
   env = getcurrenv(L);
@@ -2238,6 +2257,7 @@ lua_State *lj_state_pushthread(lua_State *L, GCfunc *entry)
 
 LUA_API lua_State *lua_newthread(lua_State *L)
 {
+  api_check_allocation(L);
   return lj_state_pushthread(L, NULL);
 }
 
@@ -2249,6 +2269,7 @@ LUA_API void *lua_newuserdata(lua_State *L, size_t size)
   GCtab *env;
   GCudata *ud;
   LJUdataRoot root;
+  api_check_allocation(L);
   api_checkclaim(L, &preclaim);
   env = getcurrenv(L);
   errL = api_errstate(L);
