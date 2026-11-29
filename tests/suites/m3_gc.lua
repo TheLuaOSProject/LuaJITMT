@@ -313,6 +313,14 @@ return function(add)
       make_default(t, { jobs = false })
       compile_and_run_c(t, t:tmp("lj_t-gc-root-pending"),
                         "t-gc-root-pending.c")
+      if jit.os == "Linux" then
+        compile_and_run_c(t, t:tmp("lj_t-coroutine-entry-publication"),
+                          "t-coroutine-entry-publication.c", {
+          libs = { "-lm", "-ldl", os.getenv("PTHREAD") or "-pthread",
+                   "-Wl,--wrap=lj_gc_publishobj_header" },
+          timeout = "30s"
+        })
+      end
       print("M3 pending GC root publication test passed")
     end
   })

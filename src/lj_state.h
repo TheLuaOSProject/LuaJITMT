@@ -39,7 +39,8 @@ static LJ_AINLINE void lj_state_checkstack(lua_State *L, MSize need)
 LJ_FUNC lua_State *lj_state_new_withenv(lua_State *L, GCtab *env,
 					 uint32_t *anchoridx);
 LJ_FUNC lua_State *lj_state_new_withenv_envrooted(lua_State *L, GCtab *env,
-						 uint32_t anchoridx);
+						 uint32_t anchoridx, GCfunc *entry);
+LJ_FUNC lua_State *lj_state_pushthread(lua_State *L, GCfunc *entry);
 LJ_FUNC lua_State *lj_state_new(lua_State *L, uint32_t *anchoridx);
 LJ_FUNC void LJ_FASTCALL lj_state_free(global_State *g, lua_State *L);
 

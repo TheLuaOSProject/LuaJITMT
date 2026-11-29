@@ -2195,7 +2195,7 @@ LUA_API int lua_pushthread(lua_State *L)
   return ismain;
 }
 
-LUA_API lua_State *lua_newthread(lua_State *L)
+lua_State *lj_state_pushthread(lua_State *L, GCfunc *entry)
 {
   LJStateClaim preclaim, claim;
   ApiGCRoot root = { NULL, 0 };
@@ -2210,7 +2210,7 @@ LUA_API lua_State *lua_newthread(lua_State *L)
   anchoridx = api_envroot_claimed(errL, env, &preclaim, &root);
   lj_state_dropclaim(&preclaim);
   anchor_tg = root.tg;
-  L1 = lj_state_new_withenv_envrooted(errL, env, anchoridx);
+  L1 = lj_state_new_withenv_envrooted(errL, env, anchoridx, entry);
   if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
     lj_tg_root_anchor_pop(anchor_tg, anchoridx);
     lj_err_callermsg(errL, "thread busy");
@@ -2232,6 +2232,11 @@ LUA_API lua_State *lua_newthread(lua_State *L)
   lj_tg_root_anchor_pop(anchor_tg, anchoridx);
   lj_state_dropresumeclaim(&claim);
   return L1;
+}
+
+LUA_API lua_State *lua_newthread(lua_State *L)
+{
+  return lj_state_pushthread(L, NULL);
 }
 
 LUA_API void *lua_newuserdata(lua_State *L, size_t size)

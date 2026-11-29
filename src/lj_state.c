@@ -1467,7 +1467,8 @@ LUA_API void lua_close(lua_State *L)
 }
 
 static lua_State *state_new_withenv_at_anchor(lua_State *L, GCtab *env,
-					      TValue *anchor, uint32_t idx)
+					      TValue *anchor, uint32_t idx,
+					      GCfunc *entry)
 {
   global_State *g = G(L);
   TGState *tg = L2TG(L);
@@ -1510,6 +1511,12 @@ static lua_State *state_new_withenv_at_anchor(lua_State *L, GCtab *env,
     lj_tg_root_anchor_pop(tg, idx);
     lj_err_mem(L);
   }
+  /* A collector can claim this stack as soon as its header is ready. The
+  ** parent's Lua argument roots the entry function throughout construction. */
+  if (entry) {
+    setfuncV(L, L1->top, entry);
+    L1->top++;
+  }
   /* Publish the pending identity through a non-intrusive TG anchor. Scanners
   ** may observe the TValue while READY=0, but reject it without hiding older
   ** roots; the post-READY barrier repairs that exact observation. */
@@ -1520,6 +1527,8 @@ static lua_State *state_new_withenv_at_anchor(lua_State *L, GCtab *env,
   lj_gc_linkobj_new_after_main(g, obj2gco(L1));
   if (env)
     lj_gc_pubobjobj(L, L1, env);
+  if (entry)
+    lj_gc_pubobjobj(L, L1, entry);
   lj_assertL(iswhite(obj2gco(L1)), "new thread object is not white");
   return L1;
 }
@@ -1541,11 +1550,11 @@ lua_State *lj_state_new_withenv(lua_State *L, GCtab *env,
     lj_err_mem(L);
   lj_gc_pubroot(L, anchor);
   *anchoridx = idx;
-  return state_new_withenv_at_anchor(L, env, anchor, idx);
+  return state_new_withenv_at_anchor(L, env, anchor, idx, NULL);
 }
 
 lua_State *lj_state_new_withenv_envrooted(lua_State *L, GCtab *env,
-					  uint32_t anchoridx)
+					  uint32_t anchoridx, GCfunc *entry)
 {
   TGState *tg = L2TG(L);
   TValue snap;
@@ -1556,7 +1565,7 @@ lua_State *lj_state_new_withenv_envrooted(lua_State *L, GCtab *env,
   lj_tv_load_acq(&snap, anchor);
   lj_assertL((env && tvistab(&snap) && tabV(&snap) == env) ||
 	     (!env && tvisnil(&snap)), "wrong new-thread environment root");
-  return state_new_withenv_at_anchor(L, env, anchor, anchoridx);
+  return state_new_withenv_at_anchor(L, env, anchor, anchoridx, entry);
 }
 
 lua_State *lj_state_new(lua_State *L, uint32_t *anchoridx)
