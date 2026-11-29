@@ -18,6 +18,7 @@ local M8_C_FIXTURES = {
   "t-m8-ffi-weak-newindex",
   "t-m8-close-finalizers",
   "t-m8-close-moved-state",
+  "t-m8-joined-api",
   "t-m8-close-actor-handoff",
   "t-m8-finalizer-state"
 }
@@ -151,15 +152,15 @@ return function(add)
 
   add({
     name = "m8_close_moved_state",
-    description = "raw-NULL moved lua_close finalizer table stores",
+    description = "public APIs and finalizer delivery after OS-thread handoff",
     run = function(t)
       t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
-      build.run_c_fixtures(t, { "t-m8-close-moved-state" }, {
+      build.run_c_fixtures(t, { "t-m8-close-moved-state", "t-m8-joined-api" }, {
         output_suffix = "_m8",
         cflags = gc2_test_cflags,
         timeout = "20s"
       })
-      print("M8 raw-NULL moved-state close finalizer stores passed")
+      print("M8 moved-state public calls and close finalizers passed")
     end
   })
 

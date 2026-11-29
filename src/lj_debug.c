@@ -565,7 +565,7 @@ LUA_API const char *lua_getlocal(lua_State *L, const lua_Debug *ar, int n)
 {
   LJStateClaim claim;
   const char *name = NULL;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(debug_errstate(L), "thread busy");
   if (ar) {
     TValue *o = debug_localname(L, ar, &name, (BCReg)n);
@@ -601,7 +601,7 @@ LUA_API const char *lua_setlocal(lua_State *L, const lua_Debug *ar, int n)
   const char *name = NULL;
   TValue *o;
   int pubuv = 0;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(debug_errstate(L), "thread busy");
   o = debug_localname(L, ar, &name, (BCReg)n);
   if (name) {
@@ -860,7 +860,7 @@ LUA_API int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar)
   const char *p;
   int errcode;
   int opt_f = 0, opt_L = 0;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(debug_errstate(L), "thread busy");
   for (p = what + (*what == '>'); *p; p++) {
     opt_f |= *p == 'f';
@@ -902,7 +902,7 @@ LUA_API int lua_getstack(lua_State *L, int level, lua_Debug *ar)
 {
   LJStateClaim claim;
   int ok;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(debug_errstate(L), "thread busy");
   ok = lj_debug_getstack_claimed(L, level, (lj_Debug *)ar);
   lj_state_dropclaim(&claim);
@@ -1029,7 +1029,7 @@ LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
   for (;;) {
     LJStateClaim claim;
     GCfunc *fn;
-    if (L != L1 && !lj_state_tryclaim(L1, lj_thr_current_id(G(L)), &claim))
+    if (L != L1 && !lj_state_tryclaim(L1, lj_thr_api_id(G(L)), &claim))
       lj_err_callermsg(L, "thread busy");
     if (!lj_debug_getstack_claimed(L1, level++, &ar)) {
       if (L != L1) lj_state_dropclaim(&claim);

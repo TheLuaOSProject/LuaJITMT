@@ -90,7 +90,7 @@ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
   TGState *load_tg;
   uint32_t anchor_base;
   int status;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(load_errstate(L), "thread busy");
   load_tg = L2TG(L);
   anchor_base = lj_tg_root_anchor_top_acq(load_tg);
@@ -127,7 +127,7 @@ typedef struct FileReaderCtx {
 static void load_pop1_claimed(lua_State *L)
 {
   LJStateClaim claim;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(load_errstate(L), "thread busy");
   if (!(L->top > L->base)) {
     lj_state_dropresumeclaim(&claim);
@@ -141,7 +141,7 @@ static void load_pop1_claimed(lua_State *L)
 static void load_remove_chunkname_claimed(lua_State *L)
 {
   LJStateClaim claim;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(load_errstate(L), "thread busy");
   if (!(L->top - L->base >= 2)) {
     lj_state_dropresumeclaim(&claim);
@@ -331,7 +331,7 @@ LUA_API int lua_dump(lua_State *L, lua_Writer writer, void *data)
   cTValue *o;
   uint32_t flags = LJ_FR2*BCDUMP_F_FR2;  /* Default mode for lua_dump(). */
   int status = 1;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(load_errstate(L), "thread busy");
   if (!(L->top > L->base)) {
     lj_state_dropresumeclaim(&claim);

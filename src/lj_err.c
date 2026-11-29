@@ -1879,7 +1879,7 @@ LUALIB_API void luaL_where(lua_State *L, int level)
   char loc[LUA_IDSIZE];
   int line;
   int have_loc;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(err_errstate(L), "thread busy");
   have_loc = lj_debug_getloc_claimed(L, level, loc, &line);
   lj_state_dropresumeclaim(&claim);

@@ -648,7 +648,7 @@ static int api_tolstring_claimed(lua_State *L, int idx, ApiStringView *view)
       (void)api_gcroot_push_reserved(errL, &strtv, &root);
     }
 
-    if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim)) {
+    if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim)) {
       api_gcroot_release(&root);
       lj_err_callermsg(api_errstate(L), "thread busy");
     }
@@ -719,13 +719,14 @@ static GCtab *getcurrenv(lua_State *L)
 
 static lua_State *api_errstate(lua_State *L)
 {
-  lua_State *cur = lj_tg_cur_L(G(L));
+  TGState *tg = lj_thr_api_tg(G(L));
+  lua_State *cur = tg ? lj_tg_load_cur_L(tg) : lj_tg_cur_L(G(L));
   return cur && G(cur) == G(L) ? cur : L;
 }
 
 static void api_checkclaim(lua_State *L, LJStateClaim *claim)
 {
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
 }
 
@@ -882,7 +883,7 @@ static void api_resumeclaim_prepare(lua_State *L, lua_State *errL,
 				    ApiResumeError *error)
 {
   api_resume_error_reserve(L, errL, error);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), claim))
     lj_err_callermsg(errL, "thread busy");
   if (claim->release)
     api_resume_error_activate(error);
@@ -1001,7 +1002,7 @@ static int api_vm_call_prepared_claimed(lua_State *L, TValue *base, int nres1,
 LUA_API int lua_status(lua_State *L)
 {
   LJStateClaim claim;
-  uint32_t tid = lj_thr_current_id(G(L));
+  uint32_t tid = lj_thr_api_id(G(L));
   int status;
   if (!lj_state_tryclaim(L, tid, &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
@@ -1013,7 +1014,7 @@ LUA_API int lua_status(lua_State *L)
 LUA_API int lua_checkstack(lua_State *L, int size)
 {
   LJStateClaim claim;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   if (size > LUAI_MAXCSTACK || (L->top - L->base + size) > LUAI_MAXCSTACK) {
     lj_state_dropresumeclaim(&claim);
@@ -1045,7 +1046,7 @@ LUA_API void lua_xmove(lua_State *L, lua_State *to, int n)
   lua_State *errL;
   if (L == to) return;
   lj_checkapi(G(L) == G(to), "move across global states");
-  tid = lj_thr_current_id(G(L));
+  tid = lj_thr_api_id(G(L));
   errL = api_errstate(L);
   if (!lj_state_tryclaim(to, tid, &toclaim))
     lj_err_callermsg(errL, "thread busy");
@@ -1089,7 +1090,7 @@ LUA_API int lua_gettop(lua_State *L)
 {
   LJStateClaim claim;
   int top;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   top = (int)(L->top - L->base);
   lj_state_dropclaim(&claim);
@@ -1100,7 +1101,7 @@ LUA_API void lua_settop(lua_State *L, int idx)
 {
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   if (idx >= 0) {
     lj_checkapi(idx <= tvref(L->maxstack) - L->base, "bad stack slot %d", idx);
@@ -1131,7 +1132,7 @@ LUA_API void lua_remove(lua_State *L, int idx)
 {
   LJStateClaim claim;
   TValue *p;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   p = index2adr_stack(L, idx);
   while (++p < L->top) copyTV(L, p-1, p);
@@ -1144,7 +1145,7 @@ LUA_API void lua_insert(lua_State *L, int idx)
 {
   LJStateClaim claim;
   TValue *q, *p;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   p = index2adr_stack(L, idx);
   for (q = L->top; q > p; q--) copyTV(L, q, q-1);
@@ -1191,7 +1192,7 @@ static void copy_slot(lua_State *L, TValue *f, int idx)
 LUA_API void lua_replace(lua_State *L, int idx)
 {
   LJStateClaim claim;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   lj_checkapi_slot(1);
   copy_slot(L, L->top - 1, idx);
@@ -1203,7 +1204,7 @@ LUA_API void lua_copy(lua_State *L, int fromidx, int toidx)
 {
   LJStateClaim claim;
   TValue snap;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   copy_slot(L, index2adr_read(L, fromidx, &snap), toidx);
   lj_state_dropclaim(&claim);
@@ -1217,7 +1218,7 @@ LUA_API void lua_pushvalue(lua_State *L, int idx)
     ApiStringRead read;
     TValue snap;
     TValue *o;
-    if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+    if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
       lj_err_callermsg(errL, "thread busy");
     api_checkstack1_claimed(L, errL, &claim);
     o = api_string_read_claimed(L, idx, &snap, &read);
@@ -1677,7 +1678,7 @@ LUA_API size_t lua_objlen(lua_State *L, int idx)
   TValue *o;
   ptrdiff_t rootoffs;
   size_t len;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   o = api_stackroot_push_index(L, idx);
@@ -1766,7 +1767,7 @@ LUA_API void lua_pushnil(lua_State *L)
 {
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   setnilV(L->top);
@@ -1779,7 +1780,7 @@ LUA_API void lua_pushnumber(lua_State *L, lua_Number n)
 {
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   setnumV(L->top, n);
@@ -1794,7 +1795,7 @@ LUA_API void lua_pushinteger(lua_State *L, lua_Integer n)
 {
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   setintptrV(L->top, n);
@@ -1821,7 +1822,7 @@ LUA_API void lua_pushlstring(lua_State *L, const char *str, size_t len)
   lj_state_dropclaim(&preclaim);
   errL = api_errstate(L);
   s = api_str_new_rooted(errL, str, len, &root);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(&root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -1847,7 +1848,7 @@ LUA_API void lua_pushstring(lua_State *L, const char *str)
     errL = api_errstate(L);
     s = api_str_newz_rooted(errL, str, &root);
   }
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(&root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -1884,7 +1885,7 @@ LUA_API const char *lua_pushvfstring(lua_State *L, const char *fmt,
   s = lj_strfmt_vstr(errL, fmt, argp);
   setstrV(errL, &strtv, s);
   (void)api_gcroot_push_reserved(errL, &strtv, &root);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(&root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -1930,7 +1931,7 @@ LUA_API void lua_pushcclosure(lua_State *L, lua_CFunction f, int n)
   construct_tg = root.tg;
   fn = lj_func_newC_envrooted(errL, (MSize)n, env, anchoridx);
   fn->c.f = f;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     lj_tg_root_anchor_pop(construct_tg, anchoridx);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -1954,7 +1955,7 @@ LUA_API void lua_pushboolean(lua_State *L, int b)
 {
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   setboolV(L->top, (b != 0));
@@ -1973,7 +1974,7 @@ LUA_API void lua_pushlightuserdata(lua_State *L, void *p)
 #if LJ_64
   p = lj_lightud_intern(errL, p);
 #endif
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   setrawlightudV(L->top, p);
@@ -1995,8 +1996,9 @@ LUA_API void lua_createtable(lua_State *L, int narray, int nrec)
   ** explicit root cleanup around its protected grow. */
   api_checkstack1_preclaimed(L, errL, &preclaim);
   lj_state_dropclaim(&preclaim);
+  lj_gc_check(errL);
   t = lj_tab_new_ah_rooted(errL, (uint32_t)narray, (uint32_t)nrec, &root);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     lj_tab_root_release(&root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -2058,7 +2060,7 @@ static void api_newmetatable_push(lua_State *errL, ApiNewMetatableCtx *ctx,
   TValue out;
   TValue *slot;
   lua_State *L = ctx->target;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -2184,7 +2186,7 @@ LUA_API int lua_pushthread(lua_State *L)
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
   int ismain;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   setthreadV(L, L->top, L);
@@ -2211,7 +2213,7 @@ lua_State *lj_state_pushthread(lua_State *L, GCfunc *entry)
   lj_state_dropclaim(&preclaim);
   anchor_tg = root.tg;
   L1 = lj_state_new_withenv_envrooted(errL, env, anchoridx, entry);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     lj_tg_root_anchor_pop(anchor_tg, anchoridx);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -2259,7 +2261,7 @@ LUA_API void *lua_newuserdata(lua_State *L, size_t size)
   root.idx = envroot.idx;
   lj_state_dropclaim(&preclaim);
   ud = lj_udata_newrooted_envrooted(errL, (MSize)size, env, &root);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     lj_udata_root_release(&root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -2503,7 +2505,7 @@ LUA_API void lua_rawgeti(lua_State *L, int idx, int n)
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
   TValue *troot;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   /* Resolve idx before extending top. Parent/output aliasing is supported, so
@@ -2634,7 +2636,7 @@ LUALIB_API int luaL_getmetafield(lua_State *L, int idx, const char *field)
   errL = api_errstate(L);
   (void)api_str_newz_rooted(errL, field, &root);
   api_resume_error_reserve(L, errL, &error);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(&root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -2690,7 +2692,7 @@ LUA_API void lua_getfenv(lua_State *L, int idx)
   lua_State *errL = api_errstate(L);
   TValue snap;
   cTValue *o;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   api_checkstack1_claimed(L, errL, &claim);
   o = index2adr_check_read(L, idx, &snap);
@@ -2702,7 +2704,7 @@ LUA_API void lua_getfenv(lua_State *L, int idx)
     LJStateClaim thclaim;
     lua_State *L1 = threadV(o);
     GCtab *env;
-    if (!lj_state_tryclaim(L1, lj_thr_current_id(G(L)), &thclaim)) {
+    if (!lj_state_tryclaim(L1, lj_thr_api_id(G(L)), &thclaim)) {
       lj_state_dropresumeclaim(&claim);
       lj_err_callermsg(errL, "thread busy");
     }
@@ -2725,7 +2727,7 @@ LUA_API int lua_next(lua_State *L, int idx)
   TValue *troot = NULL, *key;
   ptrdiff_t keyofs;
   int more;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   lj_checkapi_slot(1);
   api_checkstack1_claimed(L, errL, &claim);
@@ -2878,7 +2880,7 @@ static const char *api_accessupvalue(lua_State *L, int idx, int n, int store)
   lua_State *errL = api_errstate(L);
   const char *name = NULL;
   int flushed = 0;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   if (store)
     lj_checkapi_slot(1);
@@ -2992,7 +2994,7 @@ LUA_API void lua_upvaluejoin(lua_State *L, int idx1, int n1, int idx2, int n2)
   LJStateClaim claim;
   lua_State *errL = api_errstate(L);
   int flushed = 0;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   for (;;) {
     int status = api_upvaluejoin_try(L, idx1, (uint32_t)n1 - 1u,
@@ -3044,7 +3046,7 @@ LUALIB_API void *luaL_testudata(lua_State *L, int idx, const char *tname)
   }
   setnilV(&nilv);
   (void)api_gcroot_push_reserved(errL, &nilv, &mtroot);
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(&mtroot);
     api_gcroot_release(&regroot);
     api_gcroot_release(&root);
@@ -3233,7 +3235,7 @@ LUA_API void lua_rawset(lua_State *L, int idx)
   GCtab *t;
   TValue *dst, *key, *val;
   ptrdiff_t trootofs, keyofs, valofs;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   lj_checkapi_slot(2);
   api_checkstack1_claimed(L, errL, &claim);
@@ -3288,7 +3290,7 @@ LUA_API void lua_rawseti(lua_State *L, int idx, int n)
   TValue *dst, *src;
   TValue key;
   ptrdiff_t trootofs, srcofs;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   lj_checkapi_slot(1);
   api_checkstack1_claimed(L, errL, &claim);
@@ -3333,7 +3335,7 @@ LUA_API int lua_setmetatable(lua_State *L, int idx)
   GCtab *mt;
   TValue snap;
   cTValue *o;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   o = index2adr_check_read(L, idx, &snap);
   lj_checkapi_slot(1);
@@ -3399,7 +3401,7 @@ LUA_API int lua_setfenv(lua_State *L, int idx)
   TValue snap;
   cTValue *o;
   GCtab *t;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(errL, "thread busy");
   o = index2adr_check_read(L, idx, &snap);
   lj_checkapi_slot(1);
@@ -3418,7 +3420,7 @@ LUA_API int lua_setfenv(lua_State *L, int idx)
     lua_State *L1 = threadV(o);
     LJStateClaim thclaim;
     api_trace_flush_mutation_claimed(L, errL, &claim);
-    if (!lj_state_tryclaim(L1, lj_thr_current_id(G(L)), &thclaim)) {
+    if (!lj_state_tryclaim(L1, lj_thr_api_id(G(L)), &thclaim)) {
       lj_state_dropresumeclaim(&claim);
       lj_err_callermsg(errL, "thread busy");
     }
@@ -3460,7 +3462,7 @@ LUA_API void lua_call(lua_State *L, int nargs, int nresults)
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
   lj_checkapi_slot(nargs+1);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   if (claim.release) {
     global_State *g = G(L);
@@ -3488,7 +3490,7 @@ LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
   lj_checkapi_slot(nargs+1);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(g), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(g), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   if (errfunc == 0) {
     ef = 0;
@@ -3541,7 +3543,7 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
   int status;
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(g), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(g), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   status = lj_vm_cpcall(L, func, ud, cpcall);
   if (status) hook_restore(g, oldh);
@@ -3563,7 +3565,7 @@ LUALIB_API int luaL_callmeta(lua_State *L, int idx, const char *field)
   errL = api_errstate(L);
   (void)api_str_newz_rooted(errL, field, &root);
   api_resume_error_reserve(L, errL, &error);
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim)) {
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim)) {
     api_gcroot_release(&root);
     lj_err_callermsg(errL, "thread busy");
   }
@@ -3601,7 +3603,7 @@ LUA_API int lua_isyieldable(lua_State *L)
 {
   LJStateClaim claim;
   int ok;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   ok = cframe_canyield(L->cframe);
   lj_state_dropclaim(&claim);
@@ -3663,7 +3665,7 @@ LUA_API int lua_resume(lua_State *L, int nargs)
 {
   LJStateClaim claim;
   int status;
-  if (!lj_state_resumeclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
   if (L->cframe == NULL && L->status <= LUA_YIELD) {
     status = lj_vm_resume_unwind(L,
@@ -3755,8 +3757,10 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
 {
   global_State *g = G(L);
   int res = 0;
-  if (what == LUA_GCCOLLECT || what == LUA_GCSTEP)
+  if (what == LUA_GCCOLLECT || what == LUA_GCSTEP) {
+    (void)lj_thr_api_tg(g);
     lj_gc2_clear_unused_call_slots(L);
+  }
   switch (what) {
   case LUA_GCSTOP:
     api_gc_setlogical(g, LJ_MAX_MEM, 1);

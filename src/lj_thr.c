@@ -1378,7 +1378,7 @@ static int lj_thr_tg_unowned_bind_admissible(TGState *tg)
   LJTGRegistryBodySnap body;
   LJTGSlotSnap snap;
   /* Actor zero on a LIVE TG is an explicit quiescent handoff. Generic TLS or
-  ** lifecycle binding must not consume it: only the paired main-state close
+  ** lifecycle binding must not consume it: only the paired main-state
   ** transaction may migrate both TG and lua_State authority. The generic CAS
   ** remains available while the body is still private, or while its stable
   ** registry incarnation is visibly ATTACHING. A shadow-publication failure
@@ -1657,7 +1657,7 @@ TGState *lj_thr_get_tg_fallback(global_State *g)
   return tg && lj_tg_actor_acq(tg) == actor ? tg : NULL;
 }
 
-int lj_thr_main_close_claim(lua_State *L)
+static int thr_main_claim(lua_State *L, int closing)
 {
   global_State *g;
   TGState *tg;
@@ -1675,13 +1675,13 @@ int lj_thr_main_close_claim(lua_State *L)
   if (old_actor == 0)
     return 0;
 #if LJ_HASJIT
-  /* This preflight is deliberately before the same-owner fast return. A
-  ** callback may call lua_close() with an otherwise exact actor/state tuple;
-  ** neither its lifecycle reservation nor rooted session may be discarded by
-  ** that shortcut. Detach readiness requires every slot FREE/readers-zero. */
-  if (jit_owner_word_acq(g) != jit_owner_pack(0, 0) ||
-      !lj_jit_event_sessions_detach_ready(tg))
+  /* Even the owning actor cannot close from inside a JIT event. Ordinary
+  ** API calls made by the callback keep their existing actor and session. */
+  if (closing && (jit_owner_word_acq(g) != jit_owner_pack(0, 0) ||
+		  !lj_jit_event_sessions_detach_ready(tg)))
     return 0;
+#else
+  UNUSED(closing);
 #endif
   desired = lj_state_owner_pack(tid, actor);
   if (lj_tg_actor_acq(tg) == actor && owner == desired &&
@@ -1695,21 +1695,26 @@ int lj_thr_main_close_claim(lua_State *L)
   ** Raw-NULL TLS alone is never migration authority. A live-yet-quiescent
   ** creator still needs an explicit/public handoff; arbitrary close-vs-free
   ** lifetime races remain outside this carrier arbitration. */
-  if ((prior_actor != 0 &&
-       (prior_actor != old_actor || !thr_main_actor_exited(g, prior_actor))) ||
-      L->cframe != NULL ||
-      lj_tg_in_native_acq(tg) != 0 || lj_tg_tab_read_depth_acq(tg) != 0 ||
-      lj_tg_strtab_active_depth_acq(tg) != 0 ||
-      lj_tg_strq_active_depth_acq(tg) != 0 ||
-      lj_tg_lexstate_acq(tg) != NULL || lj_tg_jit_active_acq(tg) ||
-      lj_gc2_rootdesc_snapshot(&tg->root_desc, NULL) !=
-	LJ_GC2_ROOTDESC_SNAPSHOT_IDLE)
+  if (prior_actor != 0 &&
+      (prior_actor != old_actor || !thr_main_actor_exited(g, prior_actor)))
     return 0;
   tg_expect = prior_actor;
   if (!lj_tg_actor_cas(tg, &tg_expect, actor))
     return 0;
+  /* Reserve the physical TG before inspecting the old stack. Another
+  ** successful successor can immediately enter Lua and change its cframe. */
   expect = owner;
-  if (!lj_state_owner_word_cas(L, &expect, desired)) {
+  if (L->cframe != NULL ||
+      lj_tg_in_native_acq(tg) != 0 || lj_tg_tab_read_depth_acq(tg) != 0 ||
+      lj_tg_strtab_active_depth_acq(tg) != 0 ||
+      lj_tg_strq_active_depth_acq(tg) != 0 ||
+      lj_tg_lexstate_acq(tg) != NULL || lj_tg_jit_active_acq(tg) ||
+#if LJ_HASJIT
+      !lj_jit_event_sessions_detach_ready(tg) ||
+#endif
+      lj_gc2_rootdesc_snapshot(&tg->root_desc, NULL) !=
+	LJ_GC2_ROOTDESC_SNAPSHOT_IDLE ||
+      !lj_state_owner_word_cas(L, &expect, desired)) {
     tg_expect = actor;
     if (!lj_tg_actor_cas(tg, &tg_expect, prior_actor))
       abort();
@@ -1723,6 +1728,25 @@ int lj_thr_main_close_claim(lua_State *L)
       lj_tg_actor_acq(tg) != actor)
     abort();
   return 1;
+}
+
+int lj_thr_main_close_claim(lua_State *L)
+{
+  return thr_main_claim(L, 1);
+}
+
+TGState *lj_thr_api_tg(global_State *g)
+{
+  TGState *tg = lj_thr_get_tg_fallback(g);
+  if (LJ_UNLIKELY(!tg) && thr_main_claim(mainthread_acq(g), 0))
+    tg = g->main_tg;
+  return tg;
+}
+
+uint32_t lj_thr_api_id(global_State *g)
+{
+  TGState *tg = lj_thr_api_tg(g);
+  return tg ? lj_tg_tid_acq(tg) : 0;
 }
 
 static void state_gcscan_wait_no_l(void)

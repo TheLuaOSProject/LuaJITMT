@@ -200,6 +200,7 @@ static void check_close(int late, enum CloseRoute route)
 #if LJ_TARGET_LINUX
   if (late) {
     while (!la_load32_acq(&ctx.in_destructor)) sched_yield();
+    assert(lj_thr_api_tg(G(ctx.L)) == NULL);
     lua_close(ctx.L);  /* The creator can still execute Lua API calls. */
     assert(finalizer_calls == 0);
     la_store32_rel(&ctx.may_return, 1);

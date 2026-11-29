@@ -355,8 +355,8 @@ LJ_FUNC uintptr_t lj_thr_tg_signal_test_last_destructor_word(void);
 #endif
 LJ_FUNC void lj_thr_set_tg(TGState *tg);
 LJ_FUNC TGState *lj_thr_get_tg(void);
-/* Consume actor zero only for a private/ATTACHING TG. LIVE zero is paired
-** handoff authority and may be consumed only by lj_thr_main_close_claim(). */
+/* Consume actor zero only for a private/ATTACHING TG. A LIVE main TG also
+** needs the paired Lua state claim when an embedding entry adopts it. */
 LJ_FUNC int lj_thr_tg_bind_current(TGState *tg);
 LJ_FUNC int lj_thr_tg_retire_current(TGState *tg);
 /* Explicit quiescent raw-carrier handoff. This is not a general live-TG
@@ -384,11 +384,12 @@ LJ_FUNC void lj_thr_main_task_bind(global_State *g);
 #else
 #define lj_thr_main_task_bind(g) ((void)(g))
 #endif
-/* Main-state close arbitration accepts the owning actor, an explicit actor-0
-** handoff, or (on Linux) a quiescent actor proven dead by its state-local
-** kernel task-lifetime witness. Stock live-yet-quiescent cross-thread close
-** still lacks a public remotely invalidatable carrier/handoff and remains a
-** b1.2.1 compatibility blocker; macOS/Windows exited actors fail closed too. */
+/* Public embedding entries can adopt an explicitly handed-off main TG or a
+** quiescent main TG whose Linux task can no longer execute userspace.
+** Low-level ownership checks and signal handlers only look up an existing
+** actor. The successor keeps any raw TLS binding to an independent heap. */
+LJ_FUNC TGState *lj_thr_api_tg(global_State *g);
+LJ_FUNC uint32_t lj_thr_api_id(global_State *g);
 LJ_FUNC int lj_thr_main_close_claim(lua_State *L);
 #ifdef LJ_TAB_TEST_HELPERS
 typedef void (*LJThreadingEnteringHook)(global_State *g);

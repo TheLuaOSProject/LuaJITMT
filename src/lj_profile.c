@@ -1349,6 +1349,7 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 #if LJ_HASJIT
   int prof_mode = 0;
 #endif
+  (void)lj_thr_api_tg(g);
   while (*mode) {
     int m = *mode++;
     switch (m) {
@@ -1537,8 +1538,11 @@ uint32_t lj_profile_stop_hs(lua_State *L)
 /* Stop profiling. */
 LUA_API void luaJIT_profile_stop(lua_State *L)
 {
-  int had_stopreq = lj_safepoint_had_stopreq(L);
-  uint32_t actions = lj_profile_stop_hs(L);
+  int had_stopreq;
+  uint32_t actions;
+  (void)lj_thr_api_tg(G(L));
+  had_stopreq = lj_safepoint_had_stopreq(L);
+  actions = lj_profile_stop_hs(L);
   lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
 }
 
@@ -1570,7 +1574,7 @@ LUA_API const char *luaJIT_profile_dumpstack(lua_State *L, const char *fmt,
   SBuf *sb = &ps->sb;
   ProfileDumpstackCtx ctx;
   int errcode;
-  if (!lj_state_tryclaim(L, lj_thr_current_id(G(L)), &claim))
+  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(profile_errstate(L), "thread busy");
   ctx.sb = sb;
   ctx.fmt = fmt;

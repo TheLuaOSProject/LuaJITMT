@@ -315,7 +315,7 @@ static void test_same_actor_nested_universe(lua_State *outer)
   assert(lj_thr_get_tg() == raw);
   assert(lj_tg_actor_acq(inner_tg) == 0);
   /* A generic raw/exact binder must not split the handed-off TG from the still
-  ** actor-tagged main state. Only the explicit paired close claim may consume
+  ** actor-tagged main state. Only a paired main-state claim may consume
   ** actor zero and retag both authorities as one transaction. */
   assert(!lj_thr_tg_bind_current(inner_tg));
   assert(lj_tg_actor_acq(inner_tg) == 0);
