@@ -354,6 +354,15 @@ LJ_FUNC int lj_gc2_sweep_needs_restore(global_State *g);
 LJ_FUNC int lj_gc2_sweep_pending(global_State *g);
 LJ_FUNC uint32_t lj_gc2_handshake(global_State *g, uint32_t actions);
 LJ_FUNC uint64_t lj_gc2_retire_epoch(global_State *g);
+/* A protected VM entry on an independent heap can borrow its own directory
+** without replacing an outer native reader's lifetime proof. */
+typedef struct LJGC2ReadDomain {
+  global_State *g;
+  struct LJGC2ReadDomain *previous;
+  uint32_t depth;
+} LJGC2ReadDomain;
+LJ_FUNC void lj_gc2_smr_domain_enter(global_State *g, LJGC2ReadDomain *domain);
+LJ_FUNC void lj_gc2_smr_domain_leave(LJGC2ReadDomain *domain);
 LJ_FUNC int lj_gc2_smr_read_try(global_State *g);
 /* Like read_try(), but refuses an untracked cross-universe fallback. Use this
 ** before an operation which may open nested readers in deeper callees. */

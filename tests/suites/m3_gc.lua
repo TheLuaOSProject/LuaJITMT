@@ -336,6 +336,10 @@ return function(add)
           jobs = false,
           timeout = "30s"
         }))
+        compile_and_run_c(t, t:tmp("lj_t-gc2-independent-readers"),
+                          "t-gc2-independent-readers.c", build.gc2_test_helper_opts({
+          timeout = "30s"
+        }))
       end, { jobs = false })
       print("M3 pending-root activation-race CAS test passed")
     end

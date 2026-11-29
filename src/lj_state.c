@@ -106,6 +106,7 @@ static void resizestack(lua_State *L, MSize n)
 int lj_vm_cpcall(lua_State *L, lua_CFunction func, void *ud, lua_CPFunction cp)
 {
   LJTabReadCheckpoint tabread;
+  LJGC2ReadDomain domain;
   TGState *oldtg;
   uint32_t owner, root_anchor_top;
   int status;
@@ -117,40 +118,48 @@ int lj_vm_cpcall(lua_State *L, lua_CFunction func, void *ud, lua_CPFunction cp)
     L->tg_hint = lj_thr_get_tg_fallback(G(L));
   lj_tab_read_checkpoint(L2TG(L), &tabread);
   root_anchor_top = lj_tg_root_anchor_top_acq(tabread.tg);
+  lj_gc2_smr_domain_enter(G(L), &domain);
   status = lj_vm_cpcall_asm(L, func, ud, cp);
   lj_tab_read_unwind(&tabread);
   if (status != LUA_OK)
     lj_tg_root_anchor_rollback(tabread.tg, root_anchor_top);
   if (LJ_UNLIKELY(oldtg == NULL && owner == 0 && lj_state_owner_acq(L) == 0))
     L->tg_hint = NULL;  /* Ownerless coroutine states stay TG-neutral. */
+  lj_gc2_smr_domain_leave(&domain);
   return status;
 }
 
 int lj_vm_pcall_unwind(lua_State *L, TValue *base, int nres1, ptrdiff_t ef)
 {
   LJTabReadCheckpoint tabread;
+  LJGC2ReadDomain domain;
   uint32_t root_anchor_top;
   int status;
   lj_tab_read_checkpoint(L2TG(L), &tabread);
   root_anchor_top = lj_tg_root_anchor_top_acq(tabread.tg);
+  lj_gc2_smr_domain_enter(G(L), &domain);
   status = lj_vm_pcall(L, base, nres1, ef);
   lj_tab_read_unwind(&tabread);
   if (status != LUA_OK)
     lj_tg_root_anchor_rollback(tabread.tg, root_anchor_top);
+  lj_gc2_smr_domain_leave(&domain);
   return status;
 }
 
 int lj_vm_resume_unwind(lua_State *L, TValue *base, int nres1, ptrdiff_t ef)
 {
   LJTabReadCheckpoint tabread;
+  LJGC2ReadDomain domain;
   uint32_t root_anchor_top;
   int status;
   lj_tab_read_checkpoint(L2TG(L), &tabread);
   root_anchor_top = lj_tg_root_anchor_top_acq(tabread.tg);
+  lj_gc2_smr_domain_enter(G(L), &domain);
   status = lj_vm_resume(L, base, nres1, ef);
   lj_tab_read_unwind(&tabread);
   if (status != LUA_OK)
     lj_tg_root_anchor_rollback(tabread.tg, root_anchor_top);
+  lj_gc2_smr_domain_leave(&domain);
   return status;
 }
 

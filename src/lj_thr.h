@@ -31,6 +31,7 @@ typedef struct LJThrGC2TLS {
   global_State *reclaim_g;
   global_State *idle_transition_gate_g;
   global_State *smr_reader_g;
+  struct LJGC2ReadDomain *smr_domains;
   uint32_t idle_reclaim_gate_owned;
   uint32_t smr_reader_depth;
 } LJThrGC2TLS;

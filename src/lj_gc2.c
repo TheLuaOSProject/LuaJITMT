@@ -3859,10 +3859,54 @@ static LJ_AINLINE int gc2_reclaim_tls_active_state(const LJThrGC2TLS *tls,
   return g && tls && tls->reclaim_g == g;
 }
 
-static LJ_AINLINE int gc2_smr_reader_tls_active_state(const LJThrGC2TLS *tls,
-						       global_State *g)
+static LJ_AINLINE uint32_t *gc2_smr_reader_depth(LJThrGC2TLS *tls,
+                                                 global_State *g)
 {
-  return g && tls && tls->smr_reader_g == g && tls->smr_reader_depth != 0;
+  LJGC2ReadDomain *domain;
+  if (!tls || !g) return NULL;
+  if (tls->smr_reader_g == g) return &tls->smr_reader_depth;
+  for (domain = tls->smr_domains; domain; domain = domain->previous)
+    if (domain->g == g) return &domain->depth;
+  return NULL;
+}
+
+void lj_gc2_smr_domain_enter(global_State *g, LJGC2ReadDomain *domain)
+{
+  LJThrGC2TLS *tls = gc2_tls_current();
+  domain->g = NULL;
+  if (LJ_UNLIKELY(tls && tls->smr_reader_g && tls->smr_reader_g != g &&
+                  !gc2_smr_reader_depth(tls, g))) {
+    domain->g = g;
+    domain->previous = tls->smr_domains;
+    domain->depth = 0;
+    tls->smr_domains = domain;
+  }
+}
+
+void lj_gc2_smr_domain_leave(LJGC2ReadDomain *domain)
+{
+  if (LJ_UNLIKELY(domain->g != NULL)) {
+    LJThrGC2TLS *tls = gc2_tls_current();
+    global_State *g = domain->g;
+    if (LJ_UNLIKELY(!tls || tls->smr_domains != domain)) {
+      lj_assertG(0, "GC2 reader scope order");
+      abort();
+    }
+    /* A native callback may retain reads past this protected return. The
+    ** scoped identity is expiring. Give each outstanding leave its own count
+    ** while the original count still excludes directory retirement. */
+    if (domain->depth > 1) {
+      uint32_t extra = domain->depth - 1u, old = gc2_smr_readers_acq(g);
+      do {
+        if (LJ_UNLIKELY(!old || old > ~(uint32_t)0 - extra)) {
+          lj_assertG(0, "GC2 reader count overflow at protected return");
+          abort();
+        }
+      } while (!la_cas32(&g->gc2.smr_readers, &old, old + extra,
+                         LA_ACQ_REL, LA_ACQ));
+    }
+    tls->smr_domains = domain->previous;
+  }
 }
 
 static LJ_AINLINE int gc2_reclaim_tls_active(global_State *g)
@@ -3872,7 +3916,8 @@ static LJ_AINLINE int gc2_reclaim_tls_active(global_State *g)
 
 static LJ_AINLINE int gc2_smr_reader_tls_active(global_State *g)
 {
-  return gc2_smr_reader_tls_active_state(gc2_tls_current(), g);
+  uint32_t *depth = gc2_smr_reader_depth(gc2_tls_current(), g);
+  return depth && *depth != 0;
 }
 
 static LJ_AINLINE int gc2_reclaim_tls_enter_state(LJThrGC2TLS *tls,
@@ -7708,27 +7753,31 @@ static LJ_AINLINE int gc2_reclaim_retired_ready(global_State *g)
 	 !lj_gc2_activation_reclaim_veto(g);
 }
 
-int lj_gc2_smr_read_try(global_State *g)
+static LJ_AINLINE int gc2_smr_read_try(global_State *g, int tracked)
 {
   LJThrGC2TLS *tls;
-  if (!g)
-    return 1;
+  uint32_t *depth;
+  if (!g) return 1;
   tls = gc2_tls_current();
-  if (gc2_smr_reader_tls_active_state(tls, g)) {
-    if (LJ_UNLIKELY(tls->smr_reader_depth == ~(uint32_t)0)) {
+  depth = gc2_smr_reader_depth(tls, g);
+  if (depth && *depth != 0) {
+    if (LJ_UNLIKELY(*depth == ~(uint32_t)0)) {
       lj_assertG(0, "gc2 nested SMR reader overflow");
       abort();
     }
-    tls->smr_reader_depth++;
+    ++*depth;
     return 1;
   }
-  if (gc2_smr_reclaiming_acq(g) != LJ_GC2_SMR_OPEN)
+  /* An independent leaf may take a fully counted read. A caller which
+  ** nests other reads needs a real per-heap identity before acquisition. */
+  if ((tracked && (!tls || (tls->smr_reader_g && !depth))) ||
+      gc2_smr_reclaiming_acq(g) != LJ_GC2_SMR_OPEN)
     return 0;
   (void)gc2_smr_readers_add(g, 1);
   if (gc2_smr_reclaiming_acq(g) == LJ_GC2_SMR_OPEN) {
-    /* A nested read of a different independent Lua universe remains a normal
-    ** counted reader. Only the outer tracked universe gets reentrant elision. */
-    if (tls && tls->smr_reader_g == NULL) {
+    if (depth) {
+      *depth = 1;
+    } else if (tls && !tls->smr_reader_g) {
       tls->smr_reader_g = g;
       tls->smr_reader_depth = 1;
     }
@@ -7738,38 +7787,14 @@ int lj_gc2_smr_read_try(global_State *g)
   return 0;
 }
 
+int lj_gc2_smr_read_try(global_State *g)
+{
+  return gc2_smr_read_try(g, 0);
+}
+
 int lj_gc2_smr_read_tracked_try(global_State *g)
 {
-  LJThrGC2TLS *tls;
-  if (!g)
-    return 1;
-  tls = gc2_tls_current();
-  if (!tls)
-    return 0;
-  if (gc2_smr_reader_tls_active_state(tls, g)) {
-    if (LJ_UNLIKELY(tls->smr_reader_depth == ~(uint32_t)0)) {
-      lj_assertG(0, "gc2 nested tracked SMR reader overflow");
-      abort();
-    }
-    tls->smr_reader_depth++;
-    return 1;
-  }
-  /*
-  ** Ordinary read_try() may count an independent-universe fallback without
-  ** replacing this TLS identity. That is safe for a leaf reader, but a deeper
-  ** blocking read_enter() on g could then self-wait behind its own count.
-  */
-  if (tls->smr_reader_g != NULL ||
-      gc2_smr_reclaiming_acq(g) != LJ_GC2_SMR_OPEN)
-    return 0;
-  (void)gc2_smr_readers_add(g, 1);
-  if (gc2_smr_reclaiming_acq(g) == LJ_GC2_SMR_OPEN) {
-    tls->smr_reader_g = g;
-    tls->smr_reader_depth = 1;
-    return 1;
-  }
-  (void)gc2_smr_readers_sub(g, 1);
-  return 0;
+  return gc2_smr_read_try(g, 1);
 }
 
 /* SWEEP and IDLE metadata retirement keep the TG registry stable while
@@ -7857,18 +7882,16 @@ void lj_gc2_smr_read_enter(global_State *g)
 void lj_gc2_smr_read_leave(global_State *g)
 {
   LJThrGC2TLS *tls;
-  uint32_t old;
-  if (!g)
-    return;
+  uint32_t old, *depth;
+  if (!g) return;
   tls = gc2_tls_current();
-  if (tls && tls->smr_reader_g == g) {
-    if (LJ_UNLIKELY(tls->smr_reader_depth == 0)) {
-      lj_assertG(0, "gc2 TLS SMR reader underflow");
-      abort();
-    }
-    if (--tls->smr_reader_depth != 0)
-      return;
-    tls->smr_reader_g = NULL;
+  depth = gc2_smr_reader_depth(tls, g);
+  if (depth && *depth != 0) {
+    if (--*depth != 0) return;
+    if (depth == &tls->smr_reader_depth) tls->smr_reader_g = NULL;
+  } else if (LJ_UNLIKELY(tls && tls->smr_reader_g == g)) {
+    lj_assertG(0, "GC2 TLS SMR reader underflow");
+    abort();
   }
   old = gc2_smr_readers_sub(g, 1);
   lj_assertG(old != 0, "gc2 SMR reader underflow");
