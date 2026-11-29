@@ -10,7 +10,7 @@
 #include "lj_gc2.h"
 #include "lj_tg.h"
 #include "lj_thr.h"
-#include "lib/lua_fixture_helpers.h"
+#include "lib/worker_storage_host.h"
 
 static TGState *target;
 static LJTGRegistryKey target_key;
@@ -233,7 +233,8 @@ static int await_withdrawn(lua_State *L)
 
 int main(void)
 {
-  lua_State *L = ljt_lua_newstate_openlibs();
+  lua_State *outer, *L = ljt_worker_storage_host(&outer);
+  LJTGSlotSnap slot;
   alarm(30);
   lua_register(L, "make_target", make_target);
   lua_register(L, "hold_cursor", hold_cursor);
@@ -245,6 +246,12 @@ int main(void)
   lua_register(L, "nested_collect", nested_collect);
   lua_register(L, "check_unlinked", check_unlinked);
   lua_register(L, "await_withdrawn", await_withdrawn);
+  /* The sole mutator can retire a detached group before admitting a peer. */
+  make_target(L);
+  lj_tg_reclaim_empty_defer(G(L), target);
+  assert(lj_tg_reclaim_dead(G(L)) == 1);
+  assert(lj_tgregistry_key_snapshot(&target_key, &slot) == LJ_TGSLOT_OK);
+  assert(slot.state == LJ_TGSLOT_EMPTY && la_load32_acq(&target_unmapped));
   ljt_lua_assert_ok(L, luaL_loadstring(L,
     "if jit and os.getenv('JIT') ~= 'on' then jit.off() end\n"
     "collectgarbage('stop')\n"
@@ -286,7 +293,7 @@ int main(void)
     "assert(sentinel:join(10))\n"
     "th.gcworkers(0)\n"), "load live TG reap test");
   ljt_lua_pcall(L, 0, 0, "live TG reap test");
-  lua_close(L);
+  ljt_close_worker_storage_host(L, outer);
   puts("detached TG unlinked and unmapped with a live sentinel");
   return 0;
 }

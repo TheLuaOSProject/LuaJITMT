@@ -1034,7 +1034,6 @@ static int tg_transfer_dead_alloc(global_State *g, TGState *tg)
 
 static int tg_reclaim_dead_admissible(global_State *g, int terminal)
 {
-  TGState *self;
   if (!g || gc2_n_threads_acq(g) != 1 ||
       gc2_hs_pending_acq(g) != 0 || gc2_hs_leader_acq(g) != 0 ||
       mt_live_acq(g) != 0 ||
@@ -1043,8 +1042,7 @@ static int tg_reclaim_dead_admissible(global_State *g, int terminal)
     return 0;
   if (terminal)
     return mt_shutdown_acq(g) != 0;
-  self = lj_thr_get_tg();
-  return self == g->main_tg;
+  return g->main_tg && G2TG(g) == g->main_tg;
 }
 
 static int tg_reclaim_writer_try(global_State *g, int terminal)
@@ -1459,7 +1457,7 @@ uint32_t lj_tg_reclaim_empty_dead(global_State *g)
 {
   uint32_t n = 0;
   TGState *main_tg;
-  if (g && (main_tg = g->main_tg) != NULL && lj_thr_get_tg() == main_tg &&
+  if (g && (main_tg = g->main_tg) != NULL && G2TG(g) == main_tg &&
       !mt_shutdown_acq(g) && gc2_phase_acq(g) == LJ_GC2_IDLE) {
     while (n < 8 && tg_finish_empty_dead(g, 0))
       n++;

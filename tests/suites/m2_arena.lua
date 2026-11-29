@@ -133,6 +133,14 @@ return function(add)
       build.build_default(t)
       build.run_c_fixtures(t, { "t-arena-foreign-grow", "t-thread-live-slots" },
                            { timeout = "30s" })
+      local function run_embedding_hosts(out, timeout)
+        for _, host in ipairs({ "independent", "joined" }) do
+          t:run({ out }, { env = { LJ_TEST_STORAGE_HOST = host, POOL = "0",
+                                   JIT = "off" }, timeout = timeout })
+          t:run({ out }, { env = { LJ_TEST_STORAGE_HOST = host, POOL = "2",
+                                   JIT = "on", SPIN = "1" }, timeout = timeout })
+        end
+      end
       local auto = t:tmp("t-tg-auto-reap")
       t:cc(auto, { t:path("tests", "t-tg-auto-reap.c") },
            { link_luajit = true, libs = { "-lm", "-ldl", "-pthread" } })
@@ -143,6 +151,7 @@ return function(add)
         t:run({ auto }, { env = { POOL = pool, JIT = "on", SPIN = "1" },
                           timeout = "60s" })
       end
+      run_embedding_hosts(auto, "60s")
       for _, name in ipairs({ "t-arena-dead-plain", "t-tg-dead-empty-live" }) do
         local out = t:tmp(name)
         local opts = { env = { POOL = "0" }, timeout = "30s",
@@ -150,6 +159,7 @@ return function(add)
         build.compile_and_run_c(t, out, name .. ".c", opts)
         t:run({ out }, { env = { POOL = "2" }, timeout = "30s" })
         if name == "t-tg-dead-empty-live" then
+          run_embedding_hosts(out, "30s")
           for _, pool in ipairs({ "0", "2" }) do
             for _, jit_mode in ipairs({ "off", "on" }) do
               t:run({ out }, { env = { POOL = pool, SPIN = "1", JIT = jit_mode },

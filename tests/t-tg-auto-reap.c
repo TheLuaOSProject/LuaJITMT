@@ -6,7 +6,7 @@
 #include "lj_gc2.h"
 #include "lj_tg.h"
 #include "lj_thr.h"
-#include "lib/lua_fixture_helpers.h"
+#include "lib/worker_storage_host.h"
 
 static int nested_churn(lua_State *L)
 {
@@ -64,7 +64,7 @@ static int worker_census(lua_State *L)
 
 int main(void)
 {
-  lua_State *L = ljt_lua_newstate_openlibs();
+  lua_State *outer, *L = ljt_worker_storage_host(&outer);
   alarm(60);
   lua_register(L, "nested_churn", nested_churn);
   lua_register(L, "worker_census", worker_census);
@@ -164,7 +164,7 @@ int main(void)
     "end\n"
     "th.gcworkers(0)\n"), "load automatic worker reclamation test");
   ljt_lua_pcall(L, 0, 0, "automatic worker reclamation");
-  lua_close(L);
+  ljt_close_worker_storage_host(L, outer);
   puts("automatic collection reclaimed detached workers with a live sentinel");
   return 0;
 }

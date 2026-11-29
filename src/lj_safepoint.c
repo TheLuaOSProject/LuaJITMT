@@ -1012,7 +1012,7 @@ void lj_safepoint_vm_checkpoint(lua_State *L, int trace_exit)
   /* A read lease can briefly defeat withdrawal after the last grace ack.
   ** Retry queued bodies on the next allocation checkpoint already due. */
   if ((reap || ((pending & LJ_STR_AUTO_ALLOC) && tg == g->main_tg &&
-	       lj_thr_get_tg() == tg && tg->dead_tg_head)) &&
+	       G2TG(g) == tg && tg->dead_tg_head)) &&
       lj_gc_auto_running(g) && curr_funcisL(L))
     lj_safepoint_reap_checkpoint(L);
   if (pending & LJ_STR_AUTO_MASK) {
