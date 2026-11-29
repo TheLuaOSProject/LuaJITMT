@@ -1660,31 +1660,6 @@ int lj_str_gc2_reclaim_request(global_State *g, uint32_t request)
   return (uint32_t)(expect >> 32) == tid ? -1 : 0;
 }
 
-void lj_str_gc2_reclaim_cancel(global_State *g)
-{
-  TGState *tg = G2TG(g);
-  uint64_t scope;
-  if (!g || !tg || tg->gl != g)
-    return;
-  scope = lj_str_reclaim_scope_acq(g);
-  if ((uint32_t)(scope >> 32) != lj_tg_tid_acq(tg))
-    return;
-  /* A full collection may yield on a native reader during ownership-list
-  ** pruning. Before the bridge opens, the sole mutator has only reserved
-  ** string sweep. No directory or body has changed, and its exclusion still
-  ** prevents any pool worker or new TG from entering the heap. */
-  if (lj_str_reclaim_exclusive_acq(g) && !gc2_sweep_bridge_ready_acq(g) &&
-      lj_str_sweep_phase_acq(g) == LJ_STR_SWEEP_ACQUIRE) {
-    lj_str_sweep_phase_rel(g, LJ_STR_SWEEP_DONE);
-    lj_str_reclaim_exclusive_rel(g, 0);
-  }
-  /* The sole-mutator batch is drained before this exclusion ends.
-  ** Active quarantine records may span multiple explicit collections. */
-  lj_assertG(lj_str_reclaim_exclusive_acq(g) == 0,
-	     "explicit string reclaim returned while exclusion was active");
-  (void)la_cas64(&g->str.reclaim_scope, &scope, 0, LA_ACQ_REL, LA_ACQ);
-}
-
 static void str_reclaim_exclusive_leave(global_State *g)
 {
   if (g && lj_str_reclaim_exclusive_acq(g) != 0)
@@ -1966,6 +1941,58 @@ static StrRetireBatch *str_retire_batch_current(global_State *g,
   return batch;
 }
 
+/* The publisher owns the body and its incoming main edge is absent. Its
+** original string count still applies when ownership returns to the table. */
+static int strtab_relink_body(global_State *g, StrTabHdr *hdr, GCstr *s)
+{
+  StrHash hash = s->hash;
+  GCRef *head;
+  uintptr_t edge, want;
+#if LUAJIT_SECURITY_STRHASH
+  if (lj_str_bucket_dense(hdr, hash))
+    hash = str_dense_for_body(g, s);
+#else
+  UNUSED(g);
+#endif
+  head = &hdr->bucket[hash & hdr->mask];
+  edge = lj_str_link_load_acq(head);
+  lj_str_ref_store_rel(lj_str_nodelink(hdr, obj2gco(s)),
+                       edge & ~LJ_STRHASH_SECONDARY);
+  want = (uintptr_t)s | (edge & LJ_STRHASH_SECONDARY);
+  return lj_str_link_cas_acqrel(head, &edge, want);
+}
+
+static void str_sweep_restore_body(global_State *g, GCstr *s)
+{
+  str_sweep_cancel_candidate(obj2gco(s));
+  if (LJ_UNLIKELY(!strtab_relink_body(g, lj_str_tabh_acq(g), s))) {
+    lj_assertG(0, "exclusive string relink lost its bucket");
+    abort();
+  }
+}
+
+/* No VM interner or pool worker can enter while the sole collector holds
+** reclaim_exclusive. A stalled physical reader can nevertheless prevent
+** the collection from finishing. Return every detached body to the main
+** directory before admitting another mutator. The string table owns these
+** bodies throughout arena sweep, and both unlink and relink are count neutral. */
+static void str_retire_batches_restore(global_State *g)
+{
+  StrRetireBatch *batch;
+  lj_assertG(lj_str_reclaim_exclusive_acq(g) &&
+             !lj_str_sweep_batch_pending_acq(g), "invalid string batch restore");
+  str_retire_batch_seal_current(g);
+  batch = lj_str_retired_batch_head_xchg_acqrel(g, NULL);
+  while (batch) {
+    StrRetireBatch *next = batch->next;
+    uint32_t i;
+    for (i = 0; i < batch->count; i++)
+      str_sweep_restore_body(g, batch->body[i]);
+    lj_mem_free(g, batch, sizeof(*batch));
+    batch = next;
+  }
+}
+
 static uint32_t str_retire_batches_reclaim_all(global_State *g,
 						int reclaim_held)
 {
@@ -1997,11 +2024,15 @@ static uint32_t str_retire_batches_reclaim_all(global_State *g,
       if (gct == (uint8_t)~LJ_TSTR) {
 	freed = str_free_try_impl(g, s, reclaim_held);
 	if (LJ_UNLIKELY(freed == LJ_GC_DESTRUCT_LOST)) {
-	  /* Sole-mutator unlink leaves no directory reservation. Losing this
-	  ** destructor transaction would allow a duplicate canonical identity. */
-	  lj_assertG(0, "sole-mutator string destructor ownership lost");
-	  abort();
-	}
+          /* A native mapping or arena reader may enter after physical sweep
+          ** and veto this body's IDLE destructor. Its batch still owns the
+          ** intact string. Restore its identity while VM admission is closed. */
+          if (LJ_UNLIKELY(!reclaim_held || !lj_str_reclaim_exclusive_acq(g))) {
+            lj_assertG(0, "terminal string destructor ownership lost");
+            abort();
+          }
+          str_sweep_restore_body(g, s);
+        }
 	if (freed == LJ_GC_DESTRUCT_ACQUIRED) {
 	  lj_str_sweep_reclaimed_add(g, 1);
 	  reclaimed++;
@@ -2646,7 +2677,7 @@ uint32_t lj_str_gc2_sweep_step(global_State *g, uint32_t limit)
   return n;
 }
 
-void lj_str_gc2_sweep_abort(global_State *g)
+static void str_sweep_stop(global_State *g, uint32_t phase)
 {
   StrTabHdr *hdr;
   if (!g)
@@ -2670,16 +2701,35 @@ void lj_str_gc2_sweep_abort(global_State *g)
   lj_str_sweep_link_rel(g, NULL);
   lj_str_sweep_bucket_rel(g, 0);
   lj_str_sweep_grace_epoch_rel(g, 0);
-  if (LJ_UNLIKELY(lj_str_sweep_batch_acq(g) != NULL ||
-      lj_str_retired_batch_head_acq(g) != NULL)) {
-    /* Once a body is unlinked, only the post-SWEEP exact reclaimer can consume
-    ** its allocator generation. Every legal preserve/forced abort is gated
-    ** before that point; reaching this path would otherwise strand identity. */
-    lj_assertG(0, "string sweep abort crossed irreversible batch retirement");
-    abort();
+  if (lj_str_sweep_batch_acq(g) || lj_str_retired_batch_head_acq(g)) {
+    if (LJ_UNLIKELY(phase != LJ_STR_SWEEP_DONE ||
+                    !lj_str_reclaim_exclusive_acq(g))) {
+      lj_assertG(0, "string sweep abort crossed batch retirement");
+      abort();
+    }
+    str_retire_batches_restore(g);
   }
+  lj_str_sweep_phase_rel(g, phase);
   str_reclaim_exclusive_leave(g);
-  lj_str_sweep_phase_rel(g, LJ_STR_SWEEP_IDLE);
+}
+
+void lj_str_gc2_sweep_abort(global_State *g)
+{
+  str_sweep_stop(g, LJ_STR_SWEEP_IDLE);
+}
+
+void lj_str_gc2_reclaim_cancel(global_State *g)
+{
+  TGState *tg = G2TG(g);
+  uint64_t scope;
+  if (!g || !tg || tg->gl != g)
+    return;
+  scope = lj_str_reclaim_scope_acq(g);
+  if ((uint32_t)(scope >> 32) != lj_tg_tid_acq(tg))
+    return;
+  if (lj_str_reclaim_exclusive_acq(g))
+    str_sweep_stop(g, LJ_STR_SWEEP_DONE);
+  (void)la_cas64(&g->str.reclaim_scope, &scope, 0, LA_ACQ_REL, LA_ACQ);
 }
 
 void lj_str_gc2_sweep_finish(global_State *g)
@@ -2701,15 +2751,14 @@ void lj_str_gc2_sweep_finish(global_State *g)
   lj_str_sweep_phase_rel(g, LJ_STR_SWEEP_IDLE);
 }
 
-int lj_str_gc2_reclaim_complete(global_State *g)
+void lj_str_gc2_reclaim_complete(global_State *g)
 {
   if (!g || lj_str_reclaim_exclusive_acq(g) == 0)
-    return 1;
+    return;
   if (lj_str_sweep_batch_acq(g) != NULL ||
       lj_str_retired_batch_head_acq(g) != NULL)
-    return 0;
+    str_retire_batches_restore(g);
   str_reclaim_exclusive_leave(g);
-  return 1;
 }
 
 static void strcanon_init(lua_State *L)
@@ -2835,30 +2884,12 @@ static int strq_relink(global_State *g, StrCanonRec *rec, GCstr *s,
 		      StrTabHdr *hdr, uint64_t completed)
 {
   uint64_t unlink_epoch = la_load64_acq(&rec->main_unlink_epoch);
-  GCRef *head;
-  StrHash hash = rec->hash;
-  uintptr_t edge, want;
   if (lj_str_body_retired_main_linked_acq(rec))
     return 1;
   if (!str_retire_grace(completed, unlink_epoch) || !strtab_gc2_claim(g, hdr))
     return 0;
-  if (strtab_active_on_hdr_before(g, hdr, unlink_epoch)) {
-    strtab_release(hdr);
-    return 0;
-  }
-  head = &hdr->bucket[hash & hdr->mask];
-  edge = lj_str_link_load_acq(head);
-#if LUAJIT_SECURITY_STRHASH
-  if (lj_str_bucket_dense(hdr, hash)) {
-    hash = str_dense_for_body(g, s);
-    head = &hdr->bucket[hash & hdr->mask];
-    edge = lj_str_link_load_acq(head);
-  }
-#endif
-  lj_str_ref_store_rel(lj_str_nodelink(hdr, obj2gco(s)),
-		       edge & ~LJ_STRHASH_SECONDARY);
-  want = (uintptr_t)s | (edge & LJ_STRHASH_SECONDARY);
-  if (!lj_str_link_cas_acqrel(head, &edge, want)) {
+  if (strtab_active_on_hdr_before(g, hdr, unlink_epoch) ||
+      !strtab_relink_body(g, hdr, s)) {
     strtab_release(hdr);
     return 0;
   }

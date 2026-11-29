@@ -1308,7 +1308,7 @@ typedef enum GC2SweepBridgeResult {
 static GC2SweepBridgeResult gc2_sweep_prepare_bridge_result(global_State *g);
 static uint32_t gc2_worker_drain_inner(global_State *g, TGState *logical_tg,
 				       uint32_t limit, uint32_t *progress,
-				       int hold_mark_gate);
+				       int hold_mark_gate, int *pinned);
 static uint32_t gc2_worker_drain_logical(global_State *g, TGState *tg,
 					 uint32_t limit, int hold_mark_gate);
 typedef struct GC2MarkScope GC2MarkScope;
@@ -2909,7 +2909,7 @@ static void *gc2_worker_main(void *arg)
       freed = gc2_finreg_udata_drain(g);
       defer0 = gc2_deferred_epoch_acq(g);
       step = gc2_worker_drain_inner(
-	g, tg, LJ_GC2_WORKER_DRAIN_BATCH, &forward, 0);
+	g, tg, LJ_GC2_WORKER_DRAIN_BATCH, &forward, 0, NULL);
       if (gc2_deferred_epoch_acq(g) != defer0) {
 	deferred = 1;
 	break;
@@ -3234,20 +3234,25 @@ int lj_gc2_collect_active(lua_State *L)
     }
     if (phase == LJ_GC2_SWEEP) {
       GCSize cost;
-      int finstep;
+      GC2SweepBridgeResult bridge;
+      uint32_t progress = 0;
+      int finstep, pinned = 0;
+      int sole = !mt_live_acq(g) && !gc2_n_workers_acq(g);
       uint64_t defer0 = gc2_deferred_epoch_acq(g);
       if (gc2_fixpoint_epoch_actions_acq(g)) {
         if (!gc2_fixpoint_epoch_continue(g))
           gc2_peer_wait_l(L);
         continue;
       }
-      (void)gc2_sweep_prepare_bridge_result(g);
+      bridge = gc2_sweep_prepare_bridge_result(g);
       if (gc2_fixpoint_epoch_actions_acq(g))
 	continue;
       if (gc2_deferred_epoch_acq(g) != defer0)
 	return 0;
-      if (gc2_worker_drain_logical(g, tg,
-					   LJ_GC2_SWEEP_BATCH, 0) != 0) {
+      gc2_finreg_udata_drain(g);
+      (void)gc2_worker_drain_inner(g, tg, LJ_GC2_SWEEP_BATCH, &progress,
+                                   0, sole ? &pinned : NULL);
+      if (progress && !pinned) {
 	if (gc2_deferred_epoch_acq(g) != defer0)
 	  return 0;
 	(void)lj_safepoint_ack(L);
@@ -3269,9 +3274,12 @@ int lj_gc2_collect_active(lua_State *L)
 	lj_gc2_publish_idle_threshold(g);
 	continue;
       }
-      /* A host can hold an arena or mapping reader across collectgarbage
-      ** inside __gc. Only returning to that host can release its reader. */
-      if (nested) return 0;
+      /* The sole mutator can retain a native reader across the entire call.
+      ** Independent sweep work and finalizers got a turn above. Returning
+      ** releases the string exclusion and lets the host discharge the pin. */
+      if (nested ||
+          (sole && (pinned || bridge == GC2_SWEEP_BRIDGE_DEFERRED)))
+        return 0;
       gc2_peer_wait_l(L);
       continue;
     }
@@ -6283,7 +6291,7 @@ static GC2SweepBridgeResult gc2_sweep_prepare_bridge_result(global_State *g)
   GCRef *cursor0;
   uint32_t cycle, scanned0, done0, ready0, unlinked = 0;
   uint64_t defer0;
-  int prepare0, wake = 0;
+  int prepare0, reset_done = 0, wake = 0;
   GC2SweepBridgeResult result = GC2_SWEEP_BRIDGE_BLOCKED;
   /* Keep the direct null guard even though can_progress() also has one. Apart
   ** from documenting this public boundary, it prevents GCC's interprocedural
@@ -6314,8 +6322,10 @@ static GC2SweepBridgeResult gc2_sweep_prepare_bridge_result(global_State *g)
   ** safepoint so each TG moves its own traversable bump/free state to sweep
   ** while it is not concurrently allocating from that state.
   */
-  if (prepare0 && !gc2_sweep_epoch(g, LJ_GC2_HS_RESET_ALLOC, 0))
-    goto retry;
+  if (prepare0) {
+    reset_done = gc2_sweep_epoch(g, LJ_GC2_HS_RESET_ALLOC, 0);
+    if (!reset_done) goto retry;
+  }
   if (gc2_deferred_epoch_acq(g) != defer0)
     goto retry;
   if (!gc2_sweep_bridge_ready_acq(g)) {
@@ -6410,8 +6420,10 @@ out:
 	(scanned0 != 1 && gc2_sweep_root_scanned_acq(g) == 1) ||
 	(!ready0 && ready) || prepared)
       result = GC2_SWEEP_BRIDGE_PROGRESS;
-    else if (ready && (!prepare0 || prepared))
+    else if (ready && !prepare0)
       result = GC2_SWEEP_BRIDGE_COMPLETE;
+    else if (ready && reset_done)
+      result = GC2_SWEEP_BRIDGE_DEFERRED;
   }
   gc2_worker_release(g);
   if (wake)
@@ -6461,7 +6473,7 @@ int lj_gc2_sweep_pending(global_State *g)
 
 static void gc2_sweep_reclaim_leave(global_State *g);
 
-static int gc2_sweep_reclaim_enter(global_State *g)
+static int gc2_sweep_reclaim_enter(global_State *g, int *pinned)
 {
   LJThrGC2TLS *tls;
   uint32_t expect = LJ_GC2_SMR_OPEN;
@@ -6479,22 +6491,23 @@ static int gc2_sweep_reclaim_enter(global_State *g)
       gc2_worker_active_acq(g) == 0 ||
       gc2_jit_phase_gate_acq(g) != 0 || lj_tg_any_jit_active(g) ||
       gc2_jit_recorder_active(g) || gc2_sweep_root_scanned_acq(g) != 1 ||
-      !gc2_recovery_empty(g) || lj_gc2_activation_reclaim_veto(g) ||
-      gc2_smr_readers_acq(g) != 0) {
-    gc2_smr_reclaiming_rel(g, LJ_GC2_SMR_OPEN);
-    return 0;
+      !gc2_recovery_empty(g) || lj_gc2_activation_reclaim_veto(g))
+    goto reopen;
+  if (gc2_smr_readers_acq(g) != 0) {
+    if (pinned) *pinned = 1;
+    goto reopen;
   }
-  if (!gc2_reclaim_tls_enter_state(tls, g)) {
-    gc2_smr_reclaiming_rel(g, LJ_GC2_SMR_OPEN);
-    return 0;
-  }
-  return 1;
+  if (gc2_reclaim_tls_enter_state(tls, g))
+    return 1;
+reopen:
+  gc2_smr_reclaiming_rel(g, LJ_GC2_SMR_OPEN);
+  return 0;
 }
 
 #if defined(lj_gc2_c) || defined(LJ_GC2_TEST_HELPERS) || defined(LUA_USE_ASSERT)
 int lj_gc2_test_sweep_reclaim_enter(global_State *g)
 {
-  int entered = gc2_sweep_reclaim_enter(g);
+  int entered = gc2_sweep_reclaim_enter(g, NULL);
   /* This probe tests only the process-visible activation/SMR gate and its
   ** fixtures release that word directly. Do not strand the private
   ** current-thread capability outside the real enter/leave call pair. */
@@ -6506,7 +6519,7 @@ int lj_gc2_test_sweep_reclaim_enter(global_State *g)
 #if defined(LJ_GC2_TEST_HELPERS) || defined(LJ_TRACE_TEST_HELPERS)
 int lj_gc2_test_sweep_reclaim_scope_enter(global_State *g)
 {
-  return gc2_sweep_reclaim_enter(g);
+  return gc2_sweep_reclaim_enter(g, NULL);
 }
 
 void lj_gc2_test_sweep_reclaim_scope_leave(global_State *g)
@@ -6530,7 +6543,7 @@ static uint32_t gc2_sweep_dead_plain_step(global_State *g, TGState *tg,
 					 uint32_t epoch)
 {
   GCArena *prev, *a, *next;
-  if (!gc2_sweep_reclaim_enter(g)) {
+  if (!gc2_sweep_reclaim_enter(g, NULL)) {
     /* Optional capacity release must not keep an otherwise complete
     ** collection in SWEEP behind a suspended full-directory reader. */
     tg->dead_plain_prev = NULL;
@@ -6585,7 +6598,7 @@ static uint32_t gc2_sweep_reclaim_jit(global_State *g, uint64_t epoch)
 }
 
 static uint32_t gc2_sweep_huge_progress(global_State *g, TGState *tg,
-					 int preserve_marks)
+					 int preserve_marks, int *pinned)
 {
   TGAlloc *alloc = &tg->alloc;
   uint32_t cursor = alloc->huge_reclaim_cursor;
@@ -6595,6 +6608,9 @@ static uint32_t gc2_sweep_huge_progress(global_State *g, TGState *tg,
   if (!lj_tg_flags_test_acq(tg, TGF_HUGETAB))
     return 0;
   if (lj_arena_hugetab_sweep_next(&tg->huge, &cursor, &p, &hi)) {
+    /* Keep advancing the cursor across independent mappings. A counted
+    ** reader can keep this entry in the old generation through finish. */
+    if (pinned && hi.readers) *pinned = 1;
     /* DEFER_FREE means the logical free is complete but a descriptor/token or
     ** another exact lifetime owner still names the mapping. Never interpret
     ** payload bytes in this state. Bounded passes retry the certificate until
@@ -6623,7 +6639,7 @@ static uint32_t gc2_sweep_huge_progress(global_State *g, TGState *tg,
 static uint32_t lj_gc2_sweep_owner_progress(global_State *g, TGState *tg,
 					     uint32_t limit,
 					     int *finishedp,
-					     int *root_owner_blockedp)
+					     int *root_owner_blockedp, int *pinned)
 {
   uint32_t n = 0, arenas = 0, epoch;
   uint64_t live = 0;
@@ -6721,12 +6737,15 @@ static uint32_t lj_gc2_sweep_owner_progress(global_State *g, TGState *tg,
       if (gc2_sweep_grace_needed_acq(g) ||
 	  gc2_hs_epoch_acq(g) <= retire_epoch)
 	break;
-      if (!gc2_sweep_reclaim_enter(g))
+      if (!gc2_sweep_reclaim_enter(g, pinned))
 	break;
       (void)gc2_sweep_reclaim_jit(g, gc2_hs_epoch_acq(g));
       la_store32_rel(&qa->hdr.flags,
 		     lj_arena_flags_acq(qa) | LJ_AF_PREPSWEEP);
       if (!lj_arena_reclaim_seal(qa)) {
+        if (pinned &&
+            (lj_arena_remote_active_acq(qa) & LJ_ARENA_REMOTE_COUNT_MASK))
+          *pinned = 1;
 	la_store32_rel(&qa->hdr.flags,
 		       lj_arena_flags_acq(qa) & ~LJ_AF_PREPSWEEP);
 	gc2_sweep_reclaim_leave(g);
@@ -6736,6 +6755,9 @@ static uint32_t lj_gc2_sweep_owner_progress(global_State *g, TGState *tg,
       ** completed publishers before checking the retire epoch and attempting
       ** destructors. New publishers still have to acquire the exact gate. */
       if (!lj_arena_reclaim_clear_pending(qa)) {
+        if (pinned &&
+            (lj_arena_remote_active_acq(qa) & LJ_ARENA_REMOTE_COUNT_MASK))
+          *pinned = 1;
 	la_store32_rel(&qa->hdr.flags,
 		       lj_arena_flags_acq(qa) & ~LJ_AF_PREPSWEEP);
 	lj_arena_reclaim_unseal(qa, 1);
@@ -6777,20 +6799,13 @@ static uint32_t lj_gc2_sweep_owner_progress(global_State *g, TGState *tg,
 	  else if (reason == LJ_ARENA_FINISH_PUBLISHER &&
 		   (gate & LJ_ARENA_REMOTE_COUNT_MASK) == 0 && !step)
 	    step = 1;
+	  if (pinned && reason == LJ_ARENA_FINISH_PUBLISHER &&
+	      (gate & LJ_ARENA_REMOTE_COUNT_MASK))
+	    *pinned = 1;
 	  lj_arena_reclaim_unseal(qa, 1);
 	}
-	/* Finish found an actionable LIVE/RETIRED state behind EOF and
-	** rearmed the exact cell. Discovery of that lost backedge is bounded
-	** real work; active publishers instead wake on their release edge. */
-	if (!step && qa->hdr.reclaim_cell < LJ_ARENA_CELLS) {
-	  /* Finish found an actionable LIVE/RETIRED state behind EOF and
-	  ** rearmed the exact cell. Discovery of that lost backedge is bounded
-	  ** real work; keep this owner scheduled to consume it without spinning
-	  ** on an active publisher or unclassified-WHITE blocker. Durable queue
-	  ** and epoch reasons are accounted by their terminal protocol. */
-	  if (!step)
-	    step = 1;
-	}
+        /* Finish can rearm an actionable cell found behind EOF. */
+        if (!step && qa->hdr.reclaim_cell < LJ_ARENA_CELLS) step = 1;
       } else {
 	/* Let a pending trace's physical free publish RETIRED/LIVE->FREEING
 	** between bounded passes. Each pass freezes again before gcw rewrite. */
@@ -6835,10 +6850,10 @@ static uint32_t lj_gc2_sweep_owner_progress(global_State *g, TGState *tg,
       uint32_t step;
       if (gc2_sweep_grace_needed_acq(g))
 	break;
-      if (!gc2_sweep_reclaim_enter(g))
+      if (!gc2_sweep_reclaim_enter(g, pinned))
 	break;
       (void)gc2_sweep_reclaim_jit(g, gc2_hs_epoch_acq(g));
-      step = gc2_sweep_huge_progress(g, tg, preserve_marks);
+      step = gc2_sweep_huge_progress(g, tg, preserve_marks, pinned);
       gc2_sweep_reclaim_leave(g);
       if (lj_state_gcprep_pending_acq(g) != 0)
 	break;
@@ -6907,7 +6922,7 @@ uint32_t lj_gc2_test_sweep_owner_progress(global_State *g, TGState *tg,
       gate_owned = 1;
     }
     n = lj_gc2_sweep_owner_progress(
-      g, tg, limit, NULL, &root_owner_blocked);
+      g, tg, limit, NULL, &root_owner_blocked, NULL);
     if (root_owner_blocked)
       gc2_quantum_defer(g);
   }
@@ -7264,11 +7279,9 @@ static void gc2_sweep_close_finish(global_State *g, uint64_t epoch)
   tls = gc2_idle_transition_enter(g);
   (void)lj_gc2_reclaim_retired(g, epoch);
   tls->idle_transition_gate_g = NULL;
-  /* The sole-mutator batch retains exclusive ownership through this drain. */
-  if (LJ_UNLIKELY(!lj_str_gc2_reclaim_complete(g))) {
-    lj_assertG(0, "explicit string retirement survived IDLE grace drain");
-    abort();
-  }
+  /* A native reader can refuse the IDLE retire writer. Restore any sealed
+  ** bodies to the intern table before allowing VM or worker admission. */
+  lj_str_gc2_reclaim_complete(g);
   lj_assertG(gc2_thread_scan_needscan_pending_acq(g) == 0,
 	     "thread NEEDSCAN leaked to normal sweep close");
   lj_assertG(gc2_table_rescan_pending_acq(g) == 0,
@@ -22950,7 +22963,8 @@ static uint32_t gc2_trace_sweep_worker_edge(global_State *g, GCobj *o)
   return gc2_trace_sweep_edge(g, o, GC2_SWEEP_DISCOVER, NULL, 0, 0);
 }
 
-static uint32_t gc2_worker_sweep_progress(global_State *g, uint32_t limit)
+static uint32_t gc2_worker_sweep_progress(global_State *g, uint32_t limit,
+                                          int *pinned)
 {
   TGState *tg, *head, *start;
   uint32_t n = 0, next_tid;
@@ -23102,7 +23116,7 @@ drain_graph:
     if ((flags & TGF_ARENA_INTERNAL) &&
 	la_load32_acq(&tg->alloc.prepare_epoch) == gc2_cycle_acq(g)) {
       n += lj_gc2_sweep_owner_progress(
-        g, tg, limit - n, &finished, &owner_blocked);
+        g, tg, limit - n, &finished, &owner_blocked, pinned);
       root_owner_blocked |= owner_blocked;
     }
     /* Preserve the work quota and resume at
@@ -23168,7 +23182,7 @@ static uint32_t gc2_worker_finalizer_drain(global_State *g, uint32_t limit)
 
 static uint32_t gc2_worker_drain_inner(global_State *g, TGState *logical_tg,
 				       uint32_t limit, uint32_t *progress,
-				       int hold_mark_gate)
+				       int hold_mark_gate, int *pinned)
 {
   uint32_t phase, n = 0, converted = 0, recovered = 0, weak = 0, sweep = 0;
   uint32_t finalizer = 0;
@@ -23273,7 +23287,7 @@ static uint32_t gc2_worker_drain_inner(global_State *g, TGState *logical_tg,
 	return 0;
       }
     }
-    sweep = gc2_worker_sweep_progress(g, limit);
+    sweep = gc2_worker_sweep_progress(g, limit, pinned);
   } else {
     while (n + converted + recovered < limit) {
       uint32_t moved = 0;
@@ -23372,7 +23386,7 @@ uint32_t lj_gc2_worker_drain(global_State *g, uint32_t limit)
   if (g && limit)
     gc2_finreg_udata_drain(g);
   return gc2_worker_drain_inner(g, tg && tg->gl == g ? tg : NULL,
-					limit, NULL, 0);
+					limit, NULL, 0, NULL);
 }
 
 static uint32_t gc2_worker_drain_logical(global_State *g, TGState *tg,
@@ -23382,7 +23396,7 @@ static uint32_t gc2_worker_drain_logical(global_State *g, TGState *tg,
   if (!hold_mark_gate)
     gc2_finreg_udata_drain(g);
   (void)gc2_worker_drain_inner(
-    g, tg, limit, &progress, hold_mark_gate);
+    g, tg, limit, &progress, hold_mark_gate, NULL);
   return progress;
 }
 

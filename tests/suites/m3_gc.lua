@@ -895,6 +895,13 @@ return function(add)
                           "t-gc2-huge-reader-sweep.c", {
           cflags = flags, timeout = "30s"
         })
+        compile_and_run_c(t, t:tmp("lj_t-gc2-retained-reader"),
+                          "t-gc2-retained-reader.c", {
+          cflags = flags, timeout = "30s",
+          libs = { "-lm", "-ldl", os.getenv("PTHREAD") or "-pthread",
+                   "-Wl,--wrap=lj_str_gc2_sweep_step",
+                   "-Wl,--wrap=lj_str_gc2_sweep_finish" }
+        })
       end, { jobs = false })
     end
   })

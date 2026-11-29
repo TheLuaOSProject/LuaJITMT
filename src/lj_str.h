@@ -760,7 +760,7 @@ LJ_FUNC uint32_t lj_str_gc2_grace_actions(global_State *g);
 LJ_FUNC int lj_str_gc2_sweep_pending(global_State *g);
 LJ_FUNC void lj_str_gc2_sweep_abort(global_State *g);
 LJ_FUNC void lj_str_gc2_sweep_finish(global_State *g);
-LJ_FUNC int lj_str_gc2_reclaim_complete(global_State *g);
+LJ_FUNC void lj_str_gc2_reclaim_complete(global_State *g);
 LJ_FUNC void lj_str_free_retired_bodies(global_State *g);
 LJ_FUNC void lj_str_freetab(global_State *g);
 
