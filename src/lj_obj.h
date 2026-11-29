@@ -2020,6 +2020,8 @@ typedef struct GC2State {
   uint64_t smr_reclaimed;  /* Retired objects freed after a grace period. */
   uint32_t smr_readers;  /* Retired-list root scans currently active. */
   uint32_t smr_reclaiming;  /* One LJ_GC2_SMR_* registry/reclaimer mode. */
+  uint64_t sweep_directory_releases;  /* Last directory reader during sweep. */
+  uint64_t sweep_prepare_releases;  /* Last reader of an arena awaiting reset. */
   uint64_t cycle_requests;  /* Allocation-triggered cycle requests. */
   uint64_t cycle_starts;  /* Requested cycles consumed at mark begin. */
   uint64_t major_cycle_starts;  /* Actual major GC2 mark begins. */
@@ -4934,7 +4936,11 @@ static LJ_AINLINE uint32_t gc2_smr_readers_add(global_State *g, uint32_t n)
 
 static LJ_AINLINE uint32_t gc2_smr_readers_sub(global_State *g, uint32_t n)
 {
-  return la_sub32_acqrel(&g->gc2.smr_readers, n);
+  uint32_t old = la_sub32_acqrel(&g->gc2.smr_readers, n);
+  if (old == n && la_load32_rlx(&g->gc2.explicit_collectors) &&
+      la_load32_rlx(&g->gc2.sweep_bridge_ready))
+    (void)la_add64_rlx(&g->gc2.sweep_directory_releases, 1);
+  return old;
 }
 
 static LJ_AINLINE uint32_t gc2_smr_reclaiming_acq(global_State *g)

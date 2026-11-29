@@ -960,7 +960,24 @@ static int arena_remote_late_enter(GCArena *a)
 
 static void arena_publish_leave(GCArena *a)
 {
-  uint64_t old = la_sub64_acqrel(&a->hdr.remote_active, 1);
+  uint64_t old = lj_arena_remote_active_acq(a);
+  if (arena_remote_count(old) == 1u) {
+    uint32_t flags = lj_arena_flags_acq(a);
+    /* Sample while our own count pins the header. At count one, all older
+    ** peers have left. One release notification suffices for any waiting
+    ** collectors, including when a new peer enters before our decrement. */
+    if ((flags & LJ_AF_HUGE_MAGIC) != LJ_AF_HUGE_MAGIC &&
+        (flags & (LJ_AF_PREPSWEEP|LJ_AF_NEEDSWEEP|LJ_AF_QUARANTINE))) {
+      if (flags & LJ_AF_TRAVERSABLE)
+        (void)la_add64_rlx(&a->hdr.sweep_reader_releases, 1);
+      if ((flags & (LJ_AF_PREPSWEEP|LJ_AF_QUARANTINE|LJ_AF_NEEDSWEEP)) ==
+          LJ_AF_PREPSWEEP) {
+        global_State *g = (global_State *)lj_arena_progress_g_acq(a);
+        if (g) (void)la_add64_rlx(&g->gc2.sweep_prepare_releases, 1);
+      }
+    }
+  }
+  old = la_sub64_acqrel(&a->hdr.remote_active, 1);
   lj_assertX(arena_remote_count(old) != 0,
 	     "arena publisher leave without admission");
   if (arena_remote_count(old) == 1u) {
@@ -4290,6 +4307,7 @@ static int hugetab_counted_lease_release(LJHugeTabHdr *h, void *base,
 {
   LJHugeEnt *e;
   uint64_t addr, meta;
+  int reported = 0;
   if (!h || !base)
     return LJ_ARENA_HUGE_READER_RELEASE_LOST;
   addr = (uint64_t)(uintptr_t)base;
@@ -4299,6 +4317,15 @@ static int hugetab_counted_lease_release(LJHugeTabHdr *h, void *base,
     if (!hugetab_search(h, addr, &e, &meta) ||
 	hugetab_readers(meta) == 0 || hugetab_admission_closed(meta))
       return LJ_ARENA_HUGE_READER_RELEASE_LOST;
+    if (!reported && hugetab_readers(meta) == 1 &&
+        (meta & (LJ_HUGEF_SWEEP_OLD|LJ_HUGEF_TRAVERSABLE)) ==
+          (LJ_HUGEF_SWEEP_OLD|LJ_HUGEF_TRAVERSABLE) &&
+        lj_arena_ishuge_base(base)) {
+      /* The exact mapping is pinned until the decrement. No other original
+      ** reader is still present when this last holder starts its release. */
+      (void)la_add64_rlx(&lj_arena_of(base)->hdr.huge_reader_releases, 1);
+      reported = 1;
+    }
     next = meta - LJ_HUGETAB_READER_ONE;
     next = hugetab_fold_deferred_free(base, next, &progress);
     if (!hugetab_cas_meta(e, addr, meta, next))

@@ -1,12 +1,15 @@
 /* Full GC can return to a counted reader at each physical sweep boundary. */
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lj_gc2.h"
+#include "lj_safepoint.h"
 #include "lj_str.h"
 #include "lj_tg.h"
+#include "lj_thr.h"
 #include "lib/lua_fixture_helpers.h"
 
 enum { NKEYS = 2 * LJ_STR_RETIRE_BATCH_CAP + 17, KEYLEN = 96 };
@@ -172,6 +175,116 @@ static void check_mapping(enum Timing timing)
   free(bytes);
 }
 
+typedef struct Peer {
+  Probe p;
+  lua_State *L;
+  uint32_t ready, release, reads;
+} Peer;
+
+static void *hold_on_peer(void *arg)
+{
+  Peer *peer = (Peer *)arg;
+  TGState *tg;
+  assert(lj_threading_attach(peer->L));
+  tg = G2TG(peer->p.g);
+  take(&peer->p);
+  lj_native_enter(tg);
+  la_store32_rel(&peer->ready, 1);
+  while (!la_load32_acq(&peer->release)) la_cpu_pause();
+  if (peer->p.reader == DIRECTORY)
+    lj_gc2_smr_read_leave(peer->p.g);
+  else if (peer->p.reader == MAPPING)
+    assert(lj_arena_hugetab_reader_release(&peer->p.mapping, NULL) ==
+           LJ_ARENA_HUGE_READER_RELEASED);
+  else
+    lj_gc2_lease_release(&peer->p.lease);
+  (void)lj_native_leave(peer->L);
+  lj_threading_detach(peer->L, 1);
+  return NULL;
+}
+
+static void *read_on_peer(void *arg)
+{
+  Peer *p = (Peer *)arg;
+  global_State *g = p->p.g;
+  assert(lj_threading_attach(p->L));
+  while (!la_load32_acq(&p->release)) {
+    if (lj_gc2_smr_read_try(g)) {
+      lj_gc2_smr_read_leave(g);
+      (void)la_add32_acqrel(&p->reads, 1);
+    }
+    (void)lj_safepoint_ack(p->L);
+  }
+  lj_threading_detach(p->L, 1);
+  return NULL;
+}
+
+static void check_peer(enum Reader reader, int active)
+{
+  lua_State *L = ljt_lua_newstate_openlibs();
+  global_State *g = G(L);
+  unsigned char *body;
+  Peer peer = {0}, moving = {0};
+  pthread_t holder, other;
+  uint32_t before = 0;
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  lua_gc(L, LUA_GCSTOP, 0);
+  if (reader == MAPPING) {
+    size_t n = 1024 * 1024;
+    char *bytes = (char *)malloc(n);
+    assert(bytes);
+    memset(bytes, 41, n);
+    lua_pushlstring(L, bytes, n);
+    free(bytes);
+    body = (unsigned char *)strdata(strV(L->top-1));
+  } else {
+    body = (unsigned char *)lua_newuserdata(L, 96);
+    body[0] = 41;
+  }
+  peer.p.obj = gcV(L->top-1);
+  peer.p.g = g;
+  peer.p.reader = reader;
+  peer.L = lua_newthread(L);
+  if (active) {
+    moving.L = lua_newthread(L);
+    moving.p.g = g;
+  }
+  assert(pthread_create(&holder, NULL, hold_on_peer, &peer) == 0);
+  while (!la_load32_acq(&peer.ready)) (void)lj_safepoint_ack(L);
+  if (active) {
+    assert(pthread_create(&other, NULL, read_on_peer, &moving) == 0);
+    while (!(before = la_load32_acq(&moving.reads))) (void)lj_safepoint_ack(L);
+  }
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  if (gc2_phase_acq(g) != LJ_GC2_SWEEP) {
+    /* A peer publishing roots can return the first request before physical
+    ** sweep. Exercise the same full request at the physical boundary too. */
+    while (gc2_phase_acq(g) != LJ_GC2_SWEEP) lua_gc(L, LUA_GCSTEP, 1);
+    lua_gc(L, LUA_GCCOLLECT, 0);
+  }
+  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP && !lj_str_reclaim_exclusive_acq(g));
+  assert(body[0] == 41);
+  if (active) {
+    /* The stopped reader leaves the other attached actor free to borrow. */
+    while (la_load32_acq(&moving.reads) == before) (void)lj_safepoint_ack(L);
+    la_store32_rel(&moving.release, 1);
+    assert(pthread_join(other, NULL) == 0);
+  }
+  la_store32_rel(&peer.release, 1);
+  assert(pthread_join(holder, NULL) == 0);
+  assert(mt_live_acq(g) == 0);
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
+  if (reader == MAPPING) {
+    size_t n = 0;
+    assert((const unsigned char *)lua_tolstring(L, 1, &n) == body);
+    assert(n == 1024 * 1024 && body[n-1] == 41);
+  } else {
+    assert(lua_touserdata(L, 1) == body && body[0] == 41);
+  }
+  lua_close(L);
+}
+
 int main(void)
 {
   check(ARENA, BEFORE);
@@ -182,6 +295,11 @@ int main(void)
   check_mapping(BEFORE);
   check_mapping(AFTER_UNLINK);
   check_mapping(AT_CLOSE);
+  for (int active = 0; active <= 1; active++) {
+    check_peer(ARENA, active);
+    check_peer(DIRECTORY, active);
+    check_peer(MAPPING, active);
+  }
   puts("t-gc2-retained-reader OK");
   return 0;
 }

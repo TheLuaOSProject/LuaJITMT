@@ -183,8 +183,14 @@ typedef struct GCAhdr {
     LJGC2TabWideStamp *gc2_huge_wide;
   };
   uint64_t retire_epoch;
-  uint32_t reclaim_cell;
-  uint32_t reclaim_deferred;
+  union {
+    struct {
+      uint32_t reclaim_cell;
+      uint32_t reclaim_deferred;
+    };
+    /* A huge mapping owns one table slot and has no small-cell cursor. */
+    uint64_t huge_reader_releases;
+  };
   uint64_t remote_active;
   LJArenaRemoteFree *remote_free;
   union {
@@ -209,6 +215,8 @@ typedef struct GCAhdr {
     /* Small PLAIN mappings remember each size class that received a free run
     ** since the last complete unlink. A set bit can outlive the run. */
     uint32_t plain_binmask;
+    /* Small traversable mappings record a last reader leaving during sweep. */
+    uint64_t sweep_reader_releases;
   };
   /* Stable global table-rescan authority. Published before progress_g and
   ** never rebound to a different global while the mapping is reachable. */
