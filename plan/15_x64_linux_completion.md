@@ -15,7 +15,7 @@ Prioritize stability, storage lifetime and bounded physical memory, then improve
 | Progress | Tests cover retained readers, scalar table operations with a stalled collector, table resize assistance, native SWEEP progress, and shutdown while an acknowledged worker sleeps on its poll. | Extend stalled-actor coverage to remaining shared paths and validate sustained allocation alongside native traces. |
 | Performance | The latest pinned 15-case JIT comparison measured 1.403× stock CPU time on a shared host. | Reach at most 1.10× on the same build and core setup, then verify worker scaling and report per-case outliers. |
 
-[Stock timings](../notes/evidence/x64-stock-parity-2026-11-27/jit-comparison.csv), [worker census](../notes/worker-retention-2026-11-26.md), [live allocator census](../notes/plain-storage-reuse-2026-11-26.md#live-owner-with-fragmented-free-space-on-2026-11-27).
+[Stock timings](../notes/evidence/x64-stock-parity-2026-11-27/5719421f9-comparison.csv), [worker census](../notes/worker-retention-2026-11-26.md), [live allocator census](../notes/plain-storage-reuse-2026-11-26.md#live-owner-with-fragmented-free-space-on-2026-11-27).
 
 ## Release blockers identified on 2026-11-27
 
@@ -30,6 +30,12 @@ Prioritize stability, storage lifetime and bounded physical memory, then improve
 Follow a buffer through its entire lifetime in these checks. A Lua stack can shrink while an error handler retains its old extent. The compiler's snapshot vector can grow on a different thread from the one that first allocated it. Preserve the logical byte count for copies and Lua accounting, the physical extent for readers and release, and the allocator owner for each old and new block. Exercise allocation refusal inside a real protected call, a live reader during replacement and a recorder running alongside resize and collection. Host allocator tests should also identify which callback supplied the memory that actually contains the Lua values. These cases connect the allocator work to the embedding, JIT and GC release gates. [Lua allocator contract](https://www.lua.org/manual/5.1/manual.html#lua_Alloc), [LuaJIT public API coverage](https://luajit.org/extensions.html).
 
 The bytecode reader already converts supported imported local captures to cells, and the writer can emit a current-format dump. Include load, dump, reload, and execution in parity checks. The older M0–M10 descriptions predate that implementation. [Bytecode normalization and fixtures](../notes/legacy-bytecode-cells.md)
+
+### Integrated correctness checks on 2026-11-29
+
+- At `25a844300`, disabling the JIT in a second main state on the same pthread could wait indefinitely for a peer's handshake. The peer had already counted the main state, and the contending owner looked up its acknowledgement target through the first state's TLS binding. The owner now acknowledges its own thread group for the requested heap. A native regression checks a store-buffer flush and a hot-count reset under three main-state bindings, including after the first state closes. All six schedules passed in 100 fresh processes across GCC, Clang assertions, ASan, UBSan and TSan. Four builds passed the stock source, interpreter, imported-bytecode and shared-runtime gates. [Safepoint regression](../tests/t-safepoint-independent-states.c).
+
+- At `5719421f9`, two more hour-long runs completed with four Lua workers, JIT enabled and continuous full-collection requests. Clang assertions completed 79,662 batches with two collector workers and 6,505,449 requests. ASan completed 104,827 batches with zero collector workers and 6,308,209 requests. A separate 601-second TSan run completed 664 batches and 10,054 requests with three Lua workers and two collectors. [Shared workload](../tests/stress/kitchen.lua).
 
 ### Integrated correctness checks on 2026-11-27
 

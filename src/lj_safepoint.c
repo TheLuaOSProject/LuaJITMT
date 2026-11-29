@@ -1302,13 +1302,6 @@ static void safepoint_wait_trace_quiescent(global_State *g, uint32_t actions)
   }
 }
 
-static uint32_t safepoint_leader_id(global_State *g)
-{
-  TGState *self = lj_thr_get_tg_fallback(g);
-  uint32_t id = self ? lj_tg_tid_acq(self) : 0;
-  return lj_thr_id_is_owner(id) ? id : 1u;
-}
-
 #if LJ_HASJIT
 static lua_State *safepoint_leader_lua_state(global_State *g)
 {
@@ -1330,20 +1323,18 @@ static lua_State *safepoint_leader_lua_state(global_State *g)
 
 static uint32_t safepoint_leader_enter(global_State *g)
 {
-  uint32_t id = safepoint_leader_id(g);
+  TGState *self = G2TG(g);
+  uint32_t id = self ? lj_tg_tid_acq(self) : 0;
+  if (!lj_thr_id_is_owner(id)) id = 1u;
   for (;;) {
     uint32_t expect = 0;
     if (gc2_hs_leader_cas(g, &expect, id))
       return id;
-    /* A contender may help only its exact TLS TG. Remote acknowledgement is
-    ** owned by the active leader after request publication and its full fence;
-    ** helping arbitrary native TGs here could race that fence, or scan the
-    ** leader TG while its self-wait bypass is active. */
-    {
-      TGState *self = lj_thr_get_tg();
-      if (self && self->gl == g)
-	safepoint_ack_tg(g, self, 0, 0, 0, 0, NULL);
-    }
+    /* The current leader may be waiting for our own counted request. This
+    ** pthread can own a main TG here while raw TLS names another universe.
+    ** Remote acknowledgements belong to the leader after its signal fence. */
+    if (self)
+      safepoint_ack_tg(g, self, 0, 0, 0, 0, NULL);
     if (expect == LJ_SAFEPOINT_RESUMABLE_LEADER &&
 	lj_gc2_resumable_epoch_continue(g))
       continue;

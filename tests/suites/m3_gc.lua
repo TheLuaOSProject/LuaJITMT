@@ -794,6 +794,10 @@ return function(add)
         pthread = pthread,
         env = { LJ_LOADLIB_STOPREQ_SO = loadlib_so }
       })
+      compile_and_run_c(t, t:tmp("lj_t-safepoint-independent-states"),
+                        "t-safepoint-independent-states.c", {
+        pthread = pthread, timeout = "30s"
+      })
 
       print("M3 safepoint handshake tests passed")
     end
