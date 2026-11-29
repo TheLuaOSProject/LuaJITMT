@@ -889,19 +889,17 @@ static void callback_frame_pop(CCallbackRuntime *cb)
     ccallback_L_rel(cb, NULL);
 }
 
-static int callback_auto_attach(CTState *cts, MSize slot)
+static lua_State *callback_slot_owner(CTState *cts, MSize slot)
 {
   lua_State **owner;
   lua_State *L;
   if (slot >= ctype_cb_sizeid_acq(cts))
-    return 0;
+    return NULL;
   owner = ctype_cb_owner_acq(cts);
   if (owner == NULL)
-    return 0;
+    return NULL;
   L = callback_owner_load(owner, slot);
-  if (L == NULL || G(L) != cts->g)
-    return 0;
-  return lj_threading_attach_wait(L);
+  return L && G(L) == cts->g ? L : NULL;
 }
 
 CCallbackRuntime * LJ_FASTCALL lj_ccallback_prepare(CTState *cts, MSize slot)
@@ -919,7 +917,14 @@ CCallbackRuntime * LJ_FASTCALL lj_ccallback_prepare(CTState *cts, MSize slot)
   tg = lj_thr_get_tg_fallback(cts->g);
   L = tg ? lj_tg_load_cur_L(tg) : NULL;
   if (LJ_UNLIKELY(L == NULL)) {
-    if (lj_thr_get_tg() == NULL && callback_auto_attach(cts, slot)) {
+    lua_State *owner = callback_slot_owner(cts, slot);
+    /* A saved callback can be the host's first entry after joining its
+    ** creator. A live slot can then resume the same main thread as Lua/C. */
+    if (owner && !tg) {
+      tg = lj_thr_api_tg(cts->g);
+      if (tg) L = lj_tg_load_cur_L(tg);
+    }
+    if (!L && owner && !lj_thr_get_tg() && lj_threading_attach_wait(owner)) {
       tg = lj_thr_get_tg_fallback(cts->g);
       L = tg ? lj_tg_load_cur_L(tg) : NULL;
       auto_detach = 1;

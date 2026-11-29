@@ -1,5 +1,6 @@
 /* Stock-compatible host calls after joining the thread that owned the VM. */
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,14 +12,43 @@
 
 #if defined(__linux__)
 enum Entry {
-  FULL_GC, STEP_GC, ALLOCATE, PCALL, CPCALL, LOAD, RESUME, SETMODE, ENTRY_COUNT
+  FULL_GC, STEP_GC, ALLOCATE, PCALL, CPCALL, LOAD, RESUME, SETMODE,
+  CALLBACK_INT, CALLBACK_MIXED, ENTRY_COUNT
 };
 
 typedef struct Host {
   lua_State *L, *co;
   enum Entry entry;
   int nested, finalized;
+  int (*integer_cb)(int, int);
+  double (*mixed_cb)(double, int, double, int);
 } Host;
+
+static void save_callbacks(lua_State *L, Host *host)
+{
+  lua_pushlightuserdata(L, &host->integer_cb);
+  lua_setglobal(L, "integer_result");
+  lua_pushlightuserdata(L, &host->mixed_cb);
+  lua_setglobal(L, "mixed_result");
+  assert(luaL_dostring(L,
+    "local ffi = require('ffi')\n"
+    "calls = 0\n"
+    "local function enter()\n"
+    "  calls = calls + 1\n"
+    "  collectgarbage('step', 2)\n"
+    "  local co, main = coroutine.running()\n"
+    "  return co == nil or main\n"
+    "end\n"
+    "local it = ffi.typeof('int (*)(int, int)')\n"
+    "local ft = ffi.typeof('double (*)(double, int, double, int)')\n"
+    "hold_i = ffi.cast(it, function(a,b) return enter() and a+2*b or -1 end)\n"
+    "hold_f = ffi.cast(ft, function(a,b,c,d)\n"
+    "  return enter() and a+2*b+4*c+8*d or -1\n"
+    "end)\n"
+    "ffi.cast(ffi.typeof('$ *', it), integer_result)[0] = hold_i\n"
+    "ffi.cast(ffi.typeof('$ *', ft), mixed_result)[0] = hold_f\n") == 0);
+  assert(host->integer_cb && host->mixed_cb);
+}
 
 static int finalize(lua_State *L)
 {
@@ -33,6 +63,8 @@ static void *create_state(void *arg)
   lua_State *L = host->L = luaL_newstate();
   assert(L);
   luaL_openlibs(L);
+  if (host->entry == CALLBACK_INT || host->entry == CALLBACK_MIXED)
+    save_callbacks(L, host);
   lua_gc(L, LUA_GCCOLLECT, 0);
   lua_gc(L, LUA_GCSTOP, 0);
   host->co = lua_newthread(L);
@@ -113,6 +145,19 @@ static void use_state(Host *host)
 			     "return ffi.new('int[1]', 42)[0]") == 0);
     assert(lua_tointeger(L, -1) == 42);
     break;
+  case CALLBACK_INT:
+  case CALLBACK_MIXED:
+    /* The host calls the saved machine address before using any Lua API on
+    ** this heap. Verify both the register arguments and the Lua thread. */
+    errno = EDOM;
+    if (host->entry == CALLBACK_INT)
+      assert(host->integer_cb(10, 16) == 42);
+    else
+      assert(host->mixed_cb(1.5, 7, 3.25, 11) == 116.5);
+    assert(errno == EDOM);
+    lua_getglobal(L, "calls");
+    assert(lua_tointeger(L, -1) == 1);
+    break;
   default:
     assert(0);
   }
@@ -149,7 +194,7 @@ int main(void)
   for (entry = 0; entry < ENTRY_COUNT; entry++) {
     for (nested = 0; nested < 2; nested++) {
       pthread_t thread;
-      Host host = { NULL, NULL, (enum Entry)entry, nested, 0 };
+      Host host = { .entry = (enum Entry)entry, .nested = nested };
       assert(pthread_create(&thread, NULL, create_state, &host) == 0);
       assert(pthread_join(thread, NULL) == 0);
       assert(pthread_create(&thread, NULL, relay_state, &host) == 0);
