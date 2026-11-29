@@ -13,6 +13,7 @@
 #include "lj_str.h"
 #include "lj_safepoint.h"
 #include "lj_tg.h"
+#include "lj_thr.h"
 
 static char held[LJ_HUGE_THRESHOLD + 1024];
 static const char *borrowed;
@@ -105,6 +106,30 @@ static int probe_huge_mapping(lua_State *L)
   return 1;
 }
 
+/* A short generated loop can run between two timer ticks. Watch the real
+** peer VM state continuously while keeping this thread open to handshakes. */
+static int observe_native_trace(lua_State *L, TGState *peer)
+{
+  LJNativeFrame frame;
+  uint64_t deadline = lj_thr_now_ns() + 1000000000ull;
+  int running = 0;
+  lj_native_enter_l(L, &frame);
+  do {
+    unsigned i;
+    for (i = 0; i < 128; i++) {
+      if (lj_tg_vmstate_load_acq(peer) > 0) {
+        running = 1;
+        break;
+      }
+      la_cpu_pause();
+    }
+    if (!running) lj_thr_sched_yield();
+  } while (!running && lj_thr_now_ns() < deadline);
+  (void)lj_native_leave_l(L, &frame);
+  lua_pushboolean(L, running);
+  return 1;
+}
+
 /* Sample the attached peer's actual native execution, not trace metadata. */
 static int worker_running_trace(lua_State *L)
 {
@@ -113,8 +138,7 @@ static int worker_running_trace(lua_State *L)
   while (peer && !lj_tg_flags_test_acq(peer, TGF_LUA_ALLOC))
     peer = lj_tg_next_acq(peer);
   assert(peer && mt_live_acq(g) == 1);
-  lua_pushboolean(L, lj_tg_vmstate_load_acq(peer) > 0);
-  return 1;
+  return observe_native_trace(L, peer);
 }
 
 static void run_reclamation(int use_jit, int pool)
@@ -190,13 +214,7 @@ static void run_reclamation(int use_jit, int pool)
     "  release()\n"
     "end\n"
     "if use_jit then\n"
-    "  local running\n"
-    "  for i = 1, 1000 do\n"
-    "    running = running_trace()\n"
-    "    if running then break end\n"
-    "    threading.sleep(0.001)\n"
-    "  end\n"
-    "  assert(running, 'worker did not execute a native trace')\n"
+    "  assert(running_trace(), 'worker did not execute a native trace')\n"
     "end\n"
     "local weak = setmetatable({('weak-value-'):rep(16)}, {__mode = 'v'})\n"
     "local finalized = 0\n"
@@ -550,7 +568,7 @@ static int main_running_trace(lua_State *L)
     la_store32_rel(&worker_sampled_main_trace, 1);
     return 0;
   } else {
-    lua_pushboolean(L, lj_tg_vmstate_load_acq(main) > 0);
+    return observe_native_trace(L, main);
   }
   return 1;
 }
@@ -580,13 +598,7 @@ static void check_worker_collection(int use_jit, int pool)
     "  end\n"
     "  probe(8)\n"
     "  if use_jit then\n"
-    "    local running\n"
-    "    for i = 1, 1000 do\n"
-    "      running = native()\n"
-    "      if running then break end\n"
-    "      threading.sleep(0.001)\n"
-    "    end\n"
-    "    assert(running, 'main did not execute a native trace')\n"
+    "    assert(native(), 'main did not execute a native trace')\n"
     "    collectgarbage('collect')\n"
     "    native(true)\n"
     "  end\n"
@@ -622,7 +634,8 @@ static void check_worker_collection(int use_jit, int pool)
     "end\n"
     "assert(count == 0 and keeper == ('main Lua dispatch value:'):rep(300))\n"
     "local joined, retired, mapping_retired = peer:join(10)\n"
-    "assert(joined and retired >= 600, 'worker did not retire string bodies')\n"
+    "assert(joined, retired)\n"
+    "assert(retired >= 600, 'worker did not retire string bodies')\n"
     "assert(mapping_retired, 'worker did not unmap an unreachable string')\n"
     "assert(threading.gcworkers(0) == pool)\n";
   lua_State *L = luaL_newstate();
