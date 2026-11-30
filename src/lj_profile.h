@@ -18,7 +18,7 @@
   (LJ_PROFILE_SIGPROF && (LJ_TARGET_X86ORX64 || \
    (LJ_TARGET_ARM64 && LJ_TARGET_OSX && !LJ_TARGET_IOS)))
 
-LJ_FUNC void LJ_FASTCALL lj_profile_interpreter(lua_State *L);
+LJ_FUNC int LJ_FASTCALL lj_profile_interpreter(lua_State *L);
 LJ_FUNC void LJ_FASTCALL lj_profile_owner_poll(lua_State *L);
 LJ_FUNC void lj_profile_start(lua_State *L, const char *mode,
                               luaJIT_profile_callback cb, void *data,

@@ -343,7 +343,8 @@ return function(add)
           build.compile_and_run_c(t, t:tmp("lj_t-profile-callback-roots"),
             "t-profile-callback-roots.c", {
               cflags = flags, timeout = "30s",
-              libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_profile_stop_hs" }
+              libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_profile_stop_hs",
+                       "-Wl,--wrap=lj_str_new" }
             })
           build.compile_and_run_c(t, t:tmp("lj_t-posix-signal-cell-reuse"),
             "t-posix-signal-cell-reuse.c", {

@@ -4,11 +4,14 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "lauxlib.h"
 #include "lualib.h"
 #include "luajit.h"
+#include "lj_err.h"
 #include "lj_safepoint.h"
+#include "lj_str.h"
 #include "lj_tg.h"
 
 static atomic_int paused, release_stop;
@@ -54,6 +57,47 @@ static int poke(lua_State *L)
   (void)L;
   assert(raise(SIGPROF) == 0);
   return 0;
+}
+
+/* Fail only the VM-state string lookup on the hidden callback coroutine. */
+static lua_State *setup_caller;
+GCstr *__real_lj_str_new(lua_State *L, const char *s, size_t len);
+
+GCstr *__wrap_lj_str_new(lua_State *L, const char *s, size_t len)
+{
+  if (setup_caller && L != setup_caller && len == 1) {
+    setup_caller = NULL;
+    lj_err_mem(L);
+  }
+  return __real_lj_str_new(L, s, len);
+}
+
+static int poke_fail(lua_State *L)
+{
+  setup_caller = L;
+  return poke(L);
+}
+
+static void check_setup_error(void)
+{
+  lua_State *L = luaL_newstate();
+  assert(L);
+  luaL_openlibs(L);
+  lua_register(L, "poke_fail", poke_fail);
+  lua_register(L, "poke", poke);
+  assert(luaL_dostring(L,
+    "p=require('jit.profile'); seen=0; "
+    "p.start('i1000000', function() seen=seen+1 end)") == 0);
+  assert(luaL_loadstring(L, "poke_fail(); local n=0; for i=1,128 do n=n+i end; return n") == 0);
+  assert(lua_pcall(L, 0, 1, 0) == LUA_ERRMEM);
+  assert(!setup_caller && lua_gettop(L) == 1);
+  assert(lua_type(L, -1) == LUA_TSTRING);
+  assert(strcmp(lua_tostring(L, -1), "not enough memory") == 0);
+  lua_pop(L, 1);
+  assert(luaL_dostring(L,
+    "assert(seen==0); poke(); local n=0; for i=1,128 do n=n+i end; "
+    "assert(seen==1); p.stop()") == 0);
+  lua_close(L);
 }
 
 static int stop_c(lua_State *L)
@@ -109,6 +153,7 @@ static void check(int active)
 
 int main(void)
 {
+  check_setup_error();
   check(0);
   check(1);
   puts("t-profile-callback-roots OK");

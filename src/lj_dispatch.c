@@ -952,13 +952,15 @@ void LJ_FASTCALL lj_dispatch_profile(lua_State *L, const BCIns *pc)
   void *cf = cframe_raw(L->cframe);
   const BCIns *oldpc = cframe_pc(cf);
   global_State *g;
+  int status;
   setcframe_pc(cf, pc);
   L->top = L->base + cur_topslot(pt, pc, cframe_multres_n(cf));
-  lj_profile_interpreter(L);
-  setcframe_pc(cf, oldpc);
+  status = lj_profile_interpreter(L);
+  if (!status) setcframe_pc(cf, oldpc);
   g = G(L);
   lj_tg_setcur_L(g, L);
   setvmstate(g, INTERP);
   ERRNO_RESTORE
+  if (LJ_UNLIKELY(status)) lj_err_throw(L, status);
 }
 #endif

@@ -1230,6 +1230,11 @@ static void jit_profile_callback(void *data, lua_State *L, int samples,
     oldtop = savestack(L2, L2->top);
     errcode = lj_vm_cpcall(L2, NULL, &ctx, jit_profile_callback_setup_cp);
     if (LJ_UNLIKELY(errcode)) {
+      /* Carry the caught value to the sampled stack before releasing the
+      ** callback coroutine. The interrupted frame reserves extra error slots. */
+      copyTV(L, L->top, L2->top-1);
+      lj_state_stack_pubtv(L, L, L->top);
+      L->top++;
       L2->top = restorestack(L2, oldtop);
       lj_state_dropresumeclaim(&claim);
       lj_err_throw(L, errcode);
