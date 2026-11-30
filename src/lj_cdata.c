@@ -699,7 +699,7 @@ int lj_cdata_get_l(lua_State *L, CTState *cts, CType *s, TValue *o,
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   }
 
-  return lj_cconv_tv_ct_l(L, cts, s, sid, o, sp);
+  return lj_cconv_read_field(L, cts, s, sid, o, sp);
 }
 
 /* -- C data setters ------------------------------------------------------ */
@@ -754,7 +754,7 @@ void lj_cdata_set_l(lua_State *L, CTState *cts, CType *d, CTypeID did,
     lj_err_caller(L, LJ_ERR_FFI_WRCONST);
   }
 
-  lj_cconv_ct_tv_l(L, cts, d, did, dp, o, 0);
+  lj_cconv_write_field(L, cts, d, did, dp, o);
 }
 
 #endif

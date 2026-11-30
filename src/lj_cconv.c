@@ -152,6 +152,85 @@ int lj_cconv_compatptr_l(lua_State *L, CTState *cts, CTypeID did,
   return 1;  /* Types are compatible. */
 }
 
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+/* Keep pointer, floating-point and integer representations intact across
+** conversion. Only naturally aligned scalar cells have a whole-word atomic
+** operation. Packed fields retain their exact width and byte address. */
+typedef union CConvWord {
+  uint8_t bytes[8];
+  uint8_t u8;
+  uint16_t u16;
+  uint32_t u32;
+  uint64_t u64;
+} CConvWord;
+
+typedef volatile uint8_t CConvAlias8;
+typedef volatile uint16_t CConvAlias16 __attribute__((__may_alias__));
+typedef volatile uint32_t CConvAlias32 __attribute__((__may_alias__));
+typedef volatile uint64_t CConvAlias64 __attribute__((__may_alias__));
+
+static LJ_AINLINE int cconv_isword(CTInfo info, CTSize size)
+{
+  return (ctype_isnum(info) || ctype_isenum(info) ||
+          (ctype_isptr(info) && !ctype_isref(info))) &&
+         (size == 1 || size == 2 || size == 4 || size == 8);
+}
+
+static LJ_AINLINE void cconv_loadword(CConvWord *w, const uint8_t *p,
+                                       CTSize size)
+{
+  if ((uintptr_t)p & (size-1u)) {
+    memcpy(w->bytes, p, size);
+  } else {
+    switch (size) {
+    case 1: w->u8 = __atomic_load_n((const CConvAlias8 *)p, __ATOMIC_RELAXED); break;
+    case 2: w->u16 = __atomic_load_n((const CConvAlias16 *)p, __ATOMIC_RELAXED); break;
+    case 4: w->u32 = __atomic_load_n((const CConvAlias32 *)p, __ATOMIC_RELAXED); break;
+    default: w->u64 = __atomic_load_n((const CConvAlias64 *)p, __ATOMIC_RELAXED); break;
+    }
+  }
+}
+
+static LJ_AINLINE void cconv_storeword(uint8_t *p, const CConvWord *w,
+                                        CTSize size)
+{
+  if ((uintptr_t)p & (size-1u)) {
+    memcpy(p, w->bytes, size);
+  } else {
+    switch (size) {
+    case 1: __atomic_store_n((CConvAlias8 *)p, w->u8, __ATOMIC_RELAXED); break;
+    case 2: __atomic_store_n((CConvAlias16 *)p, w->u16, __ATOMIC_RELAXED); break;
+    case 4: __atomic_store_n((CConvAlias32 *)p, w->u32, __ATOMIC_RELAXED); break;
+    default: __atomic_store_n((CConvAlias64 *)p, w->u64, __ATOMIC_RELAXED); break;
+    }
+  }
+}
+
+static LJ_AINLINE void cconv_updatebits(uint8_t *p, CTSize size,
+                                         uint32_t val, uint32_t mask)
+{
+  if ((uintptr_t)p & (size-1u)) {
+    uint32_t word = 0;
+    memcpy(&word, p, size);
+    word = (word & ~mask) | val;
+    memcpy(p, &word, size);
+  } else {
+#define CCONV_UPDATE_BITS(type, value_type) { \
+    type *cell = (type *)p; \
+    value_type old = __atomic_load_n(cell, __ATOMIC_RELAXED); \
+    while (!__atomic_compare_exchange_n(cell, &old, (value_type)((old & ~mask) | val), \
+             0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} \
+  }
+    switch (size) {
+    case 1: CCONV_UPDATE_BITS(CConvAlias8, uint8_t); break;
+    case 2: CCONV_UPDATE_BITS(CConvAlias16, uint16_t); break;
+    case 4: CCONV_UPDATE_BITS(CConvAlias32, uint32_t); break;
+    }
+#undef CCONV_UPDATE_BITS
+  }
+}
+#endif
+
 /* -- C type to C type conversion ----------------------------------------- */
 
 /* Convert C type to C type. Caveat: expects to get the raw CType!
@@ -488,6 +567,37 @@ int lj_cconv_tv_ct_l(lua_State *L, CTState *cts, CType *s, CTypeID sid,
   }
 }
 
+/* Scalar members are values. Aggregate reads still return a reference to the
+** original storage and aggregate writes keep the normal bulk conversion. */
+int lj_cconv_read_field(lua_State *L, CTState *cts, CType *ct, CTypeID id,
+                        TValue *o, uint8_t *p)
+{
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  CTSize size = ctype_size_acq(ct);
+  CConvWord w;
+  if (cconv_isword(ctype_info_acq(ct), size)) {
+    cconv_loadword(&w, p, size);
+    p = w.bytes;
+  }
+#endif
+  return lj_cconv_tv_ct_l(L, cts, ct, id, o, p);
+}
+
+void lj_cconv_write_field(lua_State *L, CTState *cts, CType *ct, CTypeID id,
+                          uint8_t *p, TValue *o)
+{
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  CTSize size = ctype_size_acq(ct);
+  if (cconv_isword(ctype_info_acq(ct), size)) {
+    CConvWord w;
+    lj_cconv_ct_tv_l(L, cts, ct, id, w.bytes, o, 0);
+    cconv_storeword(p, &w, size);
+    return;
+  }
+#endif
+  lj_cconv_ct_tv_l(L, cts, ct, id, p, o, 0);
+}
+
 /* Convert bitfield to TValue. */
 int lj_cconv_tv_bf_l(lua_State *L, CTState *cts, CType *s, TValue *o,
 		     uint8_t *sp)
@@ -496,6 +606,20 @@ int lj_cconv_tv_bf_l(lua_State *L, CTState *cts, CType *s, TValue *o,
   CTSize pos, bsz;
   uint32_t val;
   lj_assertCTS(ctype_isbitfield(info), "bitfield expected");
+  /* Check if a packed bitfield crosses a container boundary. */
+  pos = ctype_bitpos(info);
+  bsz = ctype_bitbsz(info);
+  lj_assertCTS(pos < 8*ctype_bitcsz(info), "bad bitfield position");
+  lj_assertCTS(bsz > 0 && bsz <= 8*ctype_bitcsz(info), "bad bitfield size");
+  if (ctype_bitcsz(info) > 4 || pos + bsz > 8*ctype_bitcsz(info))
+    lj_err_caller(L, LJ_ERR_FFI_NYIPACKBIT);
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  {
+    CConvWord word = { { 0 } };
+    cconv_loadword(&word, sp, ctype_bitcsz(info));
+    val = word.u32;
+  }
+#else
   /* NYI: packed bitfields may cause misaligned reads. */
   switch (ctype_bitcsz(info)) {
   case 4: val = *(uint32_t *)sp; break;
@@ -506,13 +630,7 @@ int lj_cconv_tv_bf_l(lua_State *L, CTState *cts, CType *s, TValue *o,
     val = 0;
     break;
   }
-  /* Check if a packed bitfield crosses a container boundary. */
-  pos = ctype_bitpos(info);
-  bsz = ctype_bitbsz(info);
-  lj_assertCTS(pos < 8*ctype_bitcsz(info), "bad bitfield position");
-  lj_assertCTS(bsz > 0 && bsz <= 8*ctype_bitcsz(info), "bad bitfield size");
-  if (pos + bsz > 8*ctype_bitcsz(info))
-    lj_err_caller(L, LJ_ERR_FFI_NYIPACKBIT);
+#endif
   if (!(info & CTF_BOOL)) {
     CTSize shift = 32 - bsz;
     if (!(info & CTF_UNSIGNED)) {
@@ -664,6 +782,9 @@ void lj_cconv_ct_tv_l(lua_State *L, CTState *cts, CType *d,
   CTInfo dinfo;
   CTSize dsize;
   void *tmpptr;
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  CConvWord source;
+#endif
   CTSize tmpenum;
   uint8_t tmpbool, *sp = (uint8_t *)&tmpptr;
   ctype_copy_rel(&dsnap, d);
@@ -710,6 +831,14 @@ void lj_cconv_ct_tv_l(lua_State *L, CTState *cts, CType *d,
 				 NULL, NULL);
 	  s = &ssnap;
 	}
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+        /* Scalar references may name another interpreter's field. Aggregate
+        ** and function operands retain the address used by pointer conversion. */
+        if (cconv_isword(ctype_info_acq(s), ctype_size_acq(s))) {
+          cconv_loadword(&source, sp, ctype_size_acq(s));
+          sp = source.bytes;
+        }
+#endif
 	goto doconv;
       }
     }
@@ -823,10 +952,13 @@ void lj_cconv_bf_tv_l(lua_State *L, CTState *cts, CType *d, uint8_t *dp,
   lj_assertCTS(pos < 8*ctype_bitcsz(info), "bad bitfield position");
   lj_assertCTS(bsz > 0 && bsz <= 8*ctype_bitcsz(info), "bad bitfield size");
   /* Check if a packed bitfield crosses a container boundary. */
-  if (pos + bsz > 8*ctype_bitcsz(info))
+  if (ctype_bitcsz(info) > 4 || pos + bsz > 8*ctype_bitcsz(info))
     lj_err_caller(L, LJ_ERR_FFI_NYIPACKBIT);
-  mask = ((1u << bsz) - 1u) << pos;
+  mask = (UINT32_MAX >> (32-bsz)) << pos;
   val = (val << pos) & mask;
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  cconv_updatebits(dp, ctype_bitcsz(info), val, mask);
+#else
   /* NYI: packed bitfields may cause misaligned reads/writes. */
   switch (ctype_bitcsz(info)) {
   case 4: *(uint32_t *)dp = (*(uint32_t *)dp & ~mask) | (uint32_t)val; break;
@@ -836,6 +968,7 @@ void lj_cconv_bf_tv_l(lua_State *L, CTState *cts, CType *d, uint8_t *dp,
     lj_assertCTS(0, "bad bitfield container size %d", ctype_bitcsz(info));
     break;
   }
+#endif
 }
 
 /* -- Initialize C type with TValues -------------------------------------- */

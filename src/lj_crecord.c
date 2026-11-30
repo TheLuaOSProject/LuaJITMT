@@ -1770,24 +1770,18 @@ void LJ_FASTCALL recff_cdata_index(jit_State *J, RecordFFData *rd)
   CTSize ctsize = ctype_size_acq(ct);
   CTypeID sid = 0;
 
-  /*
-  ** Racy shared cdata payload access is VM-safe in the interpreter, but traced
-  ** C field loads/stores of existing runtime cdata still need a stronger
-  ** MT root/aliasing protocol before worker-triggered GC can run concurrently
-  ** with them. Use the sticky runtime-shared predicate, not the instantaneous
-  ** live-thread count: a trace recorded between two worker generations would
-  ** otherwise survive into the next generation without the first-activation
-  ** flush. Cdata allocated inside this trace remains owned by the trace and
-  ** keeps the stock CNEW/CNEWI field fast path.
-  */
+  /* A freshly boxed pointer may name shared storage; an inline allocation
+  ** may already have escaped. Direct calls to the base metamethod must also
+  ** use the interpreter's aligned atomic loads/stores and bitfield updates.
+  ** Pre-activation traces are flushed on the first worker activation. */
   if (lj_record_mt_runtime_shared(J2G(J), J->L)) {
-    if (tref_isk(ptr)) {
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+    lj_trace_err(J, LJ_TRERR_NYICONV);
+#else
+    if (tref_isk(ptr) ||
+        (IR(tref_ref(ptr))->o != IR_CNEW && IR(tref_ref(ptr))->o != IR_CNEWI))
       lj_trace_err(J, LJ_TRERR_NYICONV);
-    } else {
-      IROp op = IR(tref_ref(ptr))->o;
-      if (op != IR_CNEW && op != IR_CNEWI)
-	lj_trace_err(J, LJ_TRERR_NYICONV);
-    }
+#endif
   }
 
   /* Resolve pointer or reference for cdata object. */

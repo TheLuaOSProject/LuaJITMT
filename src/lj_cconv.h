@@ -61,6 +61,10 @@ LJ_FUNC void lj_cconv_ct_ct_l(lua_State *L, CTState *cts, CType *d,
 			      uint8_t *dp, uint8_t *sp, CTInfo flags);
 LJ_FUNC int lj_cconv_tv_ct_l(lua_State *L, CTState *cts, CType *s,
 			     CTypeID sid, TValue *o, uint8_t *sp);
+LJ_FUNC int lj_cconv_read_field(lua_State *L, CTState *cts, CType *ct,
+                                CTypeID id, TValue *o, uint8_t *p);
+LJ_FUNC void lj_cconv_write_field(lua_State *L, CTState *cts, CType *ct,
+                                  CTypeID id, uint8_t *p, TValue *o);
 LJ_FUNC int lj_cconv_tv_bf_l(lua_State *L, CTState *cts, CType *s,
 			     TValue *o, uint8_t *sp);
 LJ_FUNC void lj_cconv_ct_tv_l(lua_State *L, CTState *cts, CType *d,

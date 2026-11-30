@@ -698,6 +698,23 @@ applies even to <tt>char</tt> pointers, unlike C99). Type punning
 through unions is explicitly detected and allowed.
 </p>
 
+<p>
+On Linux x64, workers can read and write the same naturally aligned
+1-, 2-, 4- or 8-byte numeric, enum or pointer field or array element
+through cdata indexing. Each access is a relaxed atomic operation.
+Writes to separate bitfields in the same aligned 1-, 2- or 4-byte
+container preserve each other's bits. After the first worker starts,
+the interpreter performs these accesses even when the JIT is enabled.
+</p>
+<p>
+Use external synchronization for concurrent accesses to unaligned
+storage, aggregate assignments, <tt>ffi.copy</tt>, <tt>ffi.fill</tt>,
+overlapping cells of different widths or ordinary loads and stores by
+native C code. A Lua read followed by a write is two operations.
+Use a channel or another synchronization primitive to publish other data
+between workers.
+</p>
+
 <h3 id="cdata_call">Calling a cdata object</h3>
 <ul>
 
