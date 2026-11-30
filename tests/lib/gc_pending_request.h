@@ -2,23 +2,24 @@
 #define TEST_GC_PENDING_REQUEST_H
 
 #include <assert.h>
-#include <stdio.h>
-#include <string.h>
 #include "lj_gc2.h"
 
-/* String allocation requests a cycle at its accounting threshold. A real C
-** frame keeps the outer C API string checkpoint from driving that request
-** before the fixture can race STOP or RESTART with a native attachment. */
-static int request_gc_through_strings(lua_State *L)
+/* An accounting flush after a completed IDLE epoch may defer its trigger
+** check once. Spend that flush below the hard limit, then cross the request
+** threshold in one allocation without driving the pending cycle in a later
+** C API checkpoint. */
+static int request_gc_through_allocation(lua_State *L)
 {
   global_State *g = G(L);
-  uint32_t i;
-  for (i = 0; i < 8192 && gc2_cycle_leader_acq(g) == 0; i++) {
-    char buf[65];
-    int n = snprintf(buf, sizeof(buf), "stop-overlap:%08x:", i);
-    assert(n > 0 && n < 64);
-    memset(buf + n, 'x', 64u - (unsigned)n);
-    lua_pushlstring(L, buf, 64);
+  uint64_t since, trigger = lj_gc2_trigger_load(g);
+  size_t bytes = LJ_GC2_ACCT_FLUSH;
+  (void)lua_newuserdata(L, LJ_GC2_ACCT_FLUSH);
+  lua_pop(L, 1);
+  if (!gc2_cycle_leader_acq(g)) {
+    since = lj_gc2_alloc_since_load(g);
+    if (since < trigger) bytes += (size_t)(trigger - since);
+    assert(since + bytes < lj_gc2_hard_load(g));
+    (void)lua_newuserdata(L, bytes);
     lua_pop(L, 1);
   }
   return 0;

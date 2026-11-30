@@ -117,7 +117,7 @@ int main(void)
   assert(pthread_create(&attach, NULL, attach_main, NULL) == 0);
   wait_for(&probe.attached);
   assert(lj_gc_mt_threshold_load(g) != LJ_MAX_MEM);
-  assert(lua_cpcall(L, request_gc_through_strings, NULL) == 0);
+  assert(lua_cpcall(L, request_gc_through_allocation, NULL) == 0);
   assert(gc2_cycle_leader_acq(g) != 0 && gc2_phase_acq(g) == LJ_GC2_IDLE);
   /* The pending trigger can leave part of its allocation batch local. */
   (void)lj_gc2_flush_alloc(g, L2TG(L));

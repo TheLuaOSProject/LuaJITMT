@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-11-30
 
+- The automatic-collection control fixtures allocated thousands of strings to request a collection, but eight entire cycles could finish before attachment, leaving no pending request to test. They now allocate across the measured request threshold and verify the request while still below the hard limit. Both compilers passed the full registered GC-control suite, including STOP, RESTART and finalizer cases; 60 additional attachment and detachment schedules passed.
+
 - On `9baa46624`, the exact GCC TSan rerun of the previously failing seed 523 finished in 3,601.8 seconds with three Lua workers, two collectors, 4,204 verified batches and 191,286 background full collections. TSan reported no race. A separate unsuppressed full x64 TSan gate ran with the aligned cdata changes in `0e59bf50e` and passed all stock source and bytecode cases, 768 resize rounds, the FFI contention fixture and all mixed collector modes. Its trace audit observed native root exits in 18 of 20 workloads. The bytecode stage used a 600-second timeout under instrumentation.
 
 - The native FFI frame scanner fixture observed a mark from an earlier cycle. Creating its table started major cycle 11 and allocated it black. The later explicit MARK was deferred because the fixture had already published a native frame, so the cycle counter stayed at 11. The fixture now verifies a new major cycle before publishing the frame and tests the scanner's exact roots and retry in that cycle. The registered GCC and Clang XSAVE suites and 80 native runs across five builds passed.

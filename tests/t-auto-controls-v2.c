@@ -4,6 +4,7 @@
 #define main retention_main
 #include "t-string-retention.c"
 #undef main
+#include "lib/gc_pending_request.h"
 
 static TGState *observed_tg;
 static uint32_t native_entries;
@@ -35,19 +36,19 @@ static int publish_by_allocating(lua_State *L)
   uint32_t i;
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_cycle_leader_acq(g) == 0);
-  for (i = 0; i < 8192; i++) {
+  for (i = 0; i < 32 && gc2_cycle_leader_acq(g) == 0; i++) {
     char buf[PAYLOAD + 1];
     make_bytes(buf, 0, 71, i);
     lua_pushlstring(L, buf, PAYLOAD);
     lua_pop(L, 1);
-    if (gc2_cycle_leader_acq(g) != 0) break;
   }
-  assert(i < 8192);
+  if (gc2_cycle_leader_acq(g) == 0) request_gc_through_allocation(L);
+  assert(i != 0 && gc2_cycle_leader_acq(g) != 0);
   assert(gc2_cycle_starts_acq(g) == starts);
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(lj_tg_local_total_acq(L2TG(L)) < LJ_GC2_ACCT_FLUSH);
   assert(lj_gc2_alloc_since_load(g) <= lj_gc2_hard_load(g));
-  *count = i + 1;
+  *count = i;
   return 0;
 }
 
