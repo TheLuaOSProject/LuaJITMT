@@ -7,6 +7,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "lauxlib.h"
 #include "lj_atomic.h"
 #include "lj_err.h"
 #include "lj_debug.h"
@@ -851,66 +852,118 @@ void lj_debug_dumpstack(lua_State *L, SBuf *sb, const char *fmt, int depth)
 #define TRACEBACK_LEVELS1	12
 #define TRACEBACK_LEVELS2	10
 
-LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
-				int level)
+/* Build the visible frames while the source stack owns every function and
+** debug name. No Lua call or allocation may occur during this snapshot. */
+typedef struct TracebackText {
+  char *data;
+  size_t cap, len;
+} TracebackText;
+
+static void traceback_put(TracebackText *b, const char *s, size_t n)
 {
-  int top = (int)(L->top - L->base);
+  if (b->len > LJ_MAX_STR || n > LJ_MAX_STR - b->len) {
+    b->len = (size_t)LJ_MAX_STR + 1;
+    return;
+  }
+  if (b->len + n <= b->cap) memcpy(b->data+b->len, s, n);
+  b->len += n;
+}
+
+#define traceback_lit(b, s) traceback_put((b), "" s, sizeof(s)-1)
+
+static void traceback_int(TracebackText *b, int n)
+{
+  char tmp[STRFMT_MAXBUF_INT];
+  char *end = lj_strfmt_wint(tmp, n);
+  traceback_put(b, tmp, (size_t)(end-tmp));
+}
+
+static void traceback_capture(lua_State *L, int level, TracebackText *b)
+{
   int lim = TRACEBACK_LEVELS1;
   lj_Debug ar;
-  if (msg) lua_pushfstring(L, "%s\n", msg);
-  lua_pushliteral(L, "stack traceback:");
-  for (;;) {
-    LJStateClaim claim;
+  b->len = 0;
+  traceback_lit(b, "stack traceback:");
+  if (level < 0 || level > L->base-tvref(L->stack)) return;
+  while (lj_debug_getstack_claimed(L, level, &ar)) {
     GCfunc *fn;
-    if (L != L1 && !lj_state_tryclaim(L1, lj_thr_api_id(G(L)), &claim))
-      lj_err_callermsg(L, "thread busy");
-    if (!lj_debug_getstack_claimed(L1, level++, &ar)) {
-      if (L != L1) lj_state_dropclaim(&claim);
-      break;
-    }
+    level++;
     if (level > lim) {
-      int has_tail;
-      has_tail = lj_debug_getstack_claimed(L1, level + TRACEBACK_LEVELS2,
-					   &ar);
-      if (!has_tail) {
-	level--;
-	if (L != L1) lj_state_dropclaim(&claim);
+      if (!lj_debug_getstack_claimed(L, level + TRACEBACK_LEVELS2, &ar)) {
+        level--;
       } else {
-	int tail_ci;
-	lj_debug_getstack_claimed(L1, -10, &ar);
-	tail_ci = ar.i_ci;
-	if (L != L1) lj_state_dropclaim(&claim);
-	lua_pushliteral(L, "\n\t...");
-	level = tail_ci - TRACEBACK_LEVELS2;
+        traceback_lit(b, "\n\t...");
+        lj_debug_getstack_claimed(L, -10, &ar);
+        level = ar.i_ci - TRACEBACK_LEVELS2;
       }
-      lim = 2147483647;
+      lim = INT32_MAX;
       continue;
     }
-    if (!lj_debug_getinfo_claimed(L1, "Snlf", &ar, 0, NULL, &fn, NULL)) {
-      if (L != L1) lj_state_dropclaim(&claim);
-      lj_err_callermsg(L, "invalid traceback option");
-    }
-    if (L != L1) lj_state_dropclaim(&claim);
-    if (isffunc(fn) && !*ar.namewhat)
-      lua_pushfstring(L, "\n\t[builtin#%d]:", fn->c.ffid);
-    else
-      lua_pushfstring(L, "\n\t%s:", ar.short_src);
-    if (ar.currentline > 0)
-      lua_pushfstring(L, "%d:", ar.currentline);
-    if (*ar.namewhat) {
-      lua_pushfstring(L, " in function " LUA_QS, ar.name);
+    (void)lj_debug_getinfo_claimed(L, "Snlf", &ar, 0, NULL, &fn, NULL);
+    traceback_lit(b, "\n\t");
+    if (isffunc(fn) && !*ar.namewhat) {
+      traceback_lit(b, "[builtin#");
+      traceback_int(b, fn->c.ffid);
+      traceback_lit(b, "]");
     } else {
-      if (*ar.what == 'm') {
-	lua_pushliteral(L, " in main chunk");
-      } else if (*ar.what == 'C') {
-	lua_pushfstring(L, " at %p", fn->c.f);
-      } else {
-	lua_pushfstring(L, " in function <%s:%d>",
-			ar.short_src, ar.linedefined);
-      }
+      traceback_put(b, ar.short_src, strlen(ar.short_src));
     }
-    if ((int)(L->top - L->base) - top >= 15)
-      lua_concat(L, (int)(L->top - L->base) - top);
+    traceback_lit(b, ":");
+    if (ar.currentline > 0) {
+      traceback_int(b, ar.currentline);
+      traceback_lit(b, ":");
+    }
+    if (*ar.namewhat) {
+      traceback_lit(b, " in function '");
+      traceback_put(b, ar.name, strlen(ar.name));
+      traceback_lit(b, "'");
+    } else if (*ar.what == 'm') {
+      traceback_lit(b, " in main chunk");
+    } else if (*ar.what == 'C') {
+      char tmp[STRFMT_MAXBUF_PTR];
+      char *end = lj_strfmt_wptr(tmp, fn->c.f);
+      traceback_lit(b, " at ");
+      traceback_put(b, tmp, (size_t)(end-tmp));
+    } else {
+      traceback_lit(b, " in function <");
+      traceback_put(b, ar.short_src, strlen(ar.short_src));
+      traceback_lit(b, ":");
+      traceback_int(b, ar.linedefined);
+      traceback_lit(b, ">");
+    }
   }
-  lua_concat(L, (int)(L->top - L->base) - top);
+}
+
+LUALIB_API void luaL_traceback(lua_State *L, lua_State *L1, const char *msg,
+                              int level)
+{
+  char local[1024];
+  TracebackText b = { local, sizeof(local), 0 };
+  lua_State *work;
+  LJStateClaim claim;
+  int scratch = 0;
+  (void)lua_gettop(L);  /* Reject a busy destination before preparing output. */
+  work = debug_errstate(L);
+  if (msg) lua_pushfstring(work, "%s\n", msg);
+  for (;;) {
+    if (!lj_state_tryclaim(L1, lj_thr_api_id(G(L1)), &claim))
+      lj_err_callermsg(work, "thread busy");
+    traceback_capture(L1, level, &b);
+    lj_state_dropclaim(&claim);
+    if (b.len <= b.cap) break;
+    if (b.len > LJ_MAX_STR) lj_err_msg(work, LJ_ERR_STROV);
+    if (scratch) lua_pop(work, 1);
+    /* A long name or traceback needs more space. Recheck the complete
+    ** snapshot after allocation, which can run finalizers or the host. */
+    b.cap = b.len;
+    b.data = (char *)lua_newuserdata(work, b.cap);
+    scratch = 1;
+  }
+  lua_pushlstring(work, b.data, b.len);
+  if (scratch) lua_remove(work, -2);
+  if (msg) lua_concat(work, 2);
+  if (work != L) {
+    luaL_checkstack(L, 1, NULL);
+    lua_xmove(work, L, 1);
+  }
 }

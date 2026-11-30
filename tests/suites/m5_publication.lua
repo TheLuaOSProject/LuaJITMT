@@ -577,6 +577,9 @@ return function(add)
         build_and_run_c(t, t:tmp("lj_t-api-resume-error"), "t-api-resume-error.c", {
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_str_new" }
         })
+        build_and_run_c(t, t:tmp("lj_t-api-traceback"), "t-api-traceback.c", {
+          libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_str_new" }
+        })
       end
       print("M5 lua_State owner behavior passed")
     end
