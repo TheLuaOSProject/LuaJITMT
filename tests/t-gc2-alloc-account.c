@@ -856,7 +856,14 @@ int main(void)
   lj_gc2_cycle_to_idle(g);
   assert(la_load32_acq(&g->gc2.minor_sweep_enabled) == 0);
   assert(la_load32_acq(&g->gc2.minor_roots_enabled) == 0);
-  lua_newtable(L);
+  /* This test starts the next cycle explicitly after queuing its parent. */
+  {
+    GCSize threshold = lj_gc_threshold_load(g);
+    lj_gc_threshold_store(g, LJ_MAX_MEM);
+    lua_newtable(L);
+    lj_gc_threshold_store(g, threshold);
+  }
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   parent = tabV(L->top - 1);
   assert(lj_gc2_test_ssb_push(g, obj2gco(parent)) == 1);
   assert(!lj_gc2_test_ssb_empty(g));
