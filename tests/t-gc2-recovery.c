@@ -2081,10 +2081,18 @@ static void test_huge_sweep_saturated_reader_failclosed(void)
 
     /* Remove reader saturation before waking the stale writer so the tokens
     ** themselves cannot explain its loss. Durable MARK plus sticky
-    ** NO_RECLAIM must remain sufficient after the final release. */
-    for (i = 0; i < LJ_ARENA_HUGE_READER_MAX; i++)
+    ** NO_RECLAIM must remain sufficient after the final release. The final
+    ** counted reader records sweep progress in its pinned arena header, which
+    ** shares this page with the object. */
+    for (i = 0; i < LJ_ARENA_HUGE_READER_MAX - 1u; i++)
       assert(lj_arena_hugetab_reader_release(&readers[i], NULL) ==
 	     LJ_ARENA_HUGE_READER_RELEASED);
+    assert(lj_arena_hugetab_lookup(&f.tg->huge, ud, &hi) == 1 &&
+           hi.readers == 1u);
+    assert(mprotect(body_page, (size_t)pagesize, PROT_READ | PROT_WRITE) == 0);
+    assert(lj_arena_hugetab_reader_release(&readers[i], NULL) ==
+           LJ_ARENA_HUGE_READER_RELEASED);
+    assert(mprotect(body_page, (size_t)pagesize, PROT_NONE) == 0);
     free(readers);
     assert(lj_arena_hugetab_lookup(&f.tg->huge, ud, &hi) == 1);
     assert(hi.readers == 0u);
