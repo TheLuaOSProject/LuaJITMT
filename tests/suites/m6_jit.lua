@@ -3066,6 +3066,11 @@ assert(live >= 4, live)
       build_and_run_c(t, t:tmp("lj_t-jit-util-tracesnap-getpos"),
                       "t-jit-util-tracesnap-getpos.c",
                       { build = false, timeout = "20s" })
+      build_and_run_c(t, t:tmp("lj_t-jit-util-recorder"),
+                      "t-jit-util-recorder.c", {
+        build = false, timeout = "40s",
+        libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_record_ins" }
+      })
       print("M6 jit.util tracesnap PC-position behavior passed")
     end
   })

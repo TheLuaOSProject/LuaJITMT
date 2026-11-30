@@ -659,10 +659,9 @@ static GCtrace *jit_current_trace(lua_State *L, TraceNo tr)
 {
   jit_State *J = L2J(L);
   lua_State *owner = jit_owner_l_acq(J);
-  if (tr > 0 && lj_trace_state_load(J) != LJ_TRACE_IDLE &&
-      trace_traceno_acq(&J->cur) == tr &&
-      owner == L && lj_jit_token_held_l(L, J) && lj_jit_token_held(J) &&
-      lj_trace_state_load(J) != LJ_TRACE_IDLE) {
+  if (tr > 0 && owner == L && lj_jit_token_held_l(L, J) &&
+      lj_jit_token_held(J) && lj_trace_state_load(J) != LJ_TRACE_IDLE &&
+      trace_traceno_acq(&J->cur) == tr) {
     /*
     ** RECORD vmevents expose the pending trace number before trace_stop()
     ** publishes a body in the trace vector. The recorder owns J->cur under the
@@ -710,16 +709,15 @@ typedef struct JitTraceRead {
   GCtrace *native;
 } JitTraceRead;
 
-/* A committed trace stores its header and IR in one allocation. Bind a
-** typed lease to its exact vector slot when a metadata collector is active.
-** The recorder token also keeps the owner-private J->cur IR buffer stable. */
+/* A committed trace stores its header, IR and snapshots in one allocation.
+** SMR protects its lifetime even while a peer records or retires traces.
+** Under metadata reclamation retain the exact published slot and body.
+** Only the recorder's own callback can inspect its private J->cur. */
 static GCtrace *jit_trace_read_body(lua_State *L, TraceNo tr, JitTraceRead *read)
 {
   global_State *g = G(L);
   jit_State *J = L2J(L);
   GCtrace *T;
-  read->token = jit_trace_read_lock(L, J);
-  if (read->token < 0) return NULL;
   read->smr = lj_gc2_smr_read_try(g);
   if (read->smr) return jit_checktrace_tr(L, tr);
   if (!tr || gc2_smr_reclaiming_acq(g) != LJ_GC2_SMR_META_EXCLUSIVE)
@@ -728,11 +726,14 @@ static GCtrace *jit_trace_read_body(lua_State *L, TraceNo tr, JitTraceRead *read
   return T ? T : lj_trace_published_lease(J, tr, &read->body);
 }
 
-/* Native pins cover the separately mapped machine code and exit stubs. The
-** recorder owns the unfinished code of its own current trace until return. */
+/* The recorder token excludes concurrent machine code patching. Native pins
+** cover the separate code mapping when the reader has no SMR admission. */
 static GCtrace *jit_trace_read_code(lua_State *L, TraceNo tr, JitTraceRead *read)
 {
-  GCtrace *T = jit_trace_read_body(L, tr, read);
+  GCtrace *T;
+  read->token = jit_trace_read_lock(L, L2J(L));
+  if (read->token < 0) return NULL;
+  T = jit_trace_read_body(L, tr, read);
   if (T && !read->smr && T != &L2J(L)->cur) {
     if (!lj_trace_native_pin(T)) return NULL;
     read->native = T;
