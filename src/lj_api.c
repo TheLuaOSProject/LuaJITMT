@@ -3790,11 +3790,11 @@ static TValue *api_call_base(lua_State *L, int nargs)
 LUA_API void lua_call(lua_State *L, int nargs, int nresults)
 {
   LJStateClaim claim;
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
+    lj_err_callermsg(api_errstate(L), "thread busy");
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
   lj_checkapi_slot(nargs+1);
-  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
-    lj_err_callermsg(api_errstate(L), "thread busy");
   if (claim.release) {
     global_State *g = G(L);
     uint8_t oldh = hook_save(g);
@@ -3813,16 +3813,17 @@ LUA_API void lua_call(lua_State *L, int nargs, int nresults)
 LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
 {
   global_State *g = G(L);
-  uint8_t oldh = hook_save(g);
+  uint8_t oldh;
   LJStateClaim claim;
   TValue *base;
   ptrdiff_t ef;
   int status, certify_main;
+  if (!lj_state_resumeclaim(L, lj_thr_api_id(g), &claim))
+    lj_err_callermsg(api_errstate(L), "thread busy");
+  oldh = hook_save(g);
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
   lj_checkapi_slot(nargs+1);
-  if (!lj_state_resumeclaim(L, lj_thr_api_id(g), &claim))
-    lj_err_callermsg(api_errstate(L), "thread busy");
   if (errfunc == 0) {
     ef = 0;
   } else {
@@ -3869,13 +3870,14 @@ static TValue *cpcall(lua_State *L, lua_CFunction func, void *ud)
 LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
 {
   global_State *g = G(L);
-  uint8_t oldh = hook_save(g);
+  uint8_t oldh;
   LJStateClaim claim;
   int status;
-  lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
-	      "thread called in wrong state %d", L->status);
   if (!lj_state_resumeclaim(L, lj_thr_api_id(g), &claim))
     lj_err_callermsg(api_errstate(L), "thread busy");
+  oldh = hook_save(g);
+  lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
+	      "thread called in wrong state %d", L->status);
   status = lj_vm_cpcall(L, func, ud, cpcall);
   if (status) hook_restore(g, oldh);
   lj_state_dropresumeclaim(&claim);

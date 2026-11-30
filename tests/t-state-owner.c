@@ -15,6 +15,7 @@
 #include "luajit.h"
 
 #include "lj_obj.h"
+#include "lj_safepoint.h"
 #include "lj_thr.h"
 #include "lj_tg.h"
 
@@ -1432,35 +1433,46 @@ static int busy_lua_resume(lua_State *L)
   return 0;
 }
 
+/* Keep a real worker inside a zero-argument native call while another actor
+** tries each public call entry. Its empty stack belongs to the worker. */
+static void *busy_worker;
+static uint32_t release_worker;
+
+static int hold_empty_frame(lua_State *L)
+{
+  assert(lua_gettop(L) == 0);
+  lj_native_enter(L2TG(L));
+  la_storeptr_rel(&busy_worker, L);
+  while (!la_load32_acq(&release_worker))
+    lj_thr_sched_yield();
+  lj_safepoint_checkstop(L, lj_native_leave(L));
+  return 0;
+}
+
+static int worker_in_frame(lua_State *L)
+{
+  lua_pushboolean(L, la_loadptr_acq(&busy_worker) != NULL);
+  return 1;
+}
+
 static int busy_lua_call(lua_State *L)
 {
-  uint32_t tid = lj_thr_current_id(G(L));
-  lua_State *co = lua_newthread(L);
-  assert(lj_state_claim(co, tid));
-  lua_pushcfunction(co, resume_return);
-  lj_state_release(co, tid);
-  lj_state_owner_rel(co, foreign_tid(L));
-  lua_call(co, 0, 0);
+  (void)L;
+  lua_call((lua_State *)la_loadptr_acq(&busy_worker), 0, 0);
   return 0;
 }
 
 static int busy_lua_pcall(lua_State *L)
 {
-  uint32_t tid = lj_thr_current_id(G(L));
-  lua_State *co = lua_newthread(L);
-  assert(lj_state_claim(co, tid));
-  lua_pushcfunction(co, resume_return);
-  lj_state_release(co, tid);
-  lj_state_owner_rel(co, foreign_tid(L));
-  (void)lua_pcall(co, 0, 0, 0);
+  (void)L;
+  (void)lua_pcall((lua_State *)la_loadptr_acq(&busy_worker), 0, 0, 0);
   return 0;
 }
 
 static int busy_lua_cpcall(lua_State *L)
 {
-  lua_State *co = lua_newthread(L);
-  lj_state_owner_rel(co, foreign_tid(L));
-  (void)lua_cpcall(co, resume_return, NULL);
+  (void)L;
+  (void)lua_cpcall((lua_State *)la_loadptr_acq(&busy_worker), resume_return, NULL);
   return 0;
 }
 
@@ -1802,9 +1814,20 @@ int main(void)
   expect_thread_busy(L, busy_lua_setfenv_function,
 		     "busy lua_setfenv function");
   expect_thread_busy(L, busy_lua_setfenv_udata, "busy lua_setfenv udata");
+  lua_register(L, "hold_empty_frame", hold_empty_frame);
+  lua_register(L, "worker_in_frame", worker_in_frame);
+  ljt_lua_assert_ok(L, luaL_dostring(L,
+    "local t = require('threading')\n"
+    "active_worker = assert(t.spawn(function() hold_empty_frame(); return 71 end))\n"
+    "while not worker_in_frame() do end"), "park worker with an empty stack");
   expect_thread_busy(L, busy_lua_call, "busy lua_call");
   expect_thread_busy(L, busy_lua_pcall, "busy lua_pcall");
   expect_thread_busy(L, busy_lua_cpcall, "busy lua_cpcall");
+  la_store32_rel(&release_worker, 1);
+  ljt_lua_assert_ok(L, luaL_dostring(L,
+    "local ok, v = active_worker:join(10); assert(ok and v == 71)"),
+    "resume worker after concurrent calls");
+  la_storeptr_rel(&busy_worker, NULL);
   expect_thread_busy(L, busy_lua_resume, "busy lua_resume");
   expect_thread_busy(L, busy_lua_load, "busy lua_load");
   expect_thread_busy(L, busy_luaL_loadfile, "busy luaL_loadfile");
