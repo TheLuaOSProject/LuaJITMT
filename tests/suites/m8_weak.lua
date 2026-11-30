@@ -54,6 +54,16 @@ local function run_finalizer_error_native_stdio(t, opts)
   }, "captured output")
 end
 
+local function run_c_matrix(t, suffix, cflags)
+  for _, name in ipairs(M8_C_FIXTURES) do
+    -- Traversal also collects and verifies the 4096-entry cdata finalizer cohort.
+    build.compile_and_run_c(t, t:tmp("lj_" .. name .. suffix), name .. ".c", {
+      cflags = cflags,
+      timeout = name == "t-gc2-traverse" and "60s" or "20s"
+    })
+  end
+end
+
 local function run_default_matrix(t)
   t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
   run_finalizer_error_native_stdio(t, { build = false })
@@ -63,11 +73,7 @@ local function run_default_matrix(t)
   run_luajit_script_jit_modes(t, "t-gc2-finalizer-peer-collect.lua", nil,
                               { timeout = "30s" })
   run_luajit_script_jit_modes(t, "t-ffi-gc-finreg.lua", { "3", "72" })
-  build.run_c_fixtures(t, M8_C_FIXTURES, {
-    output_suffix = "_m8",
-    cflags = gc2_test_cflags,
-    timeout = "20s"
-  })
+  run_c_matrix(t, "_m8", gc2_test_cflags)
 end
 
 local function run_paranoia_matrix(t)
@@ -80,11 +86,7 @@ local function run_paranoia_matrix(t)
       LJ_M8_FINALIZER_SPAWN = "0"
     }
   })
-  build.run_c_fixtures(t, M8_C_FIXTURES, {
-    output_suffix = "_m8_paranoia",
-    cflags = xcflags,
-    timeout = "20s"
-  })
+  run_c_matrix(t, "_m8_paranoia", xcflags)
 end
 
 return function(add)
