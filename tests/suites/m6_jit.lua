@@ -42,6 +42,7 @@ end
 
 local m6_cases = {
   "m6_dispatch_redispatch",
+  "m6_trace_error_handler",
   "m6_jit_hotcount_generation",
   "m6_jit_token",
   "m6_jit_recorder_safepoint_admission",
@@ -804,6 +805,17 @@ return function(add)
         })
       end)
       print("M6 side-publication admission and cleanup passed")
+    end
+  })
+
+  add({
+    name = "m6_trace_error_handler",
+    description = "C protected-call handlers across trace exits and collection",
+    run = function(t)
+      if t.target_arch ~= "x64" then return end
+      t:build({ quiet = true })
+      build_and_run_c(t, t:tmp("lj_t-trace-error-handler"),
+                      "t-x64-trace-error-handler.c", { timeout = "30s" })
     end
   })
 

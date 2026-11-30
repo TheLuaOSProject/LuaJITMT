@@ -3097,14 +3097,14 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp TMPR, [DISPATCH+DISPATCH_TG(str_vm_root_epoch)]
   |  jbe >7
   |6:
-  |  mov SAVE_ERRF, RDd
+  |  mov TMP1hi, RDd			// Preserve the active C error handler.
   |  mov SAVE_PC, PC
   |  mov CARG1, L:RB
   |  mov CARG2d, 1
   |  call extern lj_safepoint_vm_checkpoint
   |  mov L:RB, SAVE_L
   |  mov BASE, L:RB->base
-  |  mov RDd, SAVE_ERRF
+  |  mov RDd, TMP1hi
   |  mov MULTRES, RDd
   |7:
   |  // Modified copy of ins_next which handles function header dispatch, too.
@@ -3222,14 +3222,14 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov L:RB->base, BASE
   |  mov qword [DISPATCH+DISPATCH_TG(jit_base)], 0
   |  set_vmstate INTERP
-  |  mov SAVE_ERRF, RDd
+  |  mov TMP1hi, RDd
   |  cmp TGPOLL, 0
   |  jz >8
   |  mov CARG1, L:RB
   |  call extern lj_safepoint_ack_check
   |  mov L:RB, SAVE_L
   |8:
-  |  mov CARG2d, SAVE_ERRF
+  |  mov CARG2d, TMP1hi
   |  mov CARG1, L:RB
   |  neg CARG2d
   |  call extern lj_err_trace		// (lua_State *L, int errcode)
