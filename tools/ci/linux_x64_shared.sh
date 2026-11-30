@@ -25,7 +25,7 @@ for script in t-gc-workers t-threading-join-lifetime t-jit-fnew-inherited \
               t-jit-util-flush-race t-jit-park-vmevent-reentrant \
               t-x64-jit-rooted-upvalue t-x64-jit-side-upvalue \
               t-x64-jit-boxed-arithmetic \
-              t-x64-jit-next-scalar t-ffi-callxs-production t-ffi-callback-runtime \
+              t-x64-jit-next-scalar t-ffi-callxs-production t-ffi-clib-errors t-ffi-callback-runtime \
               t-ffi-jit-cnew-alloc t-ffi-cdata-shared-hammer \
               t-weak-modes t-strtab-gc-stress; do
   echo "$script"

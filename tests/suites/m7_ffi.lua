@@ -911,6 +911,7 @@ print("bulk fill ok")
           env = { LJ_M7_FFI_CLIB_CLOSE_SO = extern_so },
           timeout = "20s"
         })
+        run_luajit_script(t, "t-ffi-clib-errors.lua")
         run_luajit_script(t, "t-ffi-clib-close-race.lua", nil, {
           env = { LJ_M7_FFI_CLIB_CLOSE_SO = extern_so },
           joff = true,
