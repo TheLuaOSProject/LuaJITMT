@@ -450,7 +450,7 @@ static LJ_AINLINE int rec_needs_xpoll(jit_State *J)
   ** their poll next to IR_LOOP; every other trace needs a guarded tail poll so
   ** optimizer-disabled self-links and multi-trace cycles remain interruptible.
   */
-  return gc2_n_threads_acq(g) > 1 || gc2_n_workers_acq(g) != 0 ||
+  return gc2_n_threads_acq(g) > 1 || gc2_worker_jit_poll_required(g) ||
 	 mt_active_or_entering_acq(g)
 #if LJ_HASPROFILE
 	 || lj_profile_poll_required(g)

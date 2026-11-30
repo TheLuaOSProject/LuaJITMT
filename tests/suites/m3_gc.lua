@@ -425,6 +425,13 @@ return function(add)
         }
       })
       if jit.os == "Linux" and jit.arch == "x64" then
+        compile_and_run_c(t, t:tmp("lj_t-gc2-worker-control"),
+                          "t-gc2-worker-control.c", {
+          libs = { "-lm", "-ldl", pthread, "-Wl,--wrap=pthread_create",
+                   "-Wl,--wrap=pthread_join", "-Wl,--wrap=lj_trace_flushall_hs_noevent",
+                   "-Wl,--wrap=lj_jit_token_acquire_wait" },
+          timeout = "30s"
+        })
         compile_and_run_c(t, t:tmp("lj_t-gc2-worker-queues"),
                           "t-gc2-worker-queues.c", {
           libs = { "-lm", "-ldl", pthread,

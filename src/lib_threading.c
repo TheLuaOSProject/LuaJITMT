@@ -1992,14 +1992,16 @@ LJLIB_CF(threading_gcworkers)
   int hasdata = L->base < L->top && !tvisnil(L->base);
   int32_t data = lj_lib_optint(L, 1, 0);
   global_State *g = G(L);
-  uint32_t old = lj_gc2_workers_count(g);
+  int old;
   uint32_t actions = 0;
   if (hasdata) {
-    int ok = lj_gc2_workers_set_l(L, data <= 0 ? 0u : (uint32_t)data,
-				  &actions);
+    old = lj_gc2_workers_exchange_l(L, data <= 0 ? 0u : (uint32_t)data,
+				    &actions);
     lj_safepoint_checkstop(L, actions);
-    if (!ok)
+    if (old < 0)
       lj_err_callermsg(L, "cannot start GC worker");
+  } else {
+    old = (int)lj_gc2_workers_count(g);
   }
   setintV(L->top++, (int32_t)old);
   return 1;

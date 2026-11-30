@@ -618,6 +618,15 @@ static void test_worker_join_failure_retains_lifetime(global_State *g)
   assert(lj_gc2_workers_set(g, 2) == 1);
 }
 
+static void *stop_unbound_pool(void *arg)
+{
+  global_State *g = (global_State *)arg;
+  assert(G2TG(g) == NULL);
+  assert(lj_gc2_worker_stop(g));
+  assert(lj_tg_reclaim_dead(g) == 0);
+  return NULL;
+}
+
 static void test_multistate_terminal_tg_reclaim(lua_State *outer_L,
                                                 global_State *outer_g)
 {
@@ -627,6 +636,7 @@ static void test_multistate_terminal_tg_reclaim(lua_State *outer_L,
   TGState *worker0, *worker1, *deferred;
   GCobj *outer_pending;
   uint32_t tid;
+  pthread_t controller;
 
   assert(outer_tg != NULL && outer_tg->gl == outer_g);
   assert(gc2_n_workers_acq(outer_g) == 2);
@@ -649,7 +659,10 @@ static void test_multistate_terminal_tg_reclaim(lua_State *outer_L,
   worker0 = gc2_worker_tg_acq(g2, 0);
   worker1 = gc2_worker_tg_acq(g2, 1);
   assert(worker0 != NULL && worker1 != NULL && worker0 != worker1);
-  lj_gc2_worker_stop(g2);
+  /* The main host actor now owns both main states. Use an actual unbound
+  ** controller to leave worker retirement for terminal registry cleanup. */
+  assert(pthread_create(&controller, NULL, stop_unbound_pool, g2) == 0);
+  assert(pthread_join(controller, NULL) == 0);
   assert(gc2_n_workers_acq(g2) == 0);
   assert(scheduler_tg_registered(g2, worker0));
   assert(scheduler_tg_registered(g2, worker1));
@@ -667,7 +680,7 @@ static void test_multistate_terminal_tg_reclaim(lua_State *outer_L,
   lj_tg_detach(g2, deferred);
   (void)lj_tg_ssb_refs_add(deferred, 1);
   assert(scheduler_tg_registered(g2, deferred));
-  assert(lj_tg_reclaim_dead(g2) == 0);  /* Raw TLS still belongs to g1. */
+  assert(G2TG(g2) == g2->main_tg);
 
   mt_shutdown_rel(g2, 1);
   assert(lj_tg_reclaim_dead_terminal(g2) == 2u);

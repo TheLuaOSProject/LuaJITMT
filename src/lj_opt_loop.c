@@ -387,7 +387,7 @@ static LJ_AINLINE int loop_needs_xpoll(jit_State *J)
   ** reclaim safety use the independent phase-gate/jit_base protocol instead.
   ** Do not infer worker activation responsiveness from this literal.
   */
-  return gc2_n_threads_acq(g) > 1 || gc2_n_workers_acq(g) != 0 ||
+  return gc2_n_threads_acq(g) > 1 || gc2_worker_jit_poll_required(g) ||
 	 mt_active_or_entering_acq(g)
 #if LJ_HASPROFILE
 	 || lj_profile_poll_required(g)

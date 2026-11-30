@@ -2145,6 +2145,8 @@ typedef struct GC2State {
   void *worker_tg_retired;  /* Dead worker TGs awaiting registry unlink. */
   uint32_t n_workers;	/* Parked GC workers started for this state. */
   uint32_t worker_control;  /* Serializes parked worker lifecycle changes. */
+  uint32_t worker_preparing;  /* Pool starters requiring polls on new traces. */
+  uint32_t worker_config;  /* Last completed pool change, with join retry bit. */
   uint32_t worker_stop;  /* Request parked worker shutdown. */
   uint32_t worker_wake;  /* Futex word for worker wakeups. */
   uint32_t worker_started;  /* Workers that have entered their loops. */
@@ -5244,6 +5246,14 @@ static LJ_AINLINE void gc2_live_estimate_rel(global_State *g, uint64_t bytes)
 static LJ_AINLINE uint32_t gc2_n_workers_acq(global_State *g)
 {
   return la_load32_acq(&g->gc2.n_workers);
+}
+
+/* A starter withdraws its intent after publishing n_workers. Testing in
+** this order keeps a recorder from missing both sides of that handoff. */
+static LJ_AINLINE int gc2_worker_jit_poll_required(global_State *g)
+{
+  return la_load32_acq(&g->gc2.worker_preparing) != 0 ||
+         gc2_n_workers_acq(g) != 0;
 }
 
 static LJ_AINLINE void gc2_n_workers_store_rlx(global_State *g, uint32_t n)

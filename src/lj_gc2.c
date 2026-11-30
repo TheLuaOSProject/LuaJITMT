@@ -1910,6 +1910,8 @@ int lj_gc2_init(global_State *g)
   gc2_worker_tg_retired_store_rlx(g, NULL);
   gc2_n_workers_store_rlx(g, 0);
   gc2_worker_control_store_rlx(g, 0);
+  la_store32_rlx(&g->gc2.worker_config, 0);
+  la_store32_rlx(&g->gc2.worker_preparing, 0);
   gc2_worker_stop_store_rlx(g, 0);
   gc2_worker_wake_store_rlx(g, 0);
   gc2_worker_started_store_rlx(g, 0);
@@ -2401,54 +2403,37 @@ static int gc2_worker_prepare_tg_slots(global_State *g)
 }
 
 #if LJ_HASJIT
-static int gc2_worker_prepare_traces_l(lua_State *L, int *tokenp)
+typedef struct GC2WorkerTracePrep {
+  int token, failed;
+} GC2WorkerTracePrep;
+
+static TValue *gc2_worker_prepare_traces_cp(lua_State *L, lua_CFunction dummy,
+                                           void *ud)
 {
-  global_State *g;
-  jit_State *J;
-  int token;
-  if (tokenp)
-    *tokenp = 0;
-  if (!L)
-    return 1;
-  g = G(L);
-  J = L2J(L);
-  token = lj_jit_token_acquire_wait(J);
-  if (tokenp)
-    *tokenp = token;
-  if (!lj_trace_hasany(g))
-    return 1;
-  if ((hookmask_load(g) & HOOK_GC)) {
-    lj_trace_abort(g);
-    (void)lj_trace_flushall_gc(L);
-    return 1;
+  GC2WorkerTracePrep *prep = (GC2WorkerTracePrep *)ud;
+  global_State *g = G(L);
+  UNUSED(dummy);
+  prep->token = lj_jit_token_acquire_wait(L2J(L));
+  if (lj_trace_hasany(g)) {
+    if (hookmask_load(g) & HOOK_GC) {
+      lj_trace_abort(g);
+      (void)lj_trace_flushall_gc(L);
+    } else {
+      prep->failed = lj_trace_flushall_hs_noevent(L);
+    }
   }
-  if (lj_trace_flushall_hs(L)) {
-    if (token)
-      lj_jit_token_release(J);
-    if (tokenp)
-      *tokenp = 0;
-    return 0;
-  }
-  return 1;
+  return NULL;
 }
 
-static void gc2_worker_finish_traces_l(lua_State *L, int token)
+static int gc2_worker_prepare_traces_l(lua_State *L, int *errcode)
 {
-  if (token && L)
-    lj_jit_token_release(L2J(L));
-}
-#else
-static LJ_AINLINE int gc2_worker_prepare_traces_l(lua_State *L, int *tokenp)
-{
-  UNUSED(L);
-  if (tokenp)
-    *tokenp = 0;
-  return 1;
-}
-
-static LJ_AINLINE void gc2_worker_finish_traces_l(lua_State *L, int token)
-{
-  UNUSED(L); UNUSED(token);
+  GC2WorkerTracePrep prep = { 0, 0 };
+  /* New traces must retain their polls from retirement through physical pool
+  ** publication, including while creation waits on another controller. */
+  (void)la_add32_acqrel(&G(L)->gc2.worker_preparing, 1);
+  *errcode = lj_vm_cpcall(L, NULL, &prep, gc2_worker_prepare_traces_cp);
+  if (prep.token) lj_jit_token_release(L2J(L));
+  return !*errcode && !prep.failed;
 }
 #endif
 
@@ -2563,7 +2548,6 @@ static int gc2_worker_start_count_locked_l(global_State *g, uint32_t n,
   uint32_t i;
   int rc, wait;
   int had_stopreq = gc2_worker_had_stopreq_l(waitL);
-  int trace_token = 0;
   if (!g || n == 0)
     return 1;
   if (n > LJ_GC2_WORKER_MAX)
@@ -2580,8 +2564,6 @@ static int gc2_worker_start_count_locked_l(global_State *g, uint32_t n,
     return 0;
   if (!gc2_worker_prepare_tg_slots(g))
     return 0;
-  if (!gc2_worker_prepare_traces_l(waitL, &trace_token))
-    return 0;
   gc2_worker_stop_rel(g, 0);
   gc2_worker_started_rel(g, 0);
   gc2_worker_exited_rel(g, 0);
@@ -2591,11 +2573,9 @@ static int gc2_worker_start_count_locked_l(global_State *g, uint32_t n,
     /* No pthread exists yet. Roll the advertised pool back while the control
     ** lock still excludes another pool transition. */
     gc2_n_workers_rel(g, 0);
-    gc2_worker_finish_traces_l(waitL, trace_token);
     (void)gc2_worker_release_tg_slots(g);
     return 0;
   }
-  gc2_worker_finish_traces_l(waitL, trace_token);
   for (i = 0; i < n; i++) {
     /* Pool control may run on an attached foreign Lua thread. These records
     ** are runtime-only worker metadata, so allocating them through L (the
@@ -2667,91 +2647,81 @@ static int gc2_worker_start_count_locked_l(global_State *g, uint32_t n,
   return 0;
 }
 
-static int gc2_worker_start_count_locked(global_State *g, uint32_t n)
+/* The physical count is published before the first pthread can run and may
+** change during a failed create or join. Expose only completed configurations
+** to the Lua control operation. A retained, stopping cohort must retry join. */
+#define GC2_WORKER_RETRY ((uint32_t)1 << 31)
+
+static void gc2_worker_publish_config(global_State *g)
 {
-  return gc2_worker_start_count_locked_l(g, n, NULL, NULL);
+  uint32_t n = gc2_n_workers_acq(g);
+  if (n && gc2_worker_stop_acq(g)) n |= GC2_WORKER_RETRY;
+  la_store32_rel(&g->gc2.worker_config, n);
 }
 
 uint32_t lj_gc2_workers_count(global_State *g)
 {
-  return g ? gc2_n_workers_acq(g) : 0;
+  return g ? la_load32_acq(&g->gc2.worker_config) & ~GC2_WORKER_RETRY : 0;
+}
+
+static int gc2_workers_exchange(global_State *g, lua_State *L, uint32_t n,
+                                uint32_t *actionsp)
+{
+  uint32_t old, actions = 0;
+  int ok = 0, errcode = 0, had_stopreq = gc2_worker_had_stopreq_l(L);
+  if (actionsp) *actionsp = 0;
+  if (!g) return -1;
+  if (n > LJ_GC2_WORKER_MAX) n = LJ_GC2_WORKER_MAX;
+  /* An overlapping change linearizes after this read. The old cohort can
+  ** already be draining or a new cohort can still be rolling back. */
+  if (la_load32_acq(&g->gc2.worker_config) == n)
+    return (int)n;
+#if LJ_HASJIT
+  /* A recorder may be waiting for a count change itself. Retire old traces
+  ** before taking pool control, then let the intent cover recordings
+  ** made while another thread creates or joins native workers. */
+  if (n && L && !gc2_worker_prepare_traces_l(L, &errcode))
+    goto done;
+#endif
+  if (!gc2_worker_control_lock_l(g, L, &actions))
+    goto done;
+  old = la_load32_acq(&g->gc2.worker_config);
+  if (old == n) {
+    ok = 1;
+  } else if (!gc2_n_workers_acq(g) || gc2_worker_stop_locked_l(g, L, &actions)) {
+    if (!n)
+      ok = 1;
+    else if (!gc2_worker_fresh_stopreq_l(L, actions, had_stopreq))
+      ok = gc2_worker_start_count_locked_l(g, n, L, &actions);
+  }
+  gc2_worker_publish_config(g);
+  gc2_worker_control_unlock(g);
+done:
+#if LJ_HASJIT
+  if (n && L) (void)la_sub32_acqrel(&g->gc2.worker_preparing, 1);
+#endif
+  if (actionsp) *actionsp = actions;
+  if (LJ_UNLIKELY(errcode)) {
+    /* A runtime handler can reenter worker control after its publication. */
+    if (errcode == LUA_ERRRUN) lj_err_run(L);
+    lj_err_throw(L, errcode);
+  }
+  return ok ? (int)(old & ~GC2_WORKER_RETRY) : -1;
+}
+
+int lj_gc2_workers_exchange_l(lua_State *L, uint32_t n, uint32_t *actionsp)
+{
+  return gc2_workers_exchange(L ? G(L) : NULL, L, n, actionsp);
 }
 
 int lj_gc2_workers_set_l(lua_State *L, uint32_t n, uint32_t *actionsp)
 {
-  global_State *g = L ? G(L) : NULL;
-  uint32_t old;
-  uint32_t actions = 0;
-  int ok;
-  int had_stopreq = gc2_worker_had_stopreq_l(L);
-  if (actionsp)
-    *actionsp = 0;
-  if (!g)
-    return 0;
-  if (n > LJ_GC2_WORKER_MAX)
-    n = LJ_GC2_WORKER_MAX;
-  if (!gc2_worker_control_lock_l(g, L, &actions)) {
-    if (actionsp)
-      *actionsp = actions;
-    return 0;
-  }
-  old = gc2_n_workers_acq(g);
-  if (old == n && gc2_worker_stop_acq(g) == 0) {
-    gc2_worker_control_unlock(g);
-    if (actionsp)
-      *actionsp = actions;
-    return 1;
-  }
-  if (old != 0 && !gc2_worker_stop_locked_l(g, L, &actions)) {
-    gc2_worker_control_unlock(g);
-    if (actionsp)
-      *actionsp = actions;
-    return 0;
-  }
-  if (n == 0) {
-    gc2_worker_control_unlock(g);
-    if (actionsp)
-      *actionsp = actions;
-    return 1;
-  }
-  if (gc2_worker_fresh_stopreq_l(L, actions, had_stopreq)) {
-    gc2_worker_control_unlock(g);
-    if (actionsp)
-      *actionsp = actions;
-    return 0;
-  }
-  ok = gc2_worker_start_count_locked_l(g, n, L, &actions);
-  gc2_worker_control_unlock(g);
-  if (actionsp)
-    *actionsp = actions;
-  return ok;
+  return lj_gc2_workers_exchange_l(L, n, actionsp) >= 0;
 }
 
 int lj_gc2_workers_set(global_State *g, uint32_t n)
 {
-  uint32_t old;
-  int ok;
-  if (!g)
-    return 0;
-  if (n > LJ_GC2_WORKER_MAX)
-    n = LJ_GC2_WORKER_MAX;
-  gc2_worker_control_lock(g);
-  old = gc2_n_workers_acq(g);
-  if (old == n && gc2_worker_stop_acq(g) == 0) {
-    gc2_worker_control_unlock(g);
-    return 1;
-  }
-  if (old != 0 && !gc2_worker_stop_locked_l(g, NULL, NULL)) {
-    gc2_worker_control_unlock(g);
-    return 0;
-  }
-  if (n == 0) {
-    gc2_worker_control_unlock(g);
-    return 1;
-  }
-  ok = gc2_worker_start_count_locked(g, n);
-  gc2_worker_control_unlock(g);
-  return ok;
+  return gc2_workers_exchange(g, NULL, n, NULL) >= 0;
 }
 
 static int gc2_worker_stop_locked_l(global_State *g, lua_State *L,
@@ -2835,6 +2805,7 @@ int lj_gc2_worker_stop(global_State *g)
     return 1;
   gc2_worker_control_lock(g);
   stopped = gc2_worker_stop_locked(g);
+  gc2_worker_publish_config(g);
   gc2_worker_control_unlock(g);
   return stopped;
 }
