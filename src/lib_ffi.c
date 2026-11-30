@@ -55,7 +55,7 @@ static CTypeID ffi_parse_ctype_locked(lua_State *L, CTState *cts,
   cp.param = param;
   cp.mode = CPARSE_MODE_ABSTRACT|CPARSE_MODE_NOIMPLICIT;
   *errcode = lj_cparse(&cp);
-  return cp.val.id;
+  return *errcode ? 0 : cp.val.id;
 }
 
 static int ffi_cspace(char c)
@@ -904,7 +904,7 @@ static CTypeID ffi_checkctype(lua_State *L, CTState *cts, TValue *param)
     lj_ctype_parse_lock(cts, L);
     id = ffi_parse_ctype_locked(L, cts, param, &errcode);
     lj_ctype_parse_unlock(cts);
-    if (errcode) lj_err_throw(L, errcode);  /* Propagate errors. */
+    if (errcode) lj_err_propagate(L, errcode);
     return id;
   } else {
     GCcdata *cd;
@@ -1625,7 +1625,7 @@ LJLIB_CF(ffi_cdef)
   lj_ctype_parse_lock(cp.cts, L);
   errcode = lj_cparse(&cp);
   lj_ctype_parse_unlock(cp.cts);
-  if (errcode) lj_err_throw(L, errcode);  /* Propagate errors. */
+  if (errcode) lj_err_propagate(L, errcode);
   lj_gc_check(L);
   return 0;
 }

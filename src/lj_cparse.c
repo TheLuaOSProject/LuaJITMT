@@ -12,7 +12,6 @@
 #include "lj_buf.h"
 #include "lj_ctype.h"
 #include "lj_cparse.h"
-#include "lj_frame.h"
 #include "lj_vm.h"
 #include "lj_char.h"
 #include "lj_strscan.h"
@@ -2122,8 +2121,9 @@ static void cp_decl_single(CPState *cp)
 static TValue *cpcparser(lua_State *L, lua_CFunction dummy, void *ud)
 {
   CPState *cp = (CPState *)ud;
-  UNUSED(dummy);
-  cframe_errfunc(L->cframe) = -1;  /* Inherit error function. */
+  UNUSED(L); UNUSED(dummy);
+  /* Catch with the default handler. A caller's Lua handler can parse another
+  ** declaration once this transaction has rolled back and released the token. */
   cp_init(cp);
   if ((cp->mode & CPARSE_MODE_MULTI))
     cp_decl_multi(cp);

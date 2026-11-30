@@ -26,7 +26,7 @@ for script in t-gc-workers t-buffer-serial-errors t-threading-join-lifetime t-ji
               t-x64-jit-rooted-upvalue t-x64-jit-side-upvalue \
               t-x64-jit-boxed-arithmetic \
               t-x64-jit-next-scalar t-ffi-callxs-production t-ffi-clib-errors t-ffi-callback-runtime \
-              t-ffi-jit-cnew-alloc t-ffi-cdata-shared-hammer \
+              t-ffi-jit-cnew-alloc t-ffi-cdata-shared-hammer t-ffi-cparse-handler \
               t-weak-modes t-strtab-gc-stress; do
   echo "$script"
   timeout 180 "$bin" "tests/$script.lua"

@@ -1164,6 +1164,7 @@ assert(cl.lj_clib_ldscript_value() == 42)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-cparse-rollback"),
                       "t-ffi-cparse-rollback.c", { timeout = "20s" })
+      run_luajit_script(t, "t-ffi-cparse-handler.lua", nil, { timeout = "20s" })
       run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua", nil, { joff = true })
       run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua")
       run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua", nil, {
