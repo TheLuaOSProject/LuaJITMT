@@ -1168,6 +1168,19 @@ static void test_finalizer_dispatch_all_waits_native(lua_State *L,
   assert(lj_gc2_workers_set(g, 2) == 1);
 }
 
+static void test_independent_finalizer_wait(lua_State *outer)
+{
+  lua_State *L = luaL_newstate();
+  global_State *g;
+  assert(L);
+  g = G(L);
+  assert(lj_thr_get_tg() == L2TG(outer) && G2TG(g) == L2TG(L));
+  assert(lj_gc2_workers_set(g, 2) == 1);
+  test_finalizer_dispatch_all_waits_native(L, g, L2TG(L));
+  assert(lj_thr_get_tg() == L2TG(outer));
+  lua_close(L);
+}
+
 static void heat_pre_worker_trace(lua_State *L, global_State *g)
 {
   int status;
@@ -1577,6 +1590,7 @@ int main(void)
   test_worker_finalizer_uses_physical_actor(L, g);
   test_worker_real_finalizer_dispatch(L, g);
   test_finalizer_dispatch_all_waits_native(L, g, tg);
+  test_independent_finalizer_wait(L);
   test_finalizer_owner_leave_rewakes_worker(L, g);
   test_worker_stop_l_delivers_stopreq(L, g, tg);
   test_worker_start_l_native_stopreq(L, g, tg);

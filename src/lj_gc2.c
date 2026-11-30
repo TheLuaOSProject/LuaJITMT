@@ -5550,8 +5550,8 @@ static void gc2_peer_wait_owned_l(lua_State *L)
   uint32_t tid;
   if (!L)
     goto no_l;
-  tg = lj_thr_get_tg();
-  if (!tg || tg->gl != G(L) || L2TG(L) != tg)
+  tg = G2TG(G(L));
+  if (!tg || L2TG(L) != tg)
     goto no_l;
   tid = lj_tg_tid_acq(tg);
   if (lj_thr_id_is_owner(tid) &&
