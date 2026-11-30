@@ -1565,23 +1565,21 @@ static LJChan *threading_tochan(lua_State *L)
   return (LJChan *)uddata(udataV(L->base));
 }
 
-static void threading_push_recv(lua_State *L, int rc, TValue *out)
+/* Keep the destination in the scanned Lua stack while a receive parks or
+** a peek validates a concurrently changing slot. */
+static TValue *threading_recv_root(lua_State *L)
 {
-  if (rc == LJ_CHAN_OK) {
-    copyTV(L, L->top, out);
-    lj_state_stack_pubtv(L, L, L->top);
-    L->top++;
-    setboolV(L->top++, 1);
-  } else if (rc == LJ_CHAN_CLOSED) {
-    setnilV(L->top++);
-    setboolV(L->top++, 0);
-  } else if (rc == LJ_CHAN_TIMEOUT) {
-    setnilV(L->top++);
+  lj_state_checkstack(L, 2);
+  setnilV(L->top);
+  return L->top++;
+}
+
+static void threading_recv_status(lua_State *L, int rc)
+{
+  if (rc == LJ_CHAN_TIMEOUT)
     lua_pushliteral(L, "timeout");
-  } else {
-    setnilV(L->top++);
-    setboolV(L->top++, 0);
-  }
+  else
+    setboolV(L->top++, rc == LJ_CHAN_OK);
 }
 
 #define LJLIB_MODULE_threading_channel
@@ -1611,27 +1609,25 @@ LJLIB_CF(threading_channel_send)
 
 LJLIB_CF(threading_channel_recv)
 {
-  TValue out;
   LJChan *ch = threading_tochan(L);
   ptrdiff_t base = savestack(L, L->base);
-  int rc;
   int64_t ns = threading_timeout_ns(L, 2, 1, -1);
-  setnilV(&out);
-  rc = lj_chan_recv_timeout_gc(L, ch, &out, ns);
+  TValue *root = threading_recv_root(L);
+  int rc = lj_chan_recv_timeout_gc(L, ch, root, ns);
   L->base = restorestack(L, base);
-  threading_push_recv(L, rc, &out);
+  threading_recv_status(L, rc);
   L->base = restorestack(L, base);
   return 2;
 }
 
 LJLIB_CF(threading_channel_peek)
 {
-  TValue out;
   LJChan *ch = threading_tochan(L);
-  int rc;
-  setnilV(&out);
-  rc = lj_chan_peek_gc(L, ch, &out);
-  threading_push_recv(L, rc, &out);
+  ptrdiff_t base = savestack(L, L->base);
+  TValue *root = threading_recv_root(L);
+  int rc = lj_chan_peek_gc(L, ch, root);
+  L->base = restorestack(L, base);
+  threading_recv_status(L, rc);
   return 2;
 }
 

@@ -10,6 +10,7 @@
 #include "lj_atomic.h"
 #include "lj_chan.h"
 #include "lj_gc.h"
+#include "lj_gc2.h"
 #include "lj_state.h"
 #include "lj_safepoint.h"
 #include "lj_thr.h"
@@ -218,7 +219,8 @@ static int chan_try_send_pos(lua_State *L, LJChan *ch, cTValue *tv,
 
 static int chan_tv_on_stack(lua_State *L, cTValue *tv)
 {
-  return L && tv && tv >= tvref(L->stack) && tv < tvref(L->maxstack);
+  return L && (uintptr_t)tv >= (uintptr_t)tvref(L->stack) &&
+         (uintptr_t)tv < (uintptr_t)tvref(L->maxstack);
 }
 
 static int chan_cancel_rendezvous_send(LJChan *ch, uint64_t pos)
@@ -272,6 +274,18 @@ int lj_chan_try_send(LJChan *ch, cTValue *tv)
   return chan_try_send_pos(NULL, ch, tv, NULL);
 }
 
+/* A stack destination is already enumerated. Publish its new edge before
+** releasing the receiver's slot or the peeker's observation lease. */
+static LJ_AINLINE void chan_publish_result(lua_State *L, TValue *out)
+{
+  if (L && tvisgcv(out)) {
+    if (chan_tv_on_stack(L, out))
+      lj_gc2_publish_read_root(L, out, 1);
+    else
+      lj_gc_pubroot(L, out);
+  }
+}
+
 static int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
 {
   uint64_t pos;
@@ -287,8 +301,7 @@ static int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
       if (la_cas64(&ch->deq, &expect, pos + 1u,
 		   LA_ACQ_REL, LA_ACQ)) {  /* 09 section 9.5 dequeue ticket. */
 	chan_loadtv_acq(out, slot);
-	if (L)
-	  lj_gc_pubroot(L, out);
+	chan_publish_result(L, out);
 	chan_cleartv_rel(slot);
 	la_store64_rel(&slot->seq, chan_free_seq(pos + ch->cap));
 	if (ch->rendezvous)
@@ -351,8 +364,10 @@ int lj_chan_recv(lua_State *L, LJChan *ch, TValue *out)
 
 int lj_chan_recv_gc(lua_State *L, LJChan *ch, TValue *out)
 {
+  int stack = chan_tv_on_stack(L, out);
+  ptrdiff_t ofs = stack ? savestack(L, out) : 0;
   for (;;) {
-    int rc = chan_try_recv_pub(L, ch, out);
+    int rc = chan_try_recv_pub(L, ch, stack ? restorestack(L, ofs) : out);
     if (rc != LJ_CHAN_EMPTY)
       return rc;
     chan_wait(L, ch);
@@ -419,12 +434,14 @@ int lj_chan_recv_timeout_gc(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
 {
   int64_t deadline;
   int stack_published = 0;
+  int stack = chan_tv_on_stack(L, out);
+  ptrdiff_t ofs = stack ? savestack(L, out) : 0;
   if (ns < 0)
     return lj_chan_recv_gc(L, ch, out);
   deadline = chan_deadline_ns(ns);
   for (;;) {
     int64_t waitns;
-    int rc = chan_try_recv_pub(L, ch, out);
+    int rc = chan_try_recv_pub(L, ch, stack ? restorestack(L, ofs) : out);
     if (rc == LJ_CHAN_OK || rc == LJ_CHAN_CLOSED)
       return rc;
     waitns = chan_remaining_ns(deadline);
@@ -441,6 +458,8 @@ int lj_chan_recv_timeout_gc(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
 int lj_chan_peek_gc(lua_State *L, LJChan *ch, TValue *out)
 {
   uint64_t pos;
+  int stack = chan_tv_on_stack(L, out);
+  ptrdiff_t ofs = stack ? savestack(L, out) : 0;
   if (!ch || !out)
     return LJ_CHAN_CLOSED;
   pos = la_load64_acq(&ch->deq);
@@ -450,17 +469,34 @@ int lj_chan_peek_gc(lua_State *L, LJChan *ch, TValue *out)
     int64_t dif = (int64_t)(seq - chan_ready_seq(pos));
     if (dif == 0) {
       TValue snap;
-      uint64_t raw;
-      chan_loadtv_acq(&snap, slot);  /* 09 section 9.5: acquire seq publishes value. */
-      raw = tv_rawload(&snap);
-      if (L)
-	lj_gc_pubroot(L, &snap);
-      if (la_load64_acq(&ch->deq) == pos &&
-	  la_load64_acq(&slot->seq) == seq &&
-	  tv_rawload_acq(&slot->tv) == raw) {
-	tv_rawstore_rel(out, raw);
-	return LJ_CHAN_OK;
+      LJGC2Lease lease;
+      int leased = 0;
+      chan_loadtv_acq(&snap, slot);
+      if (L && tvisgcv(&snap)) {
+        if (lj_gc2_tv_lease_acquire(G(L), &snap, &lease) !=
+            LJ_GC2_TV_EDGE_VALID) {
+          /* No source or body authority survives a wait. A receiver may have
+          ** removed the object in between the ticket and payload loads. */
+          if (la_load64_acq(&ch->deq) == pos) {
+            int had_stopreq = lj_safepoint_had_stopreq(L);
+            uint32_t actions = lj_thr_retry_yield(L);
+            lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
+          }
+          pos = la_load64_acq(&ch->deq);
+          continue;
+        }
+        leased = 1;
       }
+      if (la_load64_acq(&ch->deq) == pos &&
+          la_load64_acq(&slot->seq) == seq &&
+          tv_rawload_acq(&slot->tv) == tv_rawload(&snap)) {
+        TValue *dst = stack ? restorestack(L, ofs) : out;
+        tv_rawstore_rel(dst, tv_rawload(&snap));
+        chan_publish_result(L, dst);
+        if (leased) lj_gc2_lease_release(&lease);
+        return LJ_CHAN_OK;
+      }
+      if (leased) lj_gc2_lease_release(&lease);
       pos = la_load64_acq(&ch->deq);
     } else if (dif < 0) {
       if (la_load32_acq(&ch->closed) && la_load64_acq(&ch->enq) == pos)

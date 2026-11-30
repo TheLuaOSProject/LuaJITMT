@@ -36,6 +36,9 @@ LJ_FUNC MSize lj_chan_memsize(uint32_t capacity);
 LJ_FUNC void lj_chan_init(LJChan *ch, uint32_t capacity);
 LJ_FUNC int lj_chan_try_send(LJChan *ch, cTValue *tv);
 LJ_FUNC int lj_chan_try_recv(LJChan *ch, TValue *out);
+/* Collectable outputs need an enumerated destination, or a separately held
+** strong root, across subsequent collector work. A stack destination remains
+** valid across a blocking receive or a peek admission retry. */
 LJ_FUNC int lj_chan_try_recv_gc(lua_State *L, LJChan *ch, TValue *out);
 LJ_FUNC int lj_chan_send(lua_State *L, LJChan *ch, cTValue *tv);
 LJ_FUNC int lj_chan_recv(lua_State *L, LJChan *ch, TValue *out);

@@ -171,7 +171,8 @@ static void test_claimed_slot(lua_State *L, uint32_t capacity)
   TValue in, out;
   assert(ch);
   lj_chan_init(ch, capacity);
-  setintV(&in, 31);
+  lua_pushliteral(L, "claimed channel value");
+  copyTV(L, &in, L->top-1);
   assert(lj_chan_try_send(ch, &in) == LJ_CHAN_OK);
   watched_result = &out;
   la_store32_rel(&receiver_held, 0);
@@ -179,7 +180,8 @@ static void test_claimed_slot(lua_State *L, uint32_t capacity)
   assert(lj_chan_try_recv_gc(L, ch, &out) == LJ_CHAN_OK);
   assert(pthread_join(peer, NULL) == 0);
   watched_result = NULL;
-  assert(tv_to_int(&out) == 31);
+  assert(tvisstr(&out) && strV(&out) == strV(&in));
+  lua_pop(L, 1);
   setintV(&in, 32);
   assert(lj_chan_try_send(ch, &in) == LJ_CHAN_OK);
   assert(lj_chan_peek_gc(L, ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 32);

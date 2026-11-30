@@ -223,6 +223,21 @@ return function(add)
     }
   })
 
+  add({
+    name = "m4_channel_read_root",
+    description = "channel read publication across dequeue, GC and stack growth",
+    run = function(t)
+      if jit.os ~= "Linux" or jit.arch ~= "x64" then return end
+      t:build({ quiet = true })
+      build.compile_and_run_c(t, t:tmp("lj_t-channel-read-root"),
+                              "t-channel-read-root.c", {
+        libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_gc2_tv_lease_acquire",
+                 "-Wl,--wrap=lj_gc_pubroot", "-Wl,--wrap=lj_gc2_publish_read_root",
+                 "-Wl,--wrap=lj_trace_abort_owner_before_park" }
+      })
+    end
+  })
+
   runtime.add_luajit_c_fixture_cases(add, {
     {
       name = "m4_state_stack_dirty_vm",
