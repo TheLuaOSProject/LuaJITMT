@@ -315,10 +315,14 @@ static void test_finreg_membership_observation(void)
     assert(!lj_arena_ishuge(a));
     if (i == 0) {
       uint64_t open = 0;
-      /* Plain raw storage uses the arena writer word, not GC cell lifetime. */
+      /* An ordinary writer can seal another allocation in this plain arena
+      ** while the live generation remains readable. A structural owner with
+      ** a bare seal denies admission to the whole arena. */
       assert(!(lj_arena_flags_acq(a) & LJ_AF_TRAVERSABLE));
       assert(la_cas64(&a->hdr.remote_active, &open,
         LJ_ARENA_REMOTE_SEALED|LJ_ARENA_REMOTE_PENDING, LA_ACQ_REL, LA_ACQ));
+      assert_no_membership_effect(g, tg, fin, other);
+      la_store64_rel(&a->hdr.remote_active, LJ_ARENA_REMOTE_SEALED);
     } else {
       assert(lj_arena_lifetime_state_cas(a, cell, LJ_ARENA_LIFETIME_LIVE,
                                        LJ_ARENA_LIFETIME_MUTATING));
