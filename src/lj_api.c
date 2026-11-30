@@ -905,6 +905,39 @@ static void api_resumeclaim_prepare(lua_State *L, lua_State *errL,
     api_resume_error_activate(error);
 }
 
+/* Restore the suspended target before the caller can run its error handler.
+** Even a successful metamethod can catch an inner error which cleared status. */
+static int api_vm_finish_claimed(lua_State *L, lua_State *errL,
+                                 LJStateClaim *claim, ApiResumeError *error,
+                                 LJStateResumeBoundary *boundary,
+                                 ptrdiff_t entrytopofs, uint8_t savedstatus,
+                                 int status)
+{
+  L->status = savedstatus;
+  if (status != LUA_OK) {
+    TValue *dst;
+    if (!error->active || errL == L) {
+      /* There is no distinct protected caller to receive this error. This is
+      ** the legacy terminal panic path; retain claim authority while it runs. */
+      lj_state_resumeboundary_restore(claim, boundary, status);
+      lj_err_throw(L, status);
+    }
+    lj_assertL(L->top > restorestack(L, entrytopofs),
+	       "protected API operation lost its error value");
+    dst = restorestack(errL, error->topofs);
+    copyTVrel(errL, dst, L->top-1);
+    lj_state_stack_pubtv(L, errL, dst);
+    L->top = restorestack(L, entrytopofs);
+    lj_state_resumeboundary_restore(claim, boundary, status);
+    lj_state_dropresumeclaim(claim);
+    error->active = 0;  /* The caller's protected unwind owns this slot now. */
+    errL->top = dst+1;
+    return status;
+  }
+  lj_state_resumeboundary_restore(claim, boundary, status);
+  return LUA_OK;
+}
+
 /* Run only the allocation/wait/error-capable preparation which precedes an
 ** actual metamethod call. A temporary ownerless claim gets its own protected
 ** C frame. If that frame catches an error, transfer the exact error TValue to
@@ -917,7 +950,6 @@ static int api_vm_prepare_entry_claimed(lua_State *L, lua_State *errL,
 					lua_CPFunction cp)
 {
   LJStateResumeBoundary boundary;
-  ptrdiff_t topofs;
   void *cframe;
   uint8_t savedstatus;
   int status;
@@ -925,37 +957,14 @@ static int api_vm_prepare_entry_claimed(lua_State *L, lua_State *errL,
     (void)cp(L, NULL, ud);
     return LUA_OK;
   }
-  topofs = savestack(L, L->top);
-  UNUSED(topofs);  /* Only consumed by the error-value assertion below. */
   cframe = L->cframe;
   savedstatus = L->status;
   lj_state_resumeboundary_begin(claim, &boundary);
   status = lj_vm_cpcall(L, NULL, ud, cp);
   if (L->cframe != cframe)
     abort();
-  if (status != LUA_OK) {
-    TValue *dst;
-    if (!error->active || errL == L) {
-      /* There is no distinct protected caller to receive this error. This is
-      ** the legacy terminal panic path; retain claim authority while it runs. */
-      lj_state_resumeboundary_restore(claim, &boundary, status);
-      lj_err_throw(L, status);
-    }
-    lj_assertL(L->top > restorestack(L, topofs),
-	       "protected API preparation lost its error value");
-    dst = restorestack(errL, error->topofs);
-    copyTVrel(errL, dst, L->top-1);
-    lj_state_stack_pubtv(L, errL, dst);
-    L->top = restorestack(L, entrytopofs);
-    L->status = savedstatus;  /* lj_err_throw cleared a suspended status. */
-    lj_state_resumeboundary_restore(claim, &boundary, status);
-    lj_state_dropresumeclaim(claim);
-    error->active = 0;  /* The caller's protected unwind owns this slot now. */
-    errL->top = dst+1;
-    return status;
-  }
-  lj_state_resumeboundary_restore(claim, &boundary, status);
-  return LUA_OK;
+  return api_vm_finish_claimed(L, errL, claim, error, &boundary,
+                               entrytopofs, savedstatus, status);
 }
 
 static int api_vm_prepare_claimed(lua_State *L, lua_State *errL,
@@ -978,12 +987,14 @@ static int api_vm_call_prepared_claimed(lua_State *L, TValue *base, int nres1,
 {
   LJStateResumeBoundary boundary;
   void *cframe;
+  uint8_t savedstatus;
   int status;
   if (!claim->release) {
     lj_vm_call(L, base, nres1);
     return LUA_OK;
   }
   cframe = L->cframe;
+  savedstatus = L->status;
   lj_state_resumeboundary_begin(claim, &boundary);
   {
     global_State *g = G(L);
@@ -994,26 +1005,8 @@ static int api_vm_call_prepared_claimed(lua_State *L, TValue *base, int nres1,
   }
   if (L->cframe != cframe)
     abort();
-  if (status != LUA_OK) {
-    TValue *dst;
-    if (!error->active || errL == L) {
-      lj_state_resumeboundary_restore(claim, &boundary, status);
-      lj_err_throw(L, status);  /* Legacy terminal panic path. */
-    }
-    lj_assertL(L->top > restorestack(L, entrytopofs),
-	       "protected API call lost its error value");
-    dst = restorestack(errL, error->topofs);
-    copyTVrel(errL, dst, L->top-1);
-    lj_state_stack_pubtv(L, errL, dst);
-    L->top = restorestack(L, entrytopofs);
-    lj_state_resumeboundary_restore(claim, &boundary, status);
-    lj_state_dropresumeclaim(claim);
-    error->active = 0;
-    errL->top = dst+1;
-    return status;
-  }
-  lj_state_resumeboundary_restore(claim, &boundary, status);
-  return LUA_OK;
+  return api_vm_finish_claimed(L, errL, claim, error, &boundary,
+                               entrytopofs, savedstatus, status);
 }
 
 /* -- Miscellaneous API functions ----------------------------------------- */
@@ -1488,7 +1481,7 @@ LUA_API int lua_rawequal(lua_State *L, int idx1, int idx2)
   status = api_vm_prepare_claimed(L, errL, &claim, &error, &ctx,
 				  api_rawequal_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   api_resume_error_discard(&error);
   lj_state_dropresumeclaim(&claim);
   return ctx.ok;
@@ -1508,13 +1501,13 @@ LUA_API int lua_equal(lua_State *L, int idx1, int idx2)
   status = api_vm_prepare_claimed(L, errL, &claim, &error, &ctx,
 				  api_equal_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   if (ctx.call) {
     TValue *base = restorestack(L, ctx.callbaseofs);
     status = api_vm_call_prepared_claimed(L, base, 1+1, &claim, &error,
 					  errL, ctx.topofs);
     if (status)
-      lj_err_throw(errL, status);
+      lj_err_propagate(errL, status);
     L->top -= 2+LJ_FR2;
     ctx.ok = tvistruecond(L->top+1+LJ_FR2);
     L->top = restorestack(L, ctx.topofs);
@@ -1538,13 +1531,13 @@ LUA_API int lua_lessthan(lua_State *L, int idx1, int idx2)
   status = api_vm_prepare_claimed(L, errL, &claim, &error, &ctx,
 				  api_lessthan_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   if (ctx.call) {
     TValue *base = restorestack(L, ctx.callbaseofs);
     status = api_vm_call_prepared_claimed(L, base, 1+1, &claim, &error,
 					  errL, ctx.topofs);
     if (status)
-      lj_err_throw(errL, status);
+      lj_err_propagate(errL, status);
     L->top -= 2+LJ_FR2;
     ctx.ok = tvistruecond(L->top+1+LJ_FR2);
     L->top = restorestack(L, ctx.topofs);
@@ -2621,6 +2614,7 @@ LUA_API void *lua_newuserdata(lua_State *L, size_t size)
 typedef struct ApiConcatPrepare {
   ptrdiff_t callbaseofs;
   int n;
+  uint8_t copyargs;
   uint8_t started;
   uint8_t call;
   uint8_t done;
@@ -2645,6 +2639,17 @@ static TValue *api_concat_prepare_cp(lua_State *L, lua_CFunction dummy,
     } else if (ctx->n <= 1) {
       ctx->done = 1;
       return NULL;
+    }
+    if (ctx->copyargs) {
+      int i;
+      /* CAT reduces its operands in place, including partial results from
+      ** earlier metamethods. Keep the suspended stack intact until success. */
+      lj_state_checkstack(L, (MSize)ctx->n);
+      for (i = 0; i < ctx->n; i++) {
+        copyTVrel(L, L->top, L->top-ctx->n);
+        lj_state_stack_pubtv(L, L, L->top);
+        L->top++;
+      }
     }
     ctx->n--;
   }
@@ -2673,12 +2678,13 @@ LUA_API void lua_concat(lua_State *L, int n)
   entrytopofs = savestack(L, L->top);
   memset(&ctx, 0, sizeof(ctx));
   ctx.n = n;
+  ctx.copyargs = (uint8_t)(error.active && n > 1);
   do {
     TValue *top;
     status = api_vm_prepare_entry_claimed(
       L, errL, &claim, &error, entrytopofs, &ctx, api_concat_prepare_cp);
     if (status)
-      lj_err_throw(errL, status);
+      lj_err_propagate(errL, status);
     if (ctx.done)
       break;
     lj_assertL(ctx.call, "concat preparation produced no action");
@@ -2686,11 +2692,17 @@ LUA_API void lua_concat(lua_State *L, int n)
     status = api_vm_call_prepared_claimed(
       L, top, 1+1, &claim, &error, errL, entrytopofs);
     if (status)
-      lj_err_throw(errL, status);
+      lj_err_propagate(errL, status);
     L->top -= 1+LJ_FR2;
     copyTV(L, L->top-1, L->top+LJ_FR2);
     lj_state_stack_pubtv(L, L, L->top-1);
   } while (--ctx.n > 0);
+  if (ctx.copyargs) {
+    TValue *dst = restorestack(L, entrytopofs)-n;
+    copyTVrel(L, dst, L->top-1);
+    lj_state_stack_pubtv(L, L, dst);
+    L->top = dst+1;
+  }
   api_resume_error_discard(&error);
   lj_state_dropresumeclaim(&claim);
 }
@@ -2774,13 +2786,13 @@ LUA_API void lua_gettable(lua_State *L, int idx)
   status = api_vm_prepare_entry_claimed(
     L, errL, &claim, &error, entrytopofs, &ctx, api_get_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   if (ctx.call) {
     TValue *base = restorestack(L, ctx.callbaseofs);
     status = api_vm_call_prepared_claimed(
       L, base, 1+1, &claim, &error, errL, entrytopofs);
     if (status)
-      lj_err_throw(errL, status);
+      lj_err_propagate(errL, status);
     api_get_finish_call(L, &ctx);
   }
   api_resume_error_discard(&error);
@@ -2804,13 +2816,13 @@ LUA_API void lua_getfield(lua_State *L, int idx, const char *k)
   status = api_vm_prepare_entry_claimed(
     L, errL, &claim, &error, entrytopofs, &ctx, api_get_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   if (ctx.call) {
     TValue *base = restorestack(L, ctx.callbaseofs);
     status = api_vm_call_prepared_claimed(
       L, base, 1+1, &claim, &error, errL, entrytopofs);
     if (status)
-      lj_err_throw(errL, status);
+      lj_err_propagate(errL, status);
     api_get_finish_call(L, &ctx);
   }
   api_resume_error_discard(&error);
@@ -2950,7 +2962,7 @@ LUA_API int lua_getmetatable(lua_State *L, int idx)
   status = api_vm_prepare_claimed(L, errL, &claim, &error, &ctx,
 				  api_getmetatable_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   api_resume_error_discard(&error);
   lj_state_dropresumeclaim(&claim);
   return ctx.ok;
@@ -2986,7 +2998,7 @@ LUALIB_API int luaL_getmetafield(lua_State *L, int idx, const char *field)
 				  api_getmetafield_prepare_cp);
   if (status) {
     api_gcroot_release(&root);
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   }
   api_resume_error_discard(&error);
   api_gcroot_release(&root);
@@ -3499,7 +3511,7 @@ LUALIB_API void *luaL_checkudata(lua_State *L, int idx, const char *tname)
 
 typedef struct ApiSetPrepare {
   const char *field;
-  ptrdiff_t keyofs;
+  ptrdiff_t resulttopofs;
   ptrdiff_t valofs;
   ptrdiff_t callbaseofs;
   int idx;
@@ -3510,13 +3522,15 @@ typedef struct ApiSetPrepare {
 static TValue *api_set_prepare_cp(lua_State *L, lua_CFunction dummy, void *ud)
 {
   ApiSetPrepare *ctx = (ApiSetPrepare *)ud;
-  TValue valtmp;
   TValue *key, *val;
   cTValue *t;
   int idx = ctx->idx;
   MSize need = (MSize)ctx->receiver_root + (ctx->field != NULL ? 1u : 0u);
   UNUSED(dummy);
   lj_checkapi_slot(ctx->field != NULL ? 1 : 2);
+  ctx->resulttopofs = savestack(L, L->top - (ctx->field != NULL ? 1 : 2));
+  if (ctx->field != NULL && idx < 0 && idx > LUA_REGISTRYINDEX)
+    idx = (int)(L->top - L->base) + idx + 1;
   if (need != 0 &&
       (mref(L->maxstack, char) - (char *)L->top) <=
       (ptrdiff_t)need*(ptrdiff_t)sizeof(TValue))
@@ -3526,29 +3540,24 @@ static TValue *api_set_prepare_cp(lua_State *L, lua_CFunction dummy, void *ud)
     setstrV(L, L->top, lj_str_newz(L, ctx->field));
     lj_state_stack_pubtv(L, L, L->top);
     L->top++;
-    copyTV(L, &valtmp, L->top-2);
-    copyTVrel(L, L->top-2, L->top-1);
-    copyTVrel(L, L->top-1, &valtmp);
-    lj_state_stack_pubtv(L, L, L->top-2);
-    lj_state_stack_pubtv(L, L, L->top-1);
   }
   if (ctx->receiver_root) {
     t = api_stackroot_push_index(L, idx);
   } else {
-    if (ctx->field != NULL) {
-      if (idx < 0 && idx > LUA_REGISTRYINDEX && idx != -1)
-	idx--;
-      else if (idx > 0 && idx == (int)(L->top - L->base) - 1)
-	idx++;
-    }
     t = index2adr_check(L, idx);
   }
-  key = L->top - (ctx->receiver_root ? 3 : 2);
-  val = key+1;
-  ctx->keyofs = savestack(L, key);
+  /* setfield appends its key above the original value. settable already
+  ** has a key below the value. Neither operand needs to move. */
+  key = restorestack(L, ctx->resulttopofs);
+  if (ctx->field != NULL) {
+    val = key;
+    key++;
+  } else {
+    val = key+1;
+  }
   ctx->valofs = savestack(L, val);
   if (lj_meta_tsettv_pair(L, t, key, val)) {
-    L->top = restorestack(L, ctx->keyofs);
+    L->top = restorestack(L, ctx->resulttopofs);
     return NULL;
   }
   {
@@ -3577,14 +3586,14 @@ LUA_API void lua_settable(lua_State *L, int idx)
   status = api_vm_prepare_entry_claimed(
     L, errL, &claim, &error, entrytopofs, &ctx, api_set_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   if (ctx.call) {
     TValue *base = restorestack(L, ctx.callbaseofs);
     status = api_vm_call_prepared_claimed(
       L, base, 0+1, &claim, &error, errL, entrytopofs);
     if (status)
-      lj_err_throw(errL, status);
-    L->top = restorestack(L, ctx.keyofs);
+      lj_err_propagate(errL, status);
+    L->top = restorestack(L, ctx.resulttopofs);
   }
   api_resume_error_discard(&error);
   lj_state_dropresumeclaim(&claim);
@@ -3607,14 +3616,14 @@ LUA_API void lua_setfield(lua_State *L, int idx, const char *k)
   status = api_vm_prepare_entry_claimed(
     L, errL, &claim, &error, entrytopofs, &ctx, api_set_prepare_cp);
   if (status)
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   if (ctx.call) {
     TValue *base = restorestack(L, ctx.callbaseofs);
     status = api_vm_call_prepared_claimed(
       L, base, 0+1, &claim, &error, errL, entrytopofs);
     if (status)
-      lj_err_throw(errL, status);
-    L->top = restorestack(L, ctx.keyofs);
+      lj_err_propagate(errL, status);
+    L->top = restorestack(L, ctx.resulttopofs);
   }
   api_resume_error_discard(&error);
   lj_state_dropresumeclaim(&claim);
@@ -3977,7 +3986,7 @@ LUALIB_API int luaL_callmeta(lua_State *L, int idx, const char *field)
 				  api_getmetafield_prepare_cp);
   if (status) {
     api_gcroot_release(&root);
-    lj_err_throw(errL, status);
+    lj_err_propagate(errL, status);
   }
   api_gcroot_release(&root);
   if (ctx.ok) {
@@ -3985,7 +3994,7 @@ LUALIB_API int luaL_callmeta(lua_State *L, int idx, const char *field)
     status = api_vm_call_prepared_claimed(L, base, 1+1, &claim, &error,
 					  errL, ctx.topofs);
     if (status)
-      lj_err_throw(errL, status);
+      lj_err_propagate(errL, status);
   }
   api_resume_error_discard(&error);
   lj_state_dropresumeclaim(&claim);
