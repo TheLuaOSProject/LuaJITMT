@@ -1721,6 +1721,9 @@ static int thr_main_claim(lua_State *L, int closing)
     return 0;
   }
   lj_thr_main_task_bind(g);
+  /* A hook can change while this TG has no running owner. The new actor
+  ** must dispatch its first bytecode with the published mode. */
+  lj_dispatch_sync_tg(g, tg);
   /* A new physical actor also completes a wait for the old claim. */
   lj_state_owner_notify(L);
   if (lj_tg_actor_acq(tg) != actor ||

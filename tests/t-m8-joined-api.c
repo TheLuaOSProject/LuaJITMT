@@ -13,7 +13,8 @@
 #if defined(__linux__)
 enum Entry {
   FULL_GC, STEP_GC, ALLOCATE, PCALL, CPCALL, LOAD, RESUME, SETMODE,
-  CALLBACK_INT, CALLBACK_MIXED, ENTRY_COUNT
+  CALLBACK_INT, CALLBACK_MIXED, HOOK_CALL, HOOK_LINE, HOOK_COUNT, HOOK_RETURN,
+  ENTRY_COUNT
 };
 
 typedef struct Host {
@@ -23,6 +24,14 @@ typedef struct Host {
   int (*integer_cb)(int, int);
   double (*mixed_cb)(double, int, double, int);
 } Host;
+
+static int hook_events;
+
+static void observe_hook(lua_State *L, lua_Debug *ar)
+{
+  (void)L;
+  hook_events |= 1 << ar->event;
+}
 
 static void save_callbacks(lua_State *L, Host *host)
 {
@@ -145,6 +154,21 @@ static void use_state(Host *host)
 			     "return ffi.new('int[1]', 42)[0]") == 0);
     assert(lua_tointeger(L, -1) == 42);
     break;
+  case HOOK_CALL:
+  case HOOK_LINE:
+  case HOOK_COUNT:
+  case HOOK_RETURN: {
+    static const int masks[] = { LUA_MASKCALL, LUA_MASKLINE, LUA_MASKCOUNT,
+                                 LUA_MASKRET };
+    int mask = masks[host->entry - HOOK_CALL];
+    hook_events = 0;
+    assert(lua_sethook(L, observe_hook, mask, 1));
+    assert(lua_gethook(L) == observe_hook && lua_gethookmask(L) == mask);
+    assert(lua_pcall(L, 0, 1, 0) == 0 && lua_tointeger(L, -1) == 42);
+    assert(hook_events & mask);
+    assert(lua_sethook(L, NULL, 0, 0));
+    break;
+  }
   case CALLBACK_INT:
   case CALLBACK_MIXED:
     /* The host calls the saved machine address before using any Lua API on

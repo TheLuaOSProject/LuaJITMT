@@ -320,28 +320,6 @@ int lj_dispatch_record_start(lua_State *L, jit_State *J)
 }
 #endif
 
-/* A REDISPATCH acknowledgement must not replace an active or asynchronously
-** aborted recorder's overlay with the ordinary template. Only the stopped TG
-** writes its own table. The global template-generation race in the existing
-** update/handshake protocol is separate from this recorder preservation and
-** remains visible until dispatch templates become immutable generations. */
-void lj_dispatch_sync_tg(global_State *g, TGState *tg)
-{
-#if LJ_HASJIT
-  jit_State *J;
-  lua_State *L;
-#endif
-  lj_tg_sync_dispatch_tg(g, tg);
-#if LJ_HASJIT
-  if (!g || !tg)
-    return;
-  J = G2J(g);
-  L = lj_tg_load_cur_L(tg);
-  if (dispatch_recorder_owner(g, tg, L, J))
-    dispatch_setrecord(tg->dispatch, dispatch_record_mode(g, tg));
-#endif
-}
-
 static uint8_t dispatch_state_mode(global_State *g)
 {
   uint8_t mode = 0;
@@ -359,6 +337,82 @@ static uint8_t dispatch_state_mode(global_State *g)
   mode |= (hookmask & LUA_MASKCALL) ? DISPMODE_CALL : 0;
   mode |= (hookmask & LUA_MASKRET) ? DISPMODE_RET : 0;
   return mode;
+}
+
+/* The static half starts from immutable opcode entry points. Rebuild the
+** mutable slots using only the target image and a single dispatch mode. */
+static void dispatch_apply_mode(ASMFunction *disp, uint8_t mode)
+{
+  ASMFunction f_forl, f_iterl, f_itern, f_loop, f_funcf, f_funcv;
+  if (mode & DISPMODE_JIT) {
+    f_forl = makeasmfunc(lj_bc_ofs[BC_FORL]);
+    f_iterl = makeasmfunc(lj_bc_ofs[BC_ITERL]);
+    f_itern = makeasmfunc(lj_bc_ofs[BC_ITERN]);
+    f_loop = makeasmfunc(lj_bc_ofs[BC_LOOP]);
+    f_funcf = makeasmfunc(lj_bc_ofs[BC_FUNCF]);
+    f_funcv = makeasmfunc(lj_bc_ofs[BC_FUNCV]);
+  } else {  /* Otherwise use the non-hotcounting instructions. */
+    f_forl = disp[GG_LEN_DDISP+BC_IFORL];
+    f_iterl = disp[GG_LEN_DDISP+BC_IITERL];
+    f_itern = &lj_vm_IITERN;
+    f_loop = disp[GG_LEN_DDISP+BC_ILOOP];
+    f_funcf = makeasmfunc(lj_bc_ofs[BC_IFUNCF]);
+    f_funcv = makeasmfunc(lj_bc_ofs[BC_IFUNCV]);
+  }
+  /* Init static counting instruction dispatch first (may be copied below). */
+  disp[GG_LEN_DDISP+BC_FORL] = f_forl;
+  disp[GG_LEN_DDISP+BC_ITERL] = f_iterl;
+  disp[GG_LEN_DDISP+BC_ITERN] = f_itern;
+  disp[GG_LEN_DDISP+BC_LOOP] = f_loop;
+
+  if (mode & DISPMODE_INS) {
+    ASMFunction f = (mode & DISPMODE_PROF) ? lj_vm_profhook : lj_vm_inshook;
+    uint32_t i;
+    for (i = 0; i < BC_FUNCF; i++)
+      disp[i] = f;
+    dispatch_setins_cells(disp, f);
+  } else {
+    memcpy(disp, disp + GG_LEN_DDISP, BC_FUNCF*sizeof(ASMFunction));
+    dispatch_copyins_cells(disp);
+    if (mode & DISPMODE_RET) {
+      disp[BC_RETM] = lj_vm_rethook;
+      disp[BC_RET] = lj_vm_rethook;
+      disp[BC_RET0] = lj_vm_rethook;
+      disp[BC_RET1] = lj_vm_rethook;
+    }
+  }
+  if (mode & DISPMODE_CALL) {
+    dispatch_setcall(disp, lj_vm_callhook);
+  } else {
+    dispatch_copycall(disp);
+    disp[BC_FUNCF] = f_funcf;
+    disp[BC_FUNCV] = f_funcv;
+  }
+}
+
+/* Each owner rebuilds its local dispatch table and reinstalls any active
+** profiler and recorder overlays, including at a REDISPATCH acknowledgement. */
+void lj_dispatch_sync_tg(global_State *g, TGState *tg)
+{
+#if LJ_HASJIT
+  jit_State *J;
+  lua_State *L;
+#endif
+  uint8_t mode;
+  if (!g || !tg)
+    return;
+  mode = dispatch_state_mode(g);
+#if LJ_PROFILE_TGLOCAL
+  if (lj_tg_hookmask_load(tg) & HOOK_PROFILE)
+    mode |= DISPMODE_PROF|DISPMODE_INS;
+#endif
+  dispatch_apply_mode(tg->dispatch, mode);
+#if LJ_HASJIT
+  J = G2J(g);
+  L = lj_tg_load_cur_L(tg);
+  if (dispatch_recorder_owner(g, tg, L, J))
+    dispatch_setrecord(tg->dispatch, dispatch_record_mode(g, tg));
+#endif
 }
 
 static void dispatch_update_wait_no_l(void)
@@ -385,8 +439,6 @@ retry:
   mode = dispatch_state_mode(g);
   if (oldmode != mode) {  /* Mode changed? */
     uint8_t claim = (uint8_t)(oldmode | DISPMODE_UPDATE);
-    ASMFunction *disp;
-    ASMFunction f_forl, f_iterl, f_itern, f_loop, f_funcf, f_funcv;
 #if LJ_HASJIT
     /* An async profile interruption must never become the publisher of an
     ** unrelated JIT off->on transition: it cannot run the counted reset
@@ -396,83 +448,7 @@ retry:
 #endif
     if (!dispatchmode_cas(g, &oldmode, claim))
       goto retry;
-    disp = G2GG(g)->dispatch;
-
-    /* Hotcount if JIT is on. Recording overlays are TG-local below. */
-    if ((mode & DISPMODE_JIT)) {
-      f_forl = makeasmfunc(lj_bc_ofs[BC_FORL]);
-      f_iterl = makeasmfunc(lj_bc_ofs[BC_ITERL]);
-      f_itern = makeasmfunc(lj_bc_ofs[BC_ITERN]);
-      f_loop = makeasmfunc(lj_bc_ofs[BC_LOOP]);
-      f_funcf = makeasmfunc(lj_bc_ofs[BC_FUNCF]);
-      f_funcv = makeasmfunc(lj_bc_ofs[BC_FUNCV]);
-    } else {  /* Otherwise use the non-hotcounting instructions. */
-      f_forl = disp[GG_LEN_DDISP+BC_IFORL];
-      f_iterl = disp[GG_LEN_DDISP+BC_IITERL];
-      f_itern = &lj_vm_IITERN;
-      f_loop = disp[GG_LEN_DDISP+BC_ILOOP];
-      f_funcf = makeasmfunc(lj_bc_ofs[BC_IFUNCF]);
-      f_funcv = makeasmfunc(lj_bc_ofs[BC_IFUNCV]);
-    }
-    /* Init static counting instruction dispatch first (may be copied below). */
-    disp[GG_LEN_DDISP+BC_FORL] = f_forl;
-    disp[GG_LEN_DDISP+BC_ITERL] = f_iterl;
-    disp[GG_LEN_DDISP+BC_ITERN] = f_itern;
-    disp[GG_LEN_DDISP+BC_LOOP] = f_loop;
-
-    /* Set dynamic instruction dispatch. */
-    if ((oldmode ^ mode) & (DISPMODE_PROF|DISPMODE_INS)) {
-      /* Need to update the whole table. */
-      if (!(mode & DISPMODE_INS)) {  /* No ins dispatch? */
-	/* Copy static dispatch table to dynamic dispatch table. */
-	memcpy(&disp[0], &disp[GG_LEN_DDISP], BC_FUNCF*sizeof(ASMFunction));
-	dispatch_copyins_cells(disp);
-	/* Overwrite with dynamic return dispatch. */
-	if ((mode & DISPMODE_RET)) {
-	  disp[BC_RETM] = lj_vm_rethook;
-	  disp[BC_RET] = lj_vm_rethook;
-	  disp[BC_RET0] = lj_vm_rethook;
-	  disp[BC_RET1] = lj_vm_rethook;
-	}
-      } else {
-	ASMFunction f = (mode & DISPMODE_PROF) ? lj_vm_profhook : lj_vm_inshook;
-	uint32_t i;
-	for (i = 0; i < BC_FUNCF; i++)
-	  disp[i] = f;
-	dispatch_setins_cells(disp, f);
-      }
-    } else if (!(mode & DISPMODE_INS)) {
-      /* Otherwise set dynamic counting ins. */
-      disp[BC_FORL] = f_forl;
-      disp[BC_ITERL] = f_iterl;
-      disp[BC_ITERN] = f_itern;
-      disp[BC_LOOP] = f_loop;
-      /* Set dynamic return dispatch. */
-      if ((mode & DISPMODE_RET)) {
-	disp[BC_RETM] = lj_vm_rethook;
-	disp[BC_RET] = lj_vm_rethook;
-	disp[BC_RET0] = lj_vm_rethook;
-	disp[BC_RET1] = lj_vm_rethook;
-      } else {
-	disp[BC_RETM] = disp[GG_LEN_DDISP+BC_RETM];
-	disp[BC_RET] = disp[GG_LEN_DDISP+BC_RET];
-	disp[BC_RET0] = disp[GG_LEN_DDISP+BC_RET0];
-	disp[BC_RET1] = disp[GG_LEN_DDISP+BC_RET1];
-      }
-    }
-
-    /* Set dynamic call dispatch. */
-    if ((oldmode ^ mode) & DISPMODE_CALL) {  /* Update the whole table? */
-      if ((mode & DISPMODE_CALL) == 0) {  /* No call hooks? */
-	dispatch_copycall(disp);
-      } else {
-	dispatch_setcall(disp, lj_vm_callhook);
-      }
-    }
-    if (!(mode & DISPMODE_CALL)) {  /* Overwrite dynamic counting ins. */
-      disp[BC_FUNCF] = f_funcf;
-      disp[BC_FUNCV] = f_funcv;
-    }
+    dispatch_apply_mode(G2GG(g)->dispatch, mode);
 
 #if LJ_HASJIT
 	/* Defer off->on reset publication until DISPMODE_UPDATE is released. */
