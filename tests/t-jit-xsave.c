@@ -752,6 +752,7 @@ static void test_certified_native_frame_scanner(lua_State *L, global_State *g,
   TValue *old_jitbase = lj_tg_load_jit_base(tg);
   int32_t old_vmstate = lj_tg_vmstate_load_acq(tg);
   uint64_t attempts, invalid, retries, stable, seq;
+  uint32_t cycle;
 
   assert(traceno != 0 && traceref_safe(J, traceno) == T);
   assert(startpt != NULL);
@@ -824,8 +825,12 @@ static void test_certified_native_frame_scanner(lua_State *L, global_State *g,
   incr_top(L);
   (void)lj_gc_flush_root_pending(g);
 
-  /* Transfer the fresh object's only semantic root from the temporary stack
-  ** slot to the even native frame before starting a fresh major bitmap. */
+  /* MARK entry waits for native traces to exit. Start a fresh bitmap while
+  ** the stack roots are still staged, before publishing the certified frame. */
+  cycle = gc2_cycle_acq(g);
+  lj_gc2_force_major(g);
+  lj_gc2_mark_begin(g);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK && gc2_cycle_acq(g) == cycle + 1);
   lj_ffi_native_frame_result_root_rel(&frame, result_root);
   lj_tg_store_jit_base(tg, L->base);
   lj_tg_vmstate_store_rel(tg, ~LJ_VMST_INTERP);
@@ -835,8 +840,6 @@ static void test_certified_native_frame_scanner(lua_State *L, global_State *g,
   assert(lj_ffi_native_frame_push(tg, &frame) == 1);
   L->top--;
   setnilV(L->top);
-  lj_gc2_force_major(g);
-  lj_gc2_mark_begin(g);
   /* Stopped/stitched C-call traces use these permanent global-owned PCs when
   ** no Lua prototype is recording. They are valid graph leaves too. */
   assert(lj_gc2_mark_proto_for_pc(g, &g->bc_cfunc_int) == 1);
