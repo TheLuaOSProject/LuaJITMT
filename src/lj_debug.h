@@ -21,7 +21,7 @@ typedef struct lj_Debug {
   int lastlinedefined;
   char short_src[LUA_IDSIZE];
   int i_ci;
-  /* Extended fields. Only valid if lj_debug_getinfo() is called with ext = 1.*/
+  /* Extended fields. Only valid if lj_debug_getinfo_claimed() is called with ext = 1.*/
   int nparams;
   int isvararg;
 } lj_Debug;
@@ -41,8 +41,6 @@ LJ_FUNC int lj_debug_getloc_claimed(lua_State *L, int level, char *out,
 LJ_FUNC void lj_debug_addloc(lua_State *L, const char *msg,
 			     cTValue *frame, cTValue *nextframe);
 LJ_FUNC void lj_debug_pushloc(lua_State *L, GCproto *pt, BCPos pc);
-LJ_FUNC int lj_debug_getinfo(lua_State *L, const char *what, lj_Debug *ar,
-			     int ext);
 LJ_FUNC int lj_debug_getstack_claimed(lua_State *L, int level, lj_Debug *ar);
 LJ_FUNC int lj_debug_getinfo_claimed(lua_State *L, const char *what,
 				     lj_Debug *ar, int ext, GCfunc *fnarg,

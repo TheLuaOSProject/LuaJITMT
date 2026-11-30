@@ -704,6 +704,13 @@ return function(add)
     run = function(t)
       t:build({ quiet = true })
       run_luajit(t, { "-e", api_debug_claim_cleanup_smoke() })
+      if jit.os == "Linux" and jit.arch == "x64" then
+        build_and_run_c(t, t:tmp("lj_t-debug-getinfo-error"),
+                        "t-debug-getinfo-error.c", {
+          libs = { "-lm", "-ldl", "-pthread",
+                   "-Wl,--wrap=lj_tab_new,--wrap=lj_tab_setint" }
+        })
+      end
       print("M5 API/debug/JIT claim cleanup boundaries passed")
     end
   })

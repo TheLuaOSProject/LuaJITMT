@@ -919,6 +919,7 @@ static int api_vm_prepare_entry_claimed(lua_State *L, lua_State *errL,
   LJStateResumeBoundary boundary;
   ptrdiff_t topofs;
   void *cframe;
+  uint8_t savedstatus;
   int status;
   if (!claim->release) {
     (void)cp(L, NULL, ud);
@@ -927,6 +928,7 @@ static int api_vm_prepare_entry_claimed(lua_State *L, lua_State *errL,
   topofs = savestack(L, L->top);
   UNUSED(topofs);  /* Only consumed by the error-value assertion below. */
   cframe = L->cframe;
+  savedstatus = L->status;
   lj_state_resumeboundary_begin(claim, &boundary);
   status = lj_vm_cpcall(L, NULL, ud, cp);
   if (L->cframe != cframe)
@@ -945,6 +947,7 @@ static int api_vm_prepare_entry_claimed(lua_State *L, lua_State *errL,
     copyTVrel(errL, dst, L->top-1);
     lj_state_stack_pubtv(L, errL, dst);
     L->top = restorestack(L, entrytopofs);
+    L->status = savedstatus;  /* lj_err_throw cleared a suspended status. */
     lj_state_resumeboundary_restore(claim, &boundary, status);
     lj_state_dropresumeclaim(claim);
     error->active = 0;  /* The caller's protected unwind owns this slot now. */
@@ -3231,6 +3234,65 @@ static const char *api_accessupvalue(lua_State *L, int idx, int n, int store)
   }
   lj_state_dropresumeclaim(&claim);
   return name;
+}
+
+typedef struct ApiDebugResults {
+  GCfunc *fn, *lines;
+  int input;
+} ApiDebugResults;
+
+static TValue *api_debug_results(lua_State *L, lua_CFunction dummy, void *ud)
+{
+  ApiDebugResults *ctx = (ApiDebugResults *)ud;
+  int push = !ctx->input + (ctx->lines != NULL);
+  UNUSED(dummy);
+  if (push) lj_state_checkstack(L, push);
+  if (!ctx->input) {
+    setfuncV(L, L->top, ctx->fn ? ctx->fn : ctx->lines);
+    lj_state_stack_pubtv(L, L, L->top);
+    L->top++;
+  }
+  if (ctx->lines) lj_debug_pushactivelines(L, ctx->lines);
+  if (!ctx->fn) {
+    /* Replace the input function or its temporary root with the line result. */
+    copyTVrel(L, L->top-2, L->top-1);
+    lj_state_stack_pubtv(L, L, L->top-2);
+    L->top--;
+  }
+  return NULL;
+}
+
+LUA_API int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar)
+{
+  lua_State *errL = api_errstate(L);
+  ApiDebugResults ctx = { NULL, NULL, *what == '>' };
+  LJStateClaim claim;
+  ApiResumeError error;
+  GCfunc *input = NULL;
+  int ok, status;
+  api_resumeclaim_prepare(L, errL, &claim, &error);
+  if (ctx.input) {
+    if (L->top == L->base || !tvisfunc(L->top-1)) {
+      ok = 0;
+      goto done;
+    }
+    input = funcV(L->top-1);
+  }
+  /* Inspect the suspended frames before installing any protected C frame.
+  ** The input function remains rooted on the target stack through allocation. */
+  ok = lj_debug_getinfo_claimed(L, what, (lj_Debug *)ar, 0, input,
+                                &ctx.fn, &ctx.lines);
+  if (ok && (ctx.fn || ctx.lines)) {
+    status = api_vm_prepare_claimed(L, errL, &claim, &error, &ctx,
+                                    api_debug_results);
+    if (status) lj_err_propagate(errL, status);
+  } else if (ctx.input) {
+    L->top--;
+  }
+done:
+  api_resume_error_discard(&error);
+  lj_state_dropresumeclaim(&claim);
+  return ok;
 }
 
 LUA_API const char *lua_getupvalue(lua_State *L, int idx, int n)
