@@ -242,7 +242,7 @@ static void serialize_dict_prep_protected(lua_State *L, GCtab *dict, int mt)
   ** pcall never becomes responsible for unwinding that native resource. */
   status = lj_vm_cpcall(L, NULL, &ctx, serialize_dict_prep_cp);
   if (LJ_UNLIKELY(status != LUA_OK))
-    lj_err_throw(L, status);
+    lj_err_propagate(L, status);
 }
 
 void LJ_FASTCALL lj_serialize_dict_prep_str(lua_State *L, GCtab *dict)
@@ -699,7 +699,7 @@ static char *serialize_put_protected(SBufExt *sbx, cTValue *o)
   ** and Lua fast-pcall catch paths. */
   status = lj_vm_cpcall(L, NULL, &ctx, serialize_put_cp);
   if (LJ_UNLIKELY(status != LUA_OK))
-    lj_err_throw(L, status);
+    lj_err_propagate(L, status);
   return ctx.result;
 }
 
@@ -713,7 +713,7 @@ static char *serialize_get_protected(SBufExt *sbx, TValue *o)
   ctx.result = NULL;
   status = lj_vm_cpcall(L, NULL, &ctx, serialize_get_cp);
   if (LJ_UNLIKELY(status != LUA_OK))
-    lj_err_throw(L, status);
+    lj_err_propagate(L, status);
   return ctx.result;
 }
 
@@ -778,7 +778,7 @@ void lj_serialize_decode(lua_State *L, TValue *o, GCstr *str)
   int status = lj_serialize_decode_buf(L, NULL, o, strdata(str), str->len,
                                       &used);
   if (LJ_UNLIKELY(status != LUA_OK))
-    lj_err_throw(L, status);
+    lj_err_propagate(L, status);
   if (used != str->len)
     lj_err_caller(L, LJ_ERR_BUFFER_LEFTOV);
 }

@@ -1125,8 +1125,7 @@ TValue *lj_clib_index(lua_State *L, CLibrary *cl, GCstr *name, TValue *out)
   if (LJ_UNLIKELY(errcode)) {
     /* The protected lookup left its error on top. Release the reader before
     ** invoking an outer handler, which can itself inspect or close a library. */
-    if (errcode == LUA_ERRRUN) lj_err_run(L);
-    lj_err_throw(L, errcode);
+    lj_err_propagate(L, errcode);
   }
   L->top = restorestack(L, keyofs);
   if (closing)

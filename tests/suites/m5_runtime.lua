@@ -164,6 +164,8 @@ return function(add)
     description = "string.buffer publication thread smoke",
     run = function(t)
       t:build({ quiet = true })
+      luajit_script(t, "t-buffer-serial-errors.lua", nil, { jon = true })
+      luajit_script(t, "t-buffer-serial-errors.lua", nil, { joff = true })
       luajit_script(t, "t-buffer-thread-safety.lua", nil, { joff = true })
       luajit_script(t, "t-buffer-thread-safety.lua", nil, { jon = true })
       luajit_script(t, "t-buffer-concurrent-public.lua", nil, { joff = true })

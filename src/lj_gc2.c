@@ -2703,8 +2703,7 @@ done:
   if (actionsp) *actionsp = actions;
   if (LJ_UNLIKELY(errcode)) {
     /* A runtime handler can reenter worker control after its publication. */
-    if (errcode == LUA_ERRRUN) lj_err_run(L);
-    lj_err_throw(L, errcode);
+    lj_err_propagate(L, errcode);
   }
   return ok ? (int)(old & ~GC2_WORKER_RETRY) : -1;
 }

@@ -597,7 +597,7 @@ void lj_bufx_decode(lua_State *L, LJBuffer *buf, TValue *o)
       }
     }
     bufx_unpin(&pin);
-    if (status != LUA_OK) lj_err_throw(L, status);
+    if (status != LUA_OK) lj_err_propagate(L, status);
     if (consumed) return;
     setnilV(restorestack(L, out));
   }

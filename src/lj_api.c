@@ -2487,7 +2487,7 @@ static int api_ref(lua_State *target, int idx, int ref, int insert)
   ApiRefCtx ctx = { target, idx, ref, insert, {NULL, 0}, {NULL, 0} };
   lua_State *L = api_errstate(target);
   int status = lj_vm_cpcall(L, NULL, &ctx, api_ref_run);
-  if (status) lj_err_throw(L, status);
+  if (status) lj_err_propagate(L, status);
   return ctx.ref;
 }
 

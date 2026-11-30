@@ -1617,6 +1617,14 @@ LJ_NOINLINE void LJ_FASTCALL lj_err_run(lua_State *L)
   lj_err_throw(L, LUA_ERRRUN);
 }
 
+/* Propagate the value caught by an internal C frame with no error handler.
+** Call after releasing native resources, so an outer xpcall can reenter Lua. */
+void LJ_FASTCALL lj_err_propagate(lua_State *L, int status)
+{
+  if (status == LUA_ERRRUN) lj_err_run(L);
+  lj_err_throw(L, status);
+}
+
 /* Stack overflow error. */
 void LJ_FASTCALL lj_err_stkov(lua_State *L)
 {

@@ -36,13 +36,30 @@ static const char *push_vfstring(lua_State *L, const char *fmt, ...)
   return ret;
 }
 
+static int handled_busy;
+
+static int busy_handler(lua_State *L)
+{
+  (void)L;
+  handled_busy++;
+  return 1;
+}
+
 static void expect_thread_busy(lua_State *L, lua_CFunction fn,
 			       const char *what)
 {
   int status;
   const char *msg;
+  int handler_slot = lua_gettop(L)+1;
+  handled_busy = 0;
+  lua_pushcfunction(L, busy_handler);
   lua_pushcfunction(L, fn);
-  status = lua_pcall(L, 0, 0, 0);
+  status = lua_pcall(L, 0, 0, handler_slot);
+  lua_remove(L, handler_slot);
+  if (handled_busy != 1) {
+    fprintf(stderr, "%s: error handler called %d times\n", what, handled_busy);
+    assert(handled_busy == 1);
+  }
   if (status != LUA_ERRRUN) {
     fprintf(stderr, "%s: expected LUA_ERRRUN, got %d\n", what, status);
     assert(status == LUA_ERRRUN);
@@ -1455,6 +1472,13 @@ static int worker_in_frame(lua_State *L)
   return 1;
 }
 
+static int busy_luaL_unref(lua_State *L)
+{
+  (void)L;
+  luaL_unref((lua_State *)la_loadptr_acq(&busy_worker), LUA_REGISTRYINDEX, 1);
+  return 0;
+}
+
 static int busy_lua_call(lua_State *L)
 {
   (void)L;
@@ -1823,6 +1847,7 @@ int main(void)
   expect_thread_busy(L, busy_lua_call, "busy lua_call");
   expect_thread_busy(L, busy_lua_pcall, "busy lua_pcall");
   expect_thread_busy(L, busy_lua_cpcall, "busy lua_cpcall");
+  expect_thread_busy(L, busy_luaL_unref, "busy luaL_unref");
   la_store32_rel(&release_worker, 1);
   ljt_lua_assert_ok(L, luaL_dostring(L,
     "local ok, v = active_worker:join(10); assert(ok and v == 71)"),
