@@ -3552,9 +3552,33 @@ typedef struct TabFinSeed {
   cTValue *key;
 } TabFinSeed;
 
+/* The prototype keeps its template alive. The caller retains the source
+** vector generation while cloning its chain indices into the private vector. */
+static MSize tab_dup_nodes(Node *node, const Node *source, MSize hmask,
+                           Node **freetop)
+{
+  MSize i, freecount = 0;
+  *freetop = node;
+  for (i = 0; i <= hmask; i++) {
+    Node *n = &node[i];
+    Node *next = lj_tab_nextnode_acq(&source[i]);
+    lj_tv_load_acq(&n->key, &source[i].key);
+    lj_tv_load_acq(&n->val, &source[i].val);
+    if (tvistab(&n->val))  /* Template placeholder for a dynamic value. */
+      setnilV(&n->val);
+    if (tvisnil(&n->key) && tvisnil(&n->val)) {
+      freecount++;
+      *freetop = n + 1;
+    }
+    lj_tab_nextnode_set(n, next ? &node[next - source] : NULL);
+  }
+  return freecount;
+}
+
 /* Create a table with its complete initial contents before publishing READY. */
 static GCtab *newtab_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
-			    LJTabRoot *root, const TabFinSeed *fin)
+			    LJTabRoot *root, const TabFinSeed *fin,
+			    const GCtab *kt)
 {
   global_State *g = G(L);
   GCtab *t = NULL;
@@ -3566,8 +3590,9 @@ static GCtab *newtab_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
   uint32_t anchoridx;
   MSize hmask = 0;
   GCSize tbytes, abytes = 0, nbytes = 0;
-  int colocated = LJ_MAX_COLOSIZE != 0 && asize > 0 &&
-		  asize <= LJ_MAX_COLOSIZE;
+  TValue *karray = NULL;
+  Node *knode = NULL;
+  int colocated;
   if (root) {
     root->tg = NULL;
     root->idx = 0;
@@ -3575,11 +3600,19 @@ static GCtab *newtab_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
   if (asize > LJ_MAX_ASIZE || hbits > LJ_MAX_HBITS)
     lj_err_msg(L, LJ_ERR_TABOV);
   lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
-  tbytes = (GCSize)(colocated ? sizetabcolo(asize) : sizeof(GCtab));
   setnilV(&nilv);
   anchor = lj_tg_root_anchor_push(L, tg, &nilv, &anchoridx);
   if (!anchor)
     lj_err_mem(L);
+  if (kt) {
+    MSize khmask;
+    tab_read_enter_owner(tg);
+    knode = lj_tab_node_snapshot_acq(kt, &khmask);
+    asize = lj_tab_array_snapshot_acq(kt, &karray);
+    hbits = khmask ? lj_fls(khmask) + 1 : 0;
+  }
+  colocated = LJ_MAX_COLOSIZE != 0 && asize > 0 && asize <= LJ_MAX_COLOSIZE;
+  tbytes = (GCSize)(colocated ? sizetabcolo(asize) : sizeof(GCtab));
 
   /* Allocate all fallible side bodies before the header. Their accounting is
   ** deferred, so no GC assistance can run between allocation and the final
@@ -3590,7 +3623,6 @@ static GCtab *newtab_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
     array = tab_array_new_deferred_nothrow(L, asize, asize);
     if (!array)
       goto oom;
-    cleararray(array, asize);
   }
   if (hbits) {
     node = newhpart_alloc_deferred_nothrow(L, hbits, &hmask);
@@ -3605,16 +3637,25 @@ static GCtab *newtab_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
   if (colocated) {
     array = (TValue *)((char *)t + sizeof(GCtab));
     lj_tab_colo_rel(t, (int8_t)asize);
-    cleararray(array, asize);
-    tab_publish_array(t, array, asize, asize);
-  } else if (array) {
-    tab_pub_array_mem(L, t, array, asize);
+  }
+  if (array) {
+    if (kt) {
+      MSize i;
+      for (i = 0; i < asize; i++)
+        lj_tv_load_acq(&array[i], &karray[i]);
+    } else {
+      cleararray(array, asize);
+    }
+    if (!colocated)
+      tab_pub_array_mem(L, t, array, asize);
     tab_publish_array(t, array, asize, asize);
   }
   if (node) {
     Node *freetop = &node[hmask+1];
     MSize freecount = hmask + 1u;
-    if (fin) {
+    if (kt) {
+      freecount = tab_dup_nodes(node, knode, hmask, &freetop);
+    } else if (fin) {
       TValue mode, value;
       TValue *slot;
       setstrV(L, &mode, mmname_str(g, MM_mode));
@@ -3632,9 +3673,15 @@ static GCtab *newtab_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
   } else if (array)
     lj_tab_freetop_rel(t, (const Node *)array);
 
+  if (kt) {
+    lj_tab_nomm_rel(t, 0);  /* The template can contain metamethod names. */
+    tab_read_leave_owner(tg);
+  }
+
   /* READY and ownership are the single final constructor publication. Every
   ** array/hash root and raw side-body mark is already visible at this point. */
   tab_publish_new(L, t, anchor);
+  if (kt) lj_gc_pubtab(L, t);  /* Remember copied edges in active GC modes. */
   if (abytes)
     lj_mem_account_deferred(L, abytes);
   if (nbytes)
@@ -3649,6 +3696,7 @@ static GCtab *newtab_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
   return t;
 
 oom:
+  if (kt) tab_read_leave_owner(tg);
   if (t)
     lj_mem_freegco_unpublished(g, t, tbytes);
   if (node)
@@ -3662,7 +3710,7 @@ oom:
 
 static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 {
-  return newtab_rooted(L, asize, hbits, NULL, NULL);
+  return newtab_rooted(L, asize, hbits, NULL, NULL, NULL);
 }
 
 /* Create a new table.
@@ -3778,7 +3826,7 @@ GCtab *lj_tab_new_rooted(lua_State *L, uint32_t asize, uint32_t hbits,
   lj_assertL(root != NULL, "missing table construction root");
   /* Rooted callers deliberately bypass the empty bump specialization: the TG
   ** anchor, not a transient birth mark, spans their semantic handoff. */
-  return newtab_rooted(L, asize, hbits, root, NULL);
+  return newtab_rooted(L, asize, hbits, root, NULL, NULL);
 }
 
 /* The mode string and optional cdata key are already rooted by the caller. */
@@ -3786,7 +3834,7 @@ GCtab *lj_tab_new_finreg_rooted(lua_State *L, GCstr *mode, cTValue *key,
                                 LJTabRoot *root)
 {
   TabFinSeed fin = { mode, key };
-  return newtab_rooted(L, 0, 1, root, &fin);
+  return newtab_rooted(L, 0, 1, root, &fin, NULL);
 }
 
 GCtab *lj_tab_new_ah_rooted(lua_State *L, uint32_t a, uint32_t h,
@@ -3825,62 +3873,7 @@ GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize)
 /* Duplicate a table. */
 GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
 {
-  GCtab *t;
-  TValue *array, *karray;
-  Node *node, *knode;
-  uint32_t asize, hmask;
-  MSize khmask, thmask, tasize;
-  knode = lj_tab_node_snapshot_acq(kt, &khmask);
-  hmask = (uint32_t)khmask;
-  asize = (uint32_t)lj_tab_array_snapshot_acq(kt, &karray);
-  t = newtab(L, asize, hmask > 0 ? lj_fls(hmask)+1 : 0);
-  knode = lj_tab_node_snapshot_acq(kt, &khmask);
-  asize = (uint32_t)lj_tab_array_snapshot_acq(kt, &karray);
-  tasize = lj_tab_array_snapshot_acq(t, &array);
-  node = lj_tab_node_snapshot_acq(t, &thmask);
-  UNUSED(tasize);
-  lj_assertL(hmask == (uint32_t)khmask &&
-	     asize == (uint32_t)tasize &&
-	     hmask == (uint32_t)thmask,
-	     "mismatched size of table and template");
-  lj_tab_nomm_rel(t, 0);  /* Keys with metamethod names may be present. */
-  if (asize > 0) {
-    uint32_t i;
-    for (i = 0; i < asize; i++)
-      lj_tv_load_acq(&array[i], &karray[i]);
-  }
-  if (hmask > 0) {
-    uint32_t i;
-    ptrdiff_t d = (char *)node - (char *)knode;
-    MSize freecount = 0;
-    setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
-    for (i = 0; i <= hmask; i++) {
-      Node *kn = &knode[i];
-      Node *n = &node[i];
-      TValue key, val;
-      Node *next = lj_tab_nextnode_acq(kn);
-      /* Don't use copyTV here, since it asserts on a copy of a dead key. */
-      lj_tv_load_acq(&val, &kn->val);
-      lj_tv_load_acq(&key, &kn->key);
-      /* Private duplicate table construction; not shared publication. */
-      n->val = val; n->key = key;
-      if (tvistab(&val)) {  /* Replace nil value marker. */
-	lj_tab_storenilraw(&n->val);
-	setnilV(&val);
-      }
-      if (tvisnil(&key) && tvisnil(&val))
-	freecount++;
-      lj_tab_nextnode_set(n, next == NULL ? next : (Node *)((char *)next + d));
-    }
-    lj_tab_node_freecount_set_rel(node, freecount);
-  }
-  /*
-  ** newtab() publishes the header before the template payload is copied. An
-  ** active-black duplicate can therefore be marked before its child edges are
-  ** visible; publish the completed table so GC2 rescans the copied payload.
-  */
-  lj_gc_pubtab(L, t);
-  return t;
+  return newtab_rooted(L, 0, 0, NULL, NULL, kt);
 }
 
 /* Clear a private table. */

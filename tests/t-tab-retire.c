@@ -138,6 +138,59 @@ static void test_constructor_ready_boundary(lua_State *L)
   lua_pop(L, 1);
 }
 
+static void check_duplicate_contents(GCtab *t)
+{
+  TValue *array;
+  Node *node;
+  MSize i, hmask, found = 0;
+  assert(lj_tab_array_snapshot_acq(t, &array) == 4);
+  assert(tvisstr(&array[1]) && !strcmp(strdata(strV(&array[1])), "array"));
+  node = lj_tab_node_snapshot_acq(t, &hmask);
+  assert(hmask > 0);
+  for (i = 0; i <= hmask; i++) {
+    if (tvisstr(&node[i].key)) {
+      const char *key = strdata(strV(&node[i].key));
+      if (!strcmp(key, "fixed")) {
+        assert(tvisstr(&node[i].val));
+        assert(!strcmp(strdata(strV(&node[i].val)), "hash"));
+        found |= 1;
+      } else if (!strcmp(key, "dynamic")) {
+        assert(tvisnil(&node[i].val));
+        found |= 2;
+      }
+    }
+  }
+  assert(found == 3);
+}
+
+static void duplicate_ready(lua_State *L, GCtab *t)
+{
+  assert(lj_arena_ready_get(lj_arena_of(t), lj_arena_cellof(t)));
+  check_duplicate_contents(t);
+  assert(lua_gc(L, LUA_GCCOLLECT, 0) == 0);
+  check_duplicate_contents(t);
+  constructor_hook_seen++;
+}
+
+static void test_duplicate_ready_boundary(lua_State *L)
+{
+  GCtab *copy;
+  lua_createtable(L, 3, 3);
+  lua_pushliteral(L, "array");
+  lua_rawseti(L, -2, 1);
+  lua_pushliteral(L, "hash");
+  lua_setfield(L, -2, "fixed");
+  lua_newtable(L);  /* A template uses a table as a dynamic-value marker. */
+  lua_setfield(L, -2, "dynamic");
+  constructor_hook_seen = 0;
+  lj_tab_test_set_constructor_prepublish_hook(duplicate_ready);
+  copy = lj_tab_dup(L, tabV(L->top - 1));
+  lj_tab_test_set_constructor_prepublish_hook(NULL);
+  assert(constructor_hook_seen == 1);
+  check_duplicate_contents(copy);
+  lua_pop(L, 1);
+}
+
 static int pin_then_error(lua_State *L)
 {
   lj_tab_read_enter(L2TG(L));
@@ -290,6 +343,7 @@ int main(void)
   g = G(L);
   assert(lj_tab_node_retired_head_acq(g) == NULL);
   test_constructor_ready_boundary(L);
+  test_duplicate_ready_boundary(L);
 
   lua_createtable(L, 0, 8);
   t = tabV(L->top-1);
