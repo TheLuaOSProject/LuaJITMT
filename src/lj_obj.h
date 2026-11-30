@@ -1893,6 +1893,7 @@ typedef enum {
   GCROOT_THREADING_THREAD_MT,  /* threading.thread userdata method table. */
   GCROOT_THREADING_MUTEX_MT,  /* threading.mutex userdata method table. */
   GCROOT_THREADING_CHANNEL_MT,  /* threading.channel userdata method table. */
+  GCROOT_AUX_REFS,	/* Private weak-key map of C reference tables. */
   GCROOT_MAX
 } GCRootID;
 

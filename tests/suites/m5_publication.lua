@@ -683,6 +683,17 @@ return function(add)
   })
 
   add({
+    name = "m5_aux_ref",
+    description = "distinct live C references across workers and collections",
+    run = function(t)
+      t:build({ quiet = true })
+      local host = t:tmp("lj_t-aux-ref")
+      build_and_run_c(t, host, "t-aux-ref.c", { timeout = "90s" })
+      t:run({ host, "allocfail" }, { timeout = "90s" })
+    end
+  })
+
+  add({
     name = "m5_api_debug_claim_cleanup",
     description = "API/debug/JIT state-claim cleanup boundaries",
     run = function(t)

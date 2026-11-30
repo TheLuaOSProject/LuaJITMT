@@ -11,6 +11,7 @@
 
 #include <limits.h>
 
+#include "lauxlib.h"
 #include "lj_obj.h"
 #include "lj_atomic.h"
 #include "lj_gc.h"
@@ -2198,6 +2199,315 @@ LUALIB_API int luaL_newmetatable(lua_State *L, const char *tname)
   if (LJ_UNLIKELY(status != LUA_OK))
     lj_err_throw(errL, status);
   return ctx.result;
+}
+
+/* A reference table owns a directory of bitmap pages through a weak-key map.
+** Holding the bit spans every resize retry and prevents equal user values or
+** a cleared weak value from being mistaken for another issuer's reservation. */
+#define API_REF_WORDS 8
+#define API_REF_BITS (64u * API_REF_WORDS)
+typedef struct ApiRefPage {
+  uint64_t used[API_REF_WORDS];
+  uint32_t hint;  /* Page zero holds the directory search hint. */
+} ApiRefPage;
+
+typedef struct ApiRefCtx {
+  lua_State *target;
+  int idx, ref, insert;
+  ApiGCRoot table, value;
+} ApiRefCtx;
+
+static void api_ref_root(lua_State *L, ApiGCRoot *root)
+{
+  TValue nilv;
+  if (!lj_tg_root_anchor_reserve_nothrow(L, L2TG(L))) lj_err_mem(L);
+  setnilV(&nilv);
+  (void)api_gcroot_push_reserved(L, &nilv, root);
+}
+
+static TValue *api_ref_capture(lua_State *L, lua_CFunction dummy, void *ud)
+{
+  ApiRefCtx *ctx = (ApiRefCtx *)ud;
+  ApiIndexRef index;
+  TValue *table;
+  UNUSED(dummy);
+  if (ctx->insert) {
+    lj_checkapi_slot(1);
+    if (tvisnil(L->top-1)) {
+      L->top--;
+      ctx->ref = LUA_REFNIL;
+      return NULL;
+    }
+  }
+  api_indexref_resolve(L, ctx->idx, &index);
+  lj_checkapi(api_indexref_valid(&index), "invalid reference table index");
+  lj_state_checkstack(L, 1);
+  table = api_stackroot_push_indexref(L, &index, 1);
+  lj_checkapi(tvistab(table), "reference receiver is not a table");
+  api_gcroot_replace(L, &ctx->table, table);
+  L->top--;
+  if (ctx->insert) {
+    api_gcroot_replace(L, &ctx->value, L->top-1);
+    L->top--;
+  }
+  return NULL;
+}
+
+static void api_ref_pushroot(lua_State *L, ApiGCRoot *root)
+{
+  copyTVrel(L, L->top, lj_tg_root_anchor_slot_acq(root->tg, root->idx));
+  lj_state_stack_pubtv(L, L, L->top);
+  L->top++;
+}
+
+/* Push the sole map for this VM. The winning GC root outlives all callers. */
+static void api_ref_map(lua_State *L)
+{
+  global_State *g = G(L);
+  GCobj *map = lj_gcroot_acq(g, GCROOT_AUX_REFS);
+  if (!map) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushliteral(L, "k");
+    lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    if (gcref_cas(lj_gcroot_ref(g, GCROOT_AUX_REFS), &map,
+                  obj2gco(tabV(L->top-1)))) {
+      lj_gc_pubroot(L, L->top-1);
+      return;
+    }
+    L->top--;
+  }
+  settabV(L, L->top, gco2tab(map));
+  lj_state_stack_pubtv(L, L, L->top);
+  L->top++;
+}
+
+/* Replace the top key with its directory or page. The parent and key stay
+** rooted through lookup, candidate allocation and conditional publication. */
+static void api_ref_lookup(lua_State *L, int parent, int page, int create)
+{
+  ptrdiff_t keyofs = savestack(L, L->top-1);
+  GCtab *t = tabV(index2adr(L, parent));
+  TValue key;
+  copyTV(L, &key, L->top-1);
+  for (;;) {
+    TValue candidate, *dst;
+    int result;
+    lua_pushvalue(L, -1);
+    lua_rawget(L, parent);
+    if (!tvisnil(L->top-1) || !create) break;
+    L->top--;
+    if (page) {
+      void *p = lua_newuserdata(L, sizeof(ApiRefPage));
+      memset(p, 0, sizeof(ApiRefPage));
+      /* Avoid retaining an unrelated creator environment through the page. */
+      lua_pushvalue(L, parent);
+      lua_setfenv(L, -2);
+    } else {
+      lua_newtable(L);
+    }
+    copyTV(L, &candidate, L->top-1);
+    dst = lj_tab_set(L, t, &key);
+    result = lj_tab_trysetnil_cas_keyed(L, t, dst, &key, &candidate, NULL);
+    if (result == LJ_TAB_STORE_CAS_OK) {
+      lj_gc_pubtab(L, t);
+      lj_gc2_barrier_weak_write(L, t, &key, &candidate);
+      break;
+    }
+    L->top--;
+    if (result != LJ_TAB_STORE_CAS_EXISTS) lj_tab_store_wait_l(L);
+  }
+  copyTVrel(L, restorestack(L, keyofs), L->top-1);
+  lj_state_stack_pubtv(L, L, restorestack(L, keyofs));
+  L->top--;
+}
+
+typedef struct ApiRefStore {
+  int table, value, id, occupied;
+} ApiRefStore;
+
+static TValue *api_ref_store(lua_State *L, lua_CFunction dummy, void *ud)
+{
+  ApiRefStore *op = (ApiRefStore *)ud;
+  UNUSED(dummy);
+  /* Preserve integer entries which predate this table's first reference. */
+  lua_rawgeti(L, op->table, op->id);
+  op->occupied = !tvisnil(L->top-1);
+  L->top--;
+  if (!op->occupied) {
+    lua_pushvalue(L, op->value);
+    lua_rawseti(L, op->table, op->id);
+  }
+  return NULL;
+}
+
+static void api_ref_releasebit(uint64_t *word, uint64_t mask)
+{
+  uint64_t used = la_load64_acq(word);
+  while (!la_cas64(word, &used, used & ~mask, LA_ACQ_REL, LA_ACQ)) {}
+}
+
+/* The rooted directory owns each installed page until the reference table
+** dies. Only the bit, which stays claimed until the raw store completes, is
+** authoritative. Racing hint updates merely change search order. */
+static ApiRefPage *api_ref_page(lua_State *L, int directory, uint32_t pageno,
+                                int create)
+{
+  ApiRefPage *page = NULL;
+  lua_pushinteger(L, (int)pageno);
+  api_ref_lookup(L, directory, 1, create);
+  if (!tvisnil(L->top-1))
+    page = (ApiRefPage *)uddata(udataV(L->top-1));
+  L->top--;
+  return page;
+}
+
+static int api_ref_claimpage(lua_State *L, ApiRefPage *page, uint32_t pageno,
+                             int table, int value)
+{
+  uint32_t i;
+  int status;
+  for (i = 0; i < API_REF_WORDS; i++) {
+    uint64_t skip = 0, used = la_load64_acq(&page->used[i]);
+    while (~(used | skip)) {
+      uint32_t bit = lj_ffs64(~(used | skip));
+      uint32_t id = pageno * API_REF_BITS + i * 64u + bit + 1u;
+      uint64_t mask = (uint64_t)1u << bit;
+      ApiRefStore op;
+      if (id > (uint32_t)INT_MAX) break;
+      if (!la_cas64(&page->used[i], &used, used | mask, LA_ACQ_REL, LA_ACQ))
+        continue;
+      op.table = table; op.value = value; op.id = (int)id; op.occupied = 0;
+      /* The directory retains the page across protected store errors. */
+      status = lj_vm_cpcall(L, NULL, &op, api_ref_store);
+      if (!status && !op.occupied) {
+        return (int)id;
+      }
+      api_ref_releasebit(&page->used[i], mask);
+      if (status) lj_err_throw(L, status);
+      skip |= mask;
+      used = la_load64_acq(&page->used[i]);
+    }
+  }
+  return 0;
+}
+
+static int api_ref_allocate(lua_State *L, int directory, ApiRefPage *first,
+                            int table, int value)
+{
+  const uint32_t maxpage = ((uint32_t)INT_MAX-1u)/API_REF_BITS;
+  uint32_t hint = la_load32_acq(&first->hint);
+  uint32_t n, next;
+  int id;
+  ApiRefPage *page;
+  /* Search from the hint, then cover all older pages before growing. */
+  for (n = hint; n <= maxpage; n++) {
+    page = n ? api_ref_page(L, directory, n, 0) : first;
+    if (!page) break;
+    id = api_ref_claimpage(L, page, n, table, value);
+    if (id) goto found;
+  }
+  next = n;
+  for (n = 0; n < hint; n++) {
+    page = n ? api_ref_page(L, directory, n, 0) : first;
+    lj_assertL(page != NULL, "missing reference bitmap page");
+    id = api_ref_claimpage(L, page, n, table, value);
+    if (id) goto found;
+  }
+  for (n = next; n <= maxpage; n++) {
+    page = api_ref_page(L, directory, n, 1);
+    id = api_ref_claimpage(L, page, n, table, value);
+    if (id) goto found;
+  }
+  lj_err_callermsg(L, "too many references");
+  return 0;
+found:
+  la_store32_rel(&first->hint, n);
+  return id;
+}
+
+static TValue *api_ref_run(lua_State *L, lua_CFunction dummy, void *ud)
+{
+  ApiRefCtx *ctx = (ApiRefCtx *)ud;
+  ApiResumeError error;
+  LJStateClaim claim;
+  ptrdiff_t topofs;
+  int table, value, map, directory, status;
+  UNUSED(dummy);
+  api_ref_root(L, &ctx->table);
+  api_ref_root(L, &ctx->value);
+  api_resumeclaim_prepare(ctx->target, L, &claim, &error);
+  status = api_vm_prepare_claimed(ctx->target, L, &claim, &error, ctx,
+                                  api_ref_capture);
+  if (status) lj_err_throw(L, status);
+  api_resume_error_discard(&error);
+  lj_state_dropresumeclaim(&claim);
+  topofs = savestack(L, L->top);
+  if (ctx->ref == LUA_REFNIL) goto done;
+  lj_state_checkstack(L, 12);
+  api_ref_pushroot(L, &ctx->table);
+  table = lua_gettop(L);
+  api_ref_pushroot(L, &ctx->value);
+  value = table+1;
+  api_ref_map(L);
+  map = value+1;
+  lua_pushvalue(L, table);
+  api_ref_lookup(L, map, 0, ctx->insert);
+  directory = map+1;
+  if (!tvisnil(L->top-1)) {
+    ApiRefPage *first = api_ref_page(L, directory, 0, ctx->insert);
+    if (ctx->insert) {
+      ctx->ref = api_ref_allocate(L, directory, first, table, value);
+    } else if (first) {
+      uint32_t bit = (uint32_t)ctx->ref - 1u;
+      uint32_t n = bit / API_REF_BITS;
+      ApiRefPage *page = n ? api_ref_page(L, directory, n, 0) : first;
+      if (page) {
+        uint64_t mask = (uint64_t)1u << (bit & 63u);
+        uint64_t *word = &page->used[(bit / 64u) % API_REF_WORDS];
+        if (la_load64_acq(word) & mask) {
+          lua_pushnil(L);
+          lua_rawseti(L, table, ctx->ref);
+          api_ref_releasebit(word, mask);
+          la_store32_rel(&first->hint, n);
+        }
+      }
+    }
+  }
+done:
+  L->top = restorestack(L, topofs);
+  api_gcroot_release(&ctx->value);
+  api_gcroot_release(&ctx->table);
+  return NULL;
+}
+
+static int api_ref(lua_State *target, int idx, int ref, int insert)
+{
+  ApiRefCtx ctx = { target, idx, ref, insert, {NULL, 0}, {NULL, 0} };
+  lua_State *L = api_errstate(target);
+  int status = lj_vm_cpcall(L, NULL, &ctx, api_ref_run);
+  if (status) lj_err_throw(L, status);
+  return ctx.ref;
+}
+
+LUALIB_API int luaL_ref(lua_State *L, int idx)
+{
+  LJStateClaim claim;
+  api_checkclaim(L, &claim);
+  lj_checkapi_slot(1);
+  if (tvisnil(L->top-1)) {
+    L->top--;
+    lj_state_dropclaim(&claim);
+    return LUA_REFNIL;
+  }
+  lj_state_dropclaim(&claim);
+  return api_ref(L, idx, 0, 1);
+}
+
+LUALIB_API void luaL_unref(lua_State *L, int idx, int ref)
+{
+  if (ref > 0) (void)api_ref(L, idx, ref, 0);
 }
 
 LUA_API int lua_pushthread(lua_State *L)
