@@ -486,6 +486,103 @@ static void dispatch_test_hook(lua_State *L, lua_Debug *ar)
 }
 
 #if defined(LJ_DISPATCH_TEST_HELPERS)
+static struct {
+  TGState *observer;
+  uint32_t sender_ready, start, held, second_done, release, interrupted, signaled;
+} dispatch_peer_test;
+
+static _Thread_local int dispatch_peer_sender;
+static _Thread_local int dispatch_peer_observer;
+
+static void dispatch_peer_wait(uint32_t *flag)
+{
+  unsigned i;
+  for (i = 0; i < 5000 && !la_load32_acq(flag); i++)
+    sleep_ns(1000000L);
+  assert(la_load32_acq(flag));
+}
+
+static void dispatch_peer_pause(void)
+{
+  if (dispatch_peer_sender) {
+    la_store32_rel(&dispatch_peer_test.held, 1);
+    dispatch_peer_wait(&dispatch_peer_test.release);
+  }
+}
+
+static void dispatch_peer_hook(lua_State *L, lua_Debug *ar)
+{
+  if (dispatch_peer_observer && ar->event == LUA_HOOKCOUNT) {
+    dispatch_peer_observer = 0;
+    dispatch_peer_wait(&dispatch_peer_test.second_done);
+    la_store32_rel(&dispatch_peer_test.interrupted, 1);
+    luaL_error(L, "interrupted loop");
+  }
+}
+
+static int dispatch_peer_begin(lua_State *L)
+{
+  dispatch_peer_observer = 1;
+  la_storeptr_rel((void **)&dispatch_peer_test.observer, L2TG(L));
+  return 0;
+}
+
+static int dispatch_peer_publish(lua_State *L)
+{
+  dispatch_peer_sender = 1;
+  la_store32_rel(&dispatch_peer_test.sender_ready, 1);
+  dispatch_peer_wait(&dispatch_peer_test.start);
+  assert(lua_sethook(L, dispatch_peer_hook, LUA_MASKCOUNT, 1));
+  return 0;
+}
+
+/* Stall the first real setter after its global CAS. A second setter for the
+** same mode must return while a third actor's Lua loop can consume the hook.
+** The compiled case waits until the target TG is actually executing mcode. */
+static void test_dispatch_peer_hooks(int native)
+{
+  unsigned i;
+  TGState *tg = NULL;
+  lua_State *L = luaL_newstate();
+  assert(L);
+  memset(&dispatch_peer_test, 0, sizeof(dispatch_peer_test));
+  luaL_openlibs(L);
+  lua_register(L, "dispatch_begin", dispatch_peer_begin);
+  lua_register(L, "dispatch_publish", dispatch_peer_publish);
+#if LJ_HASJIT
+  assert(luaL_dostring(L, native ? "jit.opt.start('hotloop=1')" :
+                       "jit.off()") == LUA_OK);
+#endif
+  assert(luaL_dostring(L,
+    "local t = require('threading')\n"
+    "sender = t.spawn(function() dispatch_publish() end)\n"
+    "observer = t.spawn(function()\n"
+    "  local ok, msg = pcall(function()\n"
+    "    dispatch_begin(); local x = 0; while true do x = x + 1 end\n"
+    "  end)\n"
+    "  assert(not ok and msg:find('interrupted loop', 1, true))\n"
+    "end)") == LUA_OK);
+  dispatch_peer_wait(&dispatch_peer_test.sender_ready);
+  for (i = 0; i < 5000; i++) {
+    tg = (TGState *)la_loadptr_acq((void *const *)&dispatch_peer_test.observer);
+    if (tg && (!native || lj_tg_load_jit_base(tg))) break;
+    sleep_ns(1000000L);
+  }
+  assert(i < 5000);
+  lj_dispatch_test_mode_hook(dispatch_peer_pause);
+  la_store32_rel(&dispatch_peer_test.start, 1);
+  dispatch_peer_wait(&dispatch_peer_test.held);
+  assert(lua_sethook(L, dispatch_peer_hook, LUA_MASKCOUNT, 1));
+  la_store32_rel(&dispatch_peer_test.second_done, 1);
+  dispatch_peer_wait(&dispatch_peer_test.interrupted);
+  la_store32_rel(&dispatch_peer_test.release, 1);
+  assert(luaL_dostring(L, "assert(sender:join()); assert(observer:join())") ==
+         LUA_OK);
+  lj_dispatch_test_mode_hook(NULL);
+  assert(lua_sethook(L, NULL, 0, 0));
+  lua_close(L);
+}
+
 static lua_State *dispatch_signal_L;
 static volatile sig_atomic_t dispatch_signal_called;
 
@@ -520,6 +617,60 @@ static void test_dispatch_interrupted_update(lua_State *L)
   assert(sigaction(SIGUSR1, &previous, NULL) == 0);
   dispatch_signal_L = NULL;
 }
+
+#if LJ_HASJIT
+static void dispatch_sole_signal(int signo)
+{
+  (void)signo;
+  lua_sethook(dispatch_signal_L, dispatch_peer_hook, LUA_MASKCOUNT, 1);
+  la_store32_rel(&dispatch_peer_test.signaled, 1);
+}
+
+static void *dispatch_sole_sender(void *arg)
+{
+  pthread_t *receiver = (pthread_t *)arg;
+  TGState *tg = G(dispatch_signal_L)->main_tg;
+  unsigned i;
+  for (i = 0; i < 5000 && !lj_tg_load_jit_base(tg); i++)
+    sleep_ns(1000000L);
+  assert(i < 5000 && gc2_n_threads_acq(G(dispatch_signal_L)) == 1);
+  assert(pthread_kill(*receiver, SIGUSR1) == 0);
+  /* A signal interceptor can queue delivery until the owner leaves mcode.
+  ** Also publish from this unregistered host thread. Both paths must finish. */
+  assert(lua_sethook(dispatch_signal_L, dispatch_peer_hook, LUA_MASKCOUNT, 1));
+  dispatch_peer_wait(&dispatch_peer_test.interrupted);
+  return NULL;
+}
+
+static void test_dispatch_sole_signal(void)
+{
+  struct sigaction sa, previous;
+  pthread_t self = pthread_self(), sender;
+  lua_State *L = luaL_newstate();
+  assert(L);
+  luaL_openlibs(L);
+  lua_register(L, "dispatch_begin", dispatch_peer_begin);
+  assert(luaL_dostring(L, "jit.opt.start('hotloop=1')") == LUA_OK);
+  assert(luaL_loadstring(L,
+    "dispatch_begin(); local x = 0; while true do x = x + 1 end") == LUA_OK);
+  memset(&dispatch_peer_test, 0, sizeof(dispatch_peer_test));
+  la_store32_rel(&dispatch_peer_test.second_done, 1);
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = dispatch_sole_signal;
+  sigemptyset(&sa.sa_mask);
+  assert(sigaction(SIGUSR1, &sa, &previous) == 0);
+  dispatch_signal_L = L;
+  assert(pthread_create(&sender, NULL, dispatch_sole_sender, &self) == 0);
+  assert(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+  assert(strstr(lua_tostring(L, -1), "interrupted loop"));
+  assert(pthread_join(sender, NULL) == 0);
+  dispatch_peer_wait(&dispatch_peer_test.signaled);
+  assert(lua_sethook(L, NULL, 0, 0));
+  assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+  dispatch_signal_L = NULL;
+  lua_close(L);
+}
+#endif
 #endif
 
 static void test_dispatch_immutable_template(lua_State *L)
@@ -1921,6 +2072,13 @@ int main(void)
   lj_tg_fini_thread(g, &arena_tg);
 
   lua_close(L);
+#if LJ_DISPATCH_TG_ONLY && defined(LJ_DISPATCH_TEST_HELPERS)
+  test_dispatch_peer_hooks(0);
+#if LJ_HASJIT
+  test_dispatch_peer_hooks(1);
+  test_dispatch_sole_signal();
+#endif
+#endif
 
   printf("t-safepoint-handshake OK: C soft handshakes verified\n");
   return 0;

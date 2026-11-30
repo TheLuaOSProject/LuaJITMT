@@ -320,18 +320,17 @@ int lj_dispatch_record_start(lua_State *L, jit_State *J)
 }
 #endif
 
-static uint8_t dispatch_state_mode(global_State *g)
+static uint8_t dispatch_state_mode(global_State *g, uint8_t hookmask)
 {
   uint8_t mode = 0;
-  uint8_t hookmask = hookmask_load(g);
 #if LJ_HASJIT
   jit_State *J = G2J(g);
   mode |= (jit_flags_acq(J) & JIT_F_ON) ? DISPMODE_JIT : 0;
+#else
+  UNUSED(g);
 #endif
-#if LJ_HASPROFILE
-#if !LJ_PROFILE_TGLOCAL
+#if LJ_HASPROFILE && !LJ_PROFILE_TGLOCAL
   mode |= (hookmask & HOOK_PROFILE) ? (DISPMODE_PROF|DISPMODE_INS) : 0;
-#endif
 #endif
   mode |= (hookmask & (LUA_MASKLINE|LUA_MASKCOUNT)) ? DISPMODE_INS : 0;
   mode |= (hookmask & LUA_MASKCALL) ? DISPMODE_CALL : 0;
@@ -390,9 +389,9 @@ static void dispatch_apply_mode(ASMFunction *disp, uint8_t mode)
   }
 }
 
-static uint8_t dispatch_tg_mode(global_State *g, TGState *tg)
+static uint8_t dispatch_tg_mode(global_State *g, TGState *tg, uint8_t hookmask)
 {
-  uint8_t mode = dispatch_state_mode(g);
+  uint8_t mode = dispatch_state_mode(g, hookmask);
 #if LJ_PROFILE_TGLOCAL
   if (lj_tg_hookmask_load(tg) & HOOK_PROFILE)
     mode |= DISPMODE_PROF|DISPMODE_INS;
@@ -404,12 +403,19 @@ static uint8_t dispatch_tg_mode(global_State *g, TGState *tg)
 
 void lj_dispatch_apply_tg(global_State *g, TGState *tg)
 {
-  uint8_t mode;
-  /* A debug hook update may interrupt its own actor in a signal handler. */
+  uint8_t mode, hookmask;
+  /* Publish the input mask only after all ordinary slots match it. An
+  ** interrupted actor can resume in the middle of overwriting its slots. */
   do {
-    mode = dispatch_tg_mode(g, tg);
+    hookmask = hookmask_load(g);
+    mode = dispatch_tg_mode(g, tg, hookmask);
     dispatch_apply_mode(tg->dispatch, mode);
-  } while (mode != dispatch_tg_mode(g, tg));
+#if LJ_DISPATCH_TG_ONLY
+    la_store32_rel(&tg->dispatch_events,
+                   LJ_X64_DISPATCH_GATE | (hookmask & HOOK_EVENTMASK));
+#endif
+  } while (mode != dispatch_tg_mode(g, tg, hookmask_load(g)) ||
+           lj_tg_dispatch_events_pending(tg));
 }
 
 /* Install the recording overlay after ordinary and profiling dispatch. */
@@ -446,6 +452,10 @@ static void dispatch_update_wait_no_l(void)
 }
 #endif
 
+/* Explicit debug setters can interrupt a counted handshake on the same
+** thread. Other owners observe their event mask at their VM boundaries. */
+#define DISPATCH_UPDATE_HOOKS 3
+
 /* Update dispatch table depending on various flags. */
 void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
 {
@@ -464,7 +474,13 @@ retry:
     goto retry;
   }
 #endif
-  mode = dispatch_state_mode(g);
+  mode = dispatch_state_mode(g, hookmask_load(g));
+#if LJ_DISPATCH_TG_ONLY
+  if (nolock == DISPATCH_UPDATE_HOOKS) {
+    /* Leave an unrelated JIT transition to its reset-generation publisher. */
+    mode = (uint8_t)((mode & ~DISPMODE_JIT) | (oldmode & DISPMODE_JIT));
+  }
+#endif
   if (oldmode != mode) {  /* Mode changed? */
 #if LJ_HASJIT
     /* An async profile interruption must never become the publisher of an
@@ -492,7 +508,7 @@ retry:
 #endif
     if (gc2_n_threads_acq(g) > 1)
       redispatch = 1;
-    if (dispatch_state_mode(g) != mode)
+    if (dispatch_state_mode(g, hookmask_load(g)) != mode)
       goto retry;
   }
 #if LJ_HASJIT
@@ -504,9 +520,16 @@ retry:
   /* Never write a live peer's dispatch table here. Refresh only the caller's
   ** TG and perform a fresh exact-owner revalidation before any local recorder
   ** overlay. A foreign recorder is repaired by its REDISPATCH ACK. */
-  lj_dispatch_sync_tg(g, G2TG(g));
+  {
+    TGState *tg = G2TG(g);
+    /* A counted leader may be repairing a native-parked owner. A signal
+    ** interrupting its native code leaves local repair to normal VM reentry. */
+    if (tg && (nolock != DISPATCH_UPDATE_HOOKS ||
+               (!lj_tg_in_native_acq(tg) && !lj_tg_jit_active_acq(tg))))
+      lj_dispatch_sync_tg(g, tg);
+  }
   if (redispatch && nolock > 1)
-    return;  /* Async profile triggers must not run an MT handshake. */
+    return;  /* Async callers must not run a counted handshake. */
 #if LJ_HASJIT
   if (reset_hotcount) {
     /* Publish mode and reset generation before the one combined counted
@@ -664,7 +687,11 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
   hookcount_setstart(g, (int32_t)count);
   hookmask_setevents(g, (uint8_t)mask);
   lj_trace_abort(g);  /* Abort recording on any hook change. */
+#if LJ_DISPATCH_TG_ONLY
+  lj_dispatch_update(g, DISPATCH_UPDATE_HOOKS);
+#else
   lj_dispatch_update(g, 0);
+#endif
   return 1;
 }
 
@@ -853,6 +880,10 @@ ASMFunction LJ_FASTCALL lj_dispatch_call(lua_State *L, const BCIns *pc)
 #endif
   uint8_t hookmask;
   int missing = call_init(L, fn);
+#if LJ_DISPATCH_TG_ONLY
+  if (lj_tg_dispatch_events_pending(L2TG(L)))
+    lj_dispatch_sync_tg(g, L2TG(L));
+#endif
 #if LJ_HASJIT
   if ((uintptr_t)pc & 1) {  /* Marker for hot call. */
     call_hot_poll(L, &missing);

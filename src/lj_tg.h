@@ -299,6 +299,9 @@ struct TGState {
   ** cache is ported. Keep this field immediately after poll. */
   uint32_t profile_request;
   uint32_t mark_active;
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  uint32_t dispatch_events;  /* Open native gate plus installed debug events. */
+#endif
   global_State *gl;
   lua_State *cur_L;
   struct LexState *lexstate;  /* Owner-published parser raw-root descriptor. */
@@ -703,6 +706,17 @@ static LJ_AINLINE void lj_tg_gc_assist_store_rlx(TGState *tg,
 						 uint8_t gc_assist)
 {
   la_store8_rlx(&tg->gc_assist, gc_assist);
+}
+
+static LJ_AINLINE int lj_tg_dispatch_events_pending(const TGState *tg)
+{
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  return tg && tg->gl && (hookmask_load(tg->gl) & HOOK_EVENTMASK) !=
+    (la_load32_acq(&tg->dispatch_events) & HOOK_EVENTMASK);
+#else
+  UNUSED(tg);
+  return 0;
+#endif
 }
 
 static LJ_AINLINE uint8_t lj_tg_hookmask_load(const TGState *tg)

@@ -2003,9 +2003,19 @@ typedef struct LJThreadLive LJThreadLive;
 typedef struct GC2SSBNode GC2SSBNode;
 typedef struct GC2WeakOverflow GC2WeakOverflow;
 typedef struct GC2State {
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  /* A native loop observes the debug events and the low gate byte with
+  ** one load. The phase fits the former pre-thread-scan alignment gap. */
+  uint8_t jit_poll_pad[3];
+  uint8_t hookmask;
+#else
   uint32_t phase;	/* LJ_GC2_*; authoritative scaffold phase. */
+#endif
   uint32_t jit_phase_gate;  /* Native trace entry admitted by GC2. */
   uint32_t cycle;	/* Monotonically increasing color-GC cycle id. */
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  uint32_t phase;
+#endif
   uint64_t thread_scan_cycle;  /* Nonzero 64-bit thread-snapshot generation. */
   LJ_ALIGN(16) LJGC2Activation activation;  /* Veto-only typed phase mirror. */
   uint32_t cycle_leader;  /* Request tid or exact GCSCAN phase-edge gate. */
@@ -2327,7 +2337,11 @@ typedef struct global_State {
   GCState gc;		/* Garbage collector. */
   GCstr strempty;	/* Empty string. */
   uint8_t stremptyz;	/* Zero terminator of empty string. */
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+  uint8_t hookmask_pad;	/* The hook mask is adjacent to the GC2 trace gate. */
+#else
   uint8_t hookmask;	/* Hook mask. */
+#endif
   uint8_t dispatchmode;	/* Dispatch mode. */
   uint8_t vmevmask;	/* VM event mask. */
   uint32_t hookactive;	/* Active debug hook callbacks. */
@@ -2817,14 +2831,24 @@ static LJ_AINLINE void mt_shutdown_rel(global_State *g, uint32_t shutdown)
 #define HOOK_GC			0x40
 #define HOOK_PROFILE		0x80
 
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+#define hookmask_field(g) ((g)->gc2.hookmask)
+#define LJ_X64_DISPATCH_GATE 0x100u
+LJ_STATIC_ASSERT(offsetof(GC2State, jit_phase_gate) ==
+                 offsetof(GC2State, hookmask) + 1);
+LJ_STATIC_ASSERT(offsetof(GC2State, thread_scan_cycle) == 16);
+#else
+#define hookmask_field(g) ((g)->hookmask)
+#endif
+
 static LJ_AINLINE uint8_t hookmask_load(global_State *g)
 {
-  return la_load8_acq(&g->hookmask);  /* 03 section 3.6 global hooks. */
+  return la_load8_acq(&hookmask_field(g));  /* 03 section 3.6 global hooks. */
 }
 
 static LJ_AINLINE void hookmask_store(global_State *g, uint8_t mask)
 {
-  la_store8_rel(&g->hookmask, mask);  /* 03 section 3.6 global hooks. */
+  la_store8_rel(&hookmask_field(g), mask);  /* 03 section 3.6 global hooks. */
 }
 
 static LJ_AINLINE uint8_t hookmask_update(global_State *g, uint8_t clear,
@@ -2833,7 +2857,7 @@ static LJ_AINLINE uint8_t hookmask_update(global_State *g, uint8_t clear,
   uint8_t old = hookmask_load(g);
   for (;;) {
     uint8_t next = (uint8_t)((old & (uint8_t)~clear) | set);
-    if (la_cas8(&g->hookmask, &old, next, LA_ACQ_REL, LA_ACQ))
+    if (la_cas8(&hookmask_field(g), &old, next, LA_ACQ_REL, LA_ACQ))
       return next;  /* 03 section 3.6 global hooks. */
   }
 }
@@ -2847,7 +2871,7 @@ static LJ_AINLINE int hookmask_set_if_clear(global_State *g, uint8_t blocked,
     if ((old & blocked))
       return 0;
     next = (uint8_t)(old | set);
-    if (la_cas8(&g->hookmask, &old, next, LA_ACQ_REL, LA_ACQ))
+    if (la_cas8(&hookmask_field(g), &old, next, LA_ACQ_REL, LA_ACQ))
       return 1;  /* 03 section 3.6 global hooks. */
   }
 }
@@ -2881,7 +2905,7 @@ static LJ_AINLINE void hookmask_callback_leave(global_State *g)
       next &= (uint8_t)~HOOK_ACTIVE;
     else
       next |= HOOK_ACTIVE;
-    if (la_cas8(&g->hookmask, &old, next, LA_ACQ_REL, LA_ACQ))
+    if (la_cas8(&hookmask_field(g), &old, next, LA_ACQ_REL, LA_ACQ))
       return;
   }
 }
@@ -2899,7 +2923,7 @@ static LJ_AINLINE void hookmask_vmevent_leave(global_State *g)
       next &= (uint8_t)~HOOK_ACTIVE;
     else
       next |= HOOK_ACTIVE;
-    if (la_cas8(&g->hookmask, &old, next, LA_ACQ_REL, LA_ACQ))
+    if (la_cas8(&hookmask_field(g), &old, next, LA_ACQ_REL, LA_ACQ))
       return;
   }
 }
@@ -2910,7 +2934,7 @@ static LJ_AINLINE int hookmask_profile_enter(global_State *g, uint8_t *savep)
   for (;;) {
     uint8_t saved = (uint8_t)(old & (uint8_t)~HOOK_PROFILE);
     uint8_t next = (old & HOOK_VMEVENT) ? saved : HOOK_VMEVENT;
-    if (next == old || la_cas8(&g->hookmask, &old, next, LA_ACQ_REL, LA_ACQ)) {
+    if (next == old || la_cas8(&hookmask_field(g), &old, next, LA_ACQ_REL, LA_ACQ)) {
       *savep = saved;
       return !(saved & HOOK_VMEVENT);
     }
@@ -2925,7 +2949,7 @@ static LJ_AINLINE void hookmask_profile_leave(global_State *g, uint8_t saved)
 			     (old & (HOOK_EVENTMASK|HOOK_PROFILE)));
     if (la_load32_acq(&g->hookactive) != 0)
       next |= HOOK_ACTIVE;
-    if (la_cas8(&g->hookmask, &old, next, LA_ACQ_REL, LA_ACQ))
+    if (la_cas8(&hookmask_field(g), &old, next, LA_ACQ_REL, LA_ACQ))
       return;  /* Preserve hook changes and a retriggered profile bit. */
   }
 }
@@ -2943,7 +2967,7 @@ static LJ_AINLINE uint8_t hookmask_restore_(global_State *g, uint8_t h)
     uint8_t next = (uint8_t)((old & HOOK_EVENTMASK) | h);
     if (la_load32_acq(&g->hookactive) != 0)
       next |= HOOK_ACTIVE;
-    if (la_cas8(&g->hookmask, &old, next, LA_ACQ_REL, LA_ACQ))
+    if (la_cas8(&hookmask_field(g), &old, next, LA_ACQ_REL, LA_ACQ))
       return next;  /* 03 section 3.6 global hooks. */
   }
 }

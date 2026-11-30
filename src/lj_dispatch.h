@@ -180,7 +180,7 @@ LJ_FUNC void lj_dispatch_test_hotcall_poll(lua_State *L);
 LJ_FUNC void lj_dispatch_test_mode_hook(void (*hook)(void));
 #endif
 LJ_FUNC void lj_dispatch_apply_tg(global_State *g, TGState *tg);
-LJ_FUNC void lj_dispatch_sync_tg(global_State *g, TGState *tg);
+LJ_FUNCA void lj_dispatch_sync_tg(global_State *g, TGState *tg);
 LJ_FUNC void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock);
 
 /* Instruction dispatch callback for hooks or when recording. */

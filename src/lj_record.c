@@ -5203,7 +5203,7 @@ void lj_record_setup(jit_State *J, BCIns root_iterl)
   */
   {
     TRef tr = emitir(IRT(IR_XLOAD, IRT_U8),
-		     lj_ir_kptr(J, &J2G(J)->hookmask), IRXLOAD_VOLATILE);
+		     lj_ir_kptr(J, &hookmask_field(J2G(J))), IRXLOAD_VOLATILE);
     tr = emitir(IRTI(IR_BAND), tr, lj_ir_kint(J, (LUA_MASKLINE|LUA_MASKCOUNT)));
     emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
   }

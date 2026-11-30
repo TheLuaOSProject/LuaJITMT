@@ -476,6 +476,9 @@ endif
 endif
 endif
 
+ifeq ($(TARGET_SYS),Linux)
+  DASM_AFLAGS+= -D LINUXHOOK
+endif
 DASM_FLAGS= $(DASM_XFLAGS) $(DASM_AFLAGS)
 DASM_DASC= vm_$(DASM_ARCH).dasc
 

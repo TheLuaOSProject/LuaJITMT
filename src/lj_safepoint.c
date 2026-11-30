@@ -788,6 +788,10 @@ static uint32_t safepoint_ack_l(lua_State *L, int vm_frame)
   uint32_t actions;
   if (!L)
     return 0;
+#if LJ_DISPATCH_TG_ONLY
+  if (lj_tg_dispatch_events_pending(L2TG(L)))
+    lj_dispatch_sync_tg(G(L), L2TG(L));
+#endif
 #if LJ_HASPROFILE
   /* SIGPROF only publishes TG atomics. Consume its request on the interrupted
   ** TG's ordinary VM/C owner path before any dispatch table mutation. */

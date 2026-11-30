@@ -249,6 +249,10 @@
 |  movzx OP, RAL
 |  movzx RAd, RAH
 |  add PC, 4
+|.if LINUXHOOK
+|  vm_hook_events
+|  jnz ->vm_callhook
+|.endif
 |  jmp aword [DISPATCH+OP*8]
 |.endmacro
 |
@@ -357,13 +361,50 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 #define TABNODE_HMASK_OFS	(-(int)sizeof(TabNodeHdr))
 #define TABNODE_FLAGS_OFS	(TABNODE_HMASK_OFS + (int)offsetof(TabNodeHdr, flags))
 |// poll and profile_request are adjacent aligned words. A single qword test
-|// preserves the existing zero-cost not-taken poll edge while routing an
-|// atomic SIGPROF request through vm_safepoint into normal owner C context.
+|// routes both counted handshakes and SIGPROF requests into owner context.
+|// Linux also checks for a public debug hook change at these boundaries.
 |.define TGPOLL, qword [DISPATCH+DISPATCH_TG(poll)]
 |.define TGCHECKPOINT, dword [DISPATCH+DISPATCH_TG(vm_checkpoint_pending)]
 |
-|.macro vm_root_poll, target
+|.if LINUXHOOK
+|.define HOOKMASK_OFS, GL_OFS(gc2.hookmask)
+|.else
+|.define HOOKMASK_OFS, GL_OFS(hookmask)
+|.endif
+|
+|.macro vm_hook_events
+|  mov TMPR, [DISPATCH+DISPATCH_TG(gl)]
+|  movzx TMPRd, byte [TMPR+HOOKMASK_OFS]
+|  xor TMPRd, dword [DISPATCH+DISPATCH_TG(dispatch_events)]
+|  and TMPRd, HOOK_EVENTMASK
+|.endmacro
+|
+|.macro vm_poll_flags
+|.if LINUXHOOK
+|  vm_hook_events
+|  or TMPR, TGPOLL
+|.else
 |  cmp TGPOLL, 0
+|.endif
+|.endmacro
+|
+|.macro vm_entry_hooks
+|.if LINUXHOOK
+|  vm_hook_events
+|  jz >7
+|  push RA
+|  push RD
+|  mov CARG1, [DISPATCH+DISPATCH_TG(gl)]
+|  lea CARG2, [DISPATCH-TG_OFS_DISPATCH]
+|  call extern lj_dispatch_sync_tg
+|  pop RD
+|  pop RA
+|7:
+|.endif
+|.endmacro
+|
+|.macro vm_root_poll, target
+|  vm_poll_flags
 |  jnz target
 |  cmp TGCHECKPOINT, 0
 |  jnz target
@@ -382,7 +423,7 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 |.endmacro
 |.macro x64_vm_hookmask_acq, dst, g
 |  movzx TMPRd, byte [DISPATCH+DISPATCH_TG(hookmask_th)]
-|  movzx dst, byte GL:g->hookmask	// x64_vm_hookmask_acq: TSO acquire load.
+|  movzx dst, byte [g+HOOKMASK_OFS]	// x64_vm_hookmask_acq: TSO acquire load.
 |  or dst, TMPRd
 |.endmacro
 |.macro x64_vm_tab_node_acq, dst, tab
@@ -682,7 +723,7 @@ static void build_subroutines(BuildCtx *ctx)
   |5:
   |  sub BASE, 16
   |  mov L:RB->top, BASE
-  |  cmp TGPOLL, 0
+  |  vm_poll_flags
   |  jz ->vm_leave_ok
   |  mov SAVE_PC, L:RB
   |  mov CARG2, KBASE
@@ -845,7 +886,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  endbr
   |  mov L:RB, SAVE_L
   |  load_DISPATCH RB
-  |  cmp TGPOLL, 0
+  |  vm_poll_flags
   |  jz >9
   |  mov SAVE_ERRF, eax
   |  mov SAVE_PC, L:RB			// Outside bytecode while unwinding to C.
@@ -956,6 +997,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  je >2				// Initial resume (like a call).
   |
   |  // Resume after yield (like a return).
+  |  vm_entry_hooks
   |  mov [DISPATCH+DISPATCH_TG(cur_L)], L:RB
   |  set_vmstate INTERP
   |  mov byte L:RB->status, RDL
@@ -1043,7 +1085,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov PCd, FRAME_CP
   |  jmp <2				// Else continue with the call.
   |->vm_leave_cp:			// C-only callback has a negative-nres catch frame.
-  |  cmp TGPOLL, 0
+  |  vm_poll_flags
   |  jz ->vm_leave_ok
   |  mov SAVE_PC, L:RB
   |  mov CARG1, L:RB
@@ -3223,7 +3265,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov qword [DISPATCH+DISPATCH_TG(jit_base)], 0
   |  set_vmstate INTERP
   |  mov TMP1hi, RDd
-  |  cmp TGPOLL, 0
+  |  vm_poll_flags
   |  jz >8
   |  mov CARG1, L:RB
   |  call extern lj_safepoint_ack_check
@@ -5950,7 +5992,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  lea RA, [BASE+RA*8]
     if (op == BC_IFORL || op == BC_JFORI || op == BC_JFORL) {
       |  // Resume the same instruction before updating the loop index.
-      |  cmp TGPOLL, 0
+      |  vm_poll_flags
       |  jz >4
       |  sub PC, 4
       |  jmp ->vm_safepoint_static
@@ -6115,7 +6157,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_AJ	// RA = base, RD = target
     |  lea RA, [BASE+RA*8]
     if (op == BC_JITERL) {
-      |  cmp TGPOLL, 0
+      |  vm_poll_flags
       |  jz >2
       |  sub PC, 4
       |  jmp ->vm_safepoint_static
@@ -6129,7 +6171,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     } else {
       |  branchPC RD			// Otherwise save control var + branch.
       |  mov [RA-8], RB
-      |  cmp TGPOLL, 0
+      |  vm_poll_flags
       |  jnz ->vm_safepoint
     }
     |1:
@@ -6154,7 +6196,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   case BC_JLOOP:
     |.if JIT
-    |  cmp TGPOLL, 0
+    |  vm_poll_flags
     |  jz ->vm_jloop_enter
     |  sub PC, 4
     |  jmp ->vm_safepoint_static
@@ -6454,7 +6496,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_AD  // BASE = new base, RA = framesize, RD = nargs+1
 #if LJ_HASJIT
     if (op == BC_JFUNCF) {
-      |  cmp TGPOLL, 0
+      |  vm_poll_flags
       |  jz >1
       |  sub PC, 4
       |  jmp ->vm_safepoint_static
@@ -6507,7 +6549,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_AD  // BASE = new base, RA = framesize, RD = nargs+1
 #if LJ_HASJIT
     if (op == BC_JFUNCV) {
-      |  cmp TGPOLL, 0
+      |  vm_poll_flags
       |  jz >1
       |  sub PC, 4
       |  jmp ->vm_safepoint_static

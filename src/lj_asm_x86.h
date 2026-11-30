@@ -4003,7 +4003,7 @@ static void asm_prof(ASMState *as, IRIns *ir)
 #if LJ_PROFILE_TGLOCAL
   emit_rmro(as, XO_GROUP3b, XOg_TEST, RID_DISPATCH, DISPATCH_TG(hookmask_th));
 #else
-  emit_rma(as, XO_GROUP3b, XOg_TEST, &J2G(as->J)->hookmask);
+  emit_rma(as, XO_GROUP3b, XOg_TEST, &hookmask_field(J2G(as->J)));
 #endif
 }
 
@@ -4217,12 +4217,27 @@ static void asm_xpoll(ASMState *as, IRIns *ir)
     asm_guardcc(as, CC_NE);
     emit_gmroi(as, XG_ARITHi(XOg_CMP), RID_DISPATCH, DISPATCH_TG(poll), 0);
   }
+#if LJ_DISPATCH_TG_ONLY
+  {
+    /* Gate open, hooks clear is the usual case. A disabled hook cannot
+    ** execute on trace. The interpreter repairs its table on landing. */
+    MCode *poll = as->mcp;
+    asm_guardcc(as, CC_NE);
+    emit_rmro(as, XO_CMP, gate, RID_DISPATCH, DISPATCH_TG(dispatch_events));
+    emit_gri(as, XG_ARITHi(XOg_AND), gate, LJ_X64_DISPATCH_GATE|HOOK_EVENTMASK);
+    emit_sjcc(as, CC_E, poll);
+    emit_gri(as, XG_ARITHi(XOg_CMP), gate, LJ_X64_DISPATCH_GATE);
+    emit_rmro(as, XO_MOVZXw, gate, gate, 0);
+    emit_loadu64(as, gate, (uintptr_t)&hookmask_field(J2G(as->J)));
+  }
+#else
   /* A SWEEP owner closes this gate before sampling active jit_base/vmstate.
   ** Loop traces exit asynchronously at their ordinary snapshot; a peer parked
   ** in blocking FFI merely defers reclaim and never blocks the collector. */
   asm_guardcc(as, CC_E);
   emit_gri(as, XG_ARITHi(XOg_CMP), gate, 0);
   emit_opgl(as, XO_MOV, gate, gc2.jit_phase_gate);  /* Exact 32-bit gate. */
+#endif
 }
 
 /* Fixup the loop branch. */

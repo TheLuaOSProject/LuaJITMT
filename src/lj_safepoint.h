@@ -102,7 +102,8 @@ static LJ_AINLINE int lj_safepoint_owner_poll_pending(lua_State *L)
   TGState *tg = L ? L2TG(L) : NULL;
   return tg && (lj_tg_poll_acq(tg) != 0 ||
 		lj_tg_reqmask_acq(tg) != 0 ||
-		lj_tg_profile_request_acq(tg) != 0);
+		lj_tg_profile_request_acq(tg) != 0 ||
+                lj_tg_dispatch_events_pending(tg));
 }
 
 /* A counted publisher stores reqmask before its later poll signal. An owner
