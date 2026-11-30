@@ -513,8 +513,6 @@ static void profile_start_long(lua_State *L)
 }
 
 #if LJ_HASJIT
-#define KEY_PROFILE_THREAD (U64x(81000000,00000000)|'t')
-#define KEY_PROFILE_FUNC   (U64x(81000000,00000000)|'f')
 
 static int profile_start_long_cpcall(lua_State *L)
 {
@@ -528,16 +526,10 @@ static int profile_stop_cpcall(lua_State *L)
   return 0;
 }
 
-static void profile_registry_assert_clear(lua_State *L)
+static void profile_roots_assert_clear(lua_State *L)
 {
-  TValue key;
-  cTValue *tv;
-  key.u64 = KEY_PROFILE_THREAD;
-  tv = lj_tab_get(L, lj_registry_tab_acq(G(L)), &key);
-  assert(tv == NULL || tvisnil(tv));
-  key.u64 = KEY_PROFILE_FUNC;
-  tv = lj_tab_get(L, lj_registry_tab_acq(G(L)), &key);
-  assert(tv == NULL || tvisnil(tv));
+  assert(!lj_gcroot_acq(G(L), GCROOT_PROFILE_THREAD));
+  assert(!lj_gcroot_acq(G(L), GCROOT_PROFILE_FUNC));
 }
 #endif
 
@@ -663,7 +655,7 @@ static void test_profile_timer(void)
     "local profile = require('jit.profile')\n"
     "local ok = pcall(profile.start, 'i1000000', function() end)\n"
     "assert(not ok, 'injected profile start unexpectedly succeeded')\n") == 0);
-  profile_registry_assert_clear(L);
+  profile_roots_assert_clear(L);
 
   /* A protected retirement failure must first roll STARTING and its JIT poll
   ** policy back to IDLE, leaving a clean retry and no kernel-visible handler. */

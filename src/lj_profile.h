@@ -9,6 +9,7 @@
 #include "lj_obj.h"
 
 #if LJ_HASPROFILE
+#include "luajit.h"
 
 /* Preserve the established x86 predicate and admit only desktop Apple ARM64.
 ** The matching signal-cache predicate and its handler/getter artifact proof
@@ -19,6 +20,9 @@
 
 LJ_FUNC void LJ_FASTCALL lj_profile_interpreter(lua_State *L);
 LJ_FUNC void LJ_FASTCALL lj_profile_owner_poll(lua_State *L);
+LJ_FUNC void lj_profile_start(lua_State *L, const char *mode,
+                              luaJIT_profile_callback cb, void *data,
+                              GCfunc *lua_func);
 LJ_FUNC int lj_profile_pending(lua_State *L);
 LJ_FUNC int lj_profile_active(lua_State *L);
 LJ_FUNC int lj_profile_callback_active_tg(TGState *tg);

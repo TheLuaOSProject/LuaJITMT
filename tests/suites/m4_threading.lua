@@ -340,6 +340,11 @@ return function(add)
               cflags = flags, timeout = "20s",
               libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=setitimer" }
             })
+          build.compile_and_run_c(t, t:tmp("lj_t-profile-callback-roots"),
+            "t-profile-callback-roots.c", {
+              cflags = flags, timeout = "30s",
+              libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_profile_stop_hs" }
+            })
           build.compile_and_run_c(t, t:tmp("lj_t-posix-signal-cell-reuse"),
             "t-posix-signal-cell-reuse.c", {
               cflags = flags,

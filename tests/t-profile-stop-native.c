@@ -25,8 +25,6 @@
 #include "lj_tg.h"
 #include "lib/tg_stopreq_fixture_helpers.h"
 
-#define KEY_PROFILE_THREAD	(U64x(81000000,00000000)|'t')
-#define KEY_PROFILE_FUNC	(U64x(81000000,00000000)|'f')
 
 static void profile_noop_cb(void *data, lua_State *L, int samples, int vmstate)
 {
@@ -36,16 +34,10 @@ static void profile_noop_cb(void *data, lua_State *L, int samples, int vmstate)
   UNUSED(vmstate);
 }
 
-static void assert_profile_registry_clear(lua_State *L)
+static void assert_profile_roots_clear(lua_State *L)
 {
-  TValue key;
-  cTValue *tv;
-  key.u64 = KEY_PROFILE_THREAD;
-  tv = lj_tab_get(L, tabV(registry(L)), &key);
-  assert(tv == NULL || tvisnil(tv));
-  key.u64 = KEY_PROFILE_FUNC;
-  tv = lj_tab_get(L, tabV(registry(L)), &key);
-  assert(tv == NULL || tvisnil(tv));
+  assert(!lj_gcroot_acq(G(L), GCROOT_PROFILE_THREAD));
+  assert(!lj_gcroot_acq(G(L), GCROOT_PROFILE_FUNC));
 }
 
 static void run_sticky_cleanup_test(lua_State *L, TGState *tg)
@@ -84,13 +76,13 @@ static void run_callback_error_test(lua_State *L)
     "  for i = 1, 10000 do x = x + i end\n"
     "end\n"
     "assert(seen > 0, 'profile callback did not run')\n");
-  assert_profile_registry_clear(L);
+  assert_profile_roots_clear(L);
   ljt_lua_dostring(L,
     "local profile = require('jit.profile')\n"
     "local seen = 0\n"
     "profile.start('i1', function() seen = seen + 1 end)\n"
     "profile.stop()\n");
-  assert_profile_registry_clear(L);
+  assert_profile_roots_clear(L);
 }
 
 static void run_concurrent_lifecycle_test(lua_State *L)
@@ -130,7 +122,7 @@ static void run_concurrent_lifecycle_test(lua_State *L)
     "  assert(ok == true, tostring(err))\n"
     "end\n"
     "profile.stop()\n");
-  assert_profile_registry_clear(L);
+  assert_profile_roots_clear(L);
 }
 
 #if LJ_PROFILE_PTHREAD
@@ -204,7 +196,7 @@ static void run_native_join_test(lua_State *L, global_State *g, TGState *tg)
   assert(la_load32_acq(&ctx.stopreq_seen) != 0);
   assert(lj_tg_in_native_acq(tg) == 0);
   expect_stopreq_error(L, rc);
-  assert_profile_registry_clear(L);
+  assert_profile_roots_clear(L);
 
   ljt_tg_clear_stopreq(tg);
   assert(g->gc2.hs_pending == 0);
@@ -215,17 +207,14 @@ static void run_native_join_test(lua_State *L, global_State *g, TGState *tg)
     "local profile = require('jit.profile')\n"
     "profile.start('i1', function() end)\n"
     "profile.stop()\n");
-  assert_profile_registry_clear(L);
+  assert_profile_roots_clear(L);
 }
 
 static lua_State *profile_callback_thread(lua_State *L)
 {
-  TValue key;
-  cTValue *tv;
-  key.u64 = KEY_PROFILE_THREAD;
-  tv = lj_tab_get(L, tabV(registry(L)), &key);
-  assert(tvisthread(tv));
-  return threadV(tv);
+  GCobj *o = lj_gcroot_acq(G(L), GCROOT_PROFILE_THREAD);
+  assert(o && o->gch.gct == (uint8_t)~LJ_TTHREAD);
+  return gco2th(o);
 }
 
 static void run_busy_callback_state_test(lua_State *L, global_State *g)

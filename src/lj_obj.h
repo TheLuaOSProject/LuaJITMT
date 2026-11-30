@@ -1894,6 +1894,10 @@ typedef enum {
   GCROOT_THREADING_MUTEX_MT,  /* threading.mutex userdata method table. */
   GCROOT_THREADING_CHANNEL_MT,  /* threading.channel userdata method table. */
   GCROOT_AUX_REFS,	/* Private weak-key map of C reference tables. */
+#if LJ_HASPROFILE
+  GCROOT_PROFILE_THREAD,  /* Callback coroutine for the active Lua profiler. */
+  GCROOT_PROFILE_FUNC,
+#endif
   GCROOT_MAX
 } GCRootID;
 

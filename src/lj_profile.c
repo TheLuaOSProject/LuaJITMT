@@ -1368,8 +1368,8 @@ static void profile_drop_dumps(global_State *g)
 /* -- Public profiling API ------------------------------------------------ */
 
 /* Start profiling. */
-LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
-				  luaJIT_profile_callback cb, void *data)
+void lj_profile_start(lua_State *L, const char *mode, luaJIT_profile_callback cb,
+                      void *data, GCfunc *lua_func)
 {
   ProfileState *ps = &profile_state;
   global_State *g = G(L);
@@ -1445,6 +1445,15 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
   }
 #endif
 #endif
+  /* The caller stack retains both objects until STARTING installs them.
+  ** STOPPING drops these roots only after sampling callbacks have drained. */
+  if (lua_func) {
+    GCobj *co = obj2gco(data);  /* Lua callback userdata is its coroutine. */
+    lj_gcroot_rel(g, GCROOT_PROFILE_THREAD, co);
+    lj_gc_pubobjroot(L, co);
+    lj_gcroot_rel(g, GCROOT_PROFILE_FUNC, obj2gco(lua_func));
+    lj_gc_pubobjroot(L, obj2gco(lua_func));
+  }
   ps->interval = interval;
   profile_cb_store_rel(ps, cb);
   profile_data_store_rel(ps, data);
@@ -1473,6 +1482,8 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
     }
 #endif
 #endif
+    lj_gcroot_rel(g, GCROOT_PROFILE_THREAD, NULL);
+    lj_gcroot_rel(g, GCROOT_PROFILE_FUNC, NULL);
     profile_cb_store_rel(ps, NULL);
     profile_data_store_rel(ps, NULL);
     (void)profile_samples_xchg(ps, 0);
@@ -1489,6 +1500,12 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
   profile_timer_start(ps);
 #endif
   profile_state_store_rel(ps, profile_state_word(g, LJ_PROFILE_ACTIVE));
+}
+
+LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
+                                  luaJIT_profile_callback cb, void *data)
+{
+  lj_profile_start(L, mode, cb, data, NULL);
 }
 
 int lj_profile_active(lua_State *L)
@@ -1552,6 +1569,8 @@ uint32_t lj_profile_stop_hs(lua_State *L)
 #endif
 #endif
   profile_drop_dumps(g);
+  lj_gcroot_rel(g, GCROOT_PROFILE_THREAD, NULL);
+  lj_gcroot_rel(g, GCROOT_PROFILE_FUNC, NULL);
   profile_cb_store_rel(ps, NULL);
   profile_data_store_rel(ps, NULL);
   (void)profile_samples_xchg(ps, 0);

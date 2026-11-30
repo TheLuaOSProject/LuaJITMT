@@ -1184,33 +1184,6 @@ LJLIB_CF(jit_opt_start)
 
 /* Not loaded by default, use: local profile = require("jit.profile") */
 
-#define KEY_PROFILE_THREAD	(U64x(81000000,00000000)|'t')
-#define KEY_PROFILE_FUNC	(U64x(81000000,00000000)|'f')
-
-static TValue *jit_profile_registry_store(lua_State *L, GCtab *registry,
-					  cTValue *key, cTValue *tv)
-{
-  TValue *dst;
-  for (;;) {
-    dst = lj_tab_set(L, registry, key);
-    if (lj_tab_trystoretv_cas_keyed(L, registry, dst, key, tv) ==
-	LJ_TAB_STORE_CAS_OK)
-      return dst;
-    lj_tab_store_wait_l(L);  /* jit.profile registry saw stale/FORWARD slot. */
-  }
-}
-
-static void jit_profile_registry_clear(lua_State *L)
-{
-  GCtab *registry = lj_registry_tab_acq(G(L));
-  TValue key;
-  key.u64 = KEY_PROFILE_THREAD;
-  jit_profile_registry_store(L, registry, &key, niltv(L));
-  key.u64 = KEY_PROFILE_FUNC;
-  jit_profile_registry_store(L, registry, &key, niltv(L));
-  lj_gc_pubtab(L, registry);
-}
-
 typedef struct JitProfileCallbackCtx {
   lua_State *caller;
   GCfunc *fn;
@@ -1242,15 +1215,8 @@ static void jit_profile_callback(void *data, lua_State *L, int samples,
 {
   lua_State *L2 = (lua_State *)data;
   LJStateClaim claim;
-  TValue key;
-  cTValue *tv;
-  TValue cbtv;
-  key.u64 = KEY_PROFILE_FUNC;
-  tv = lj_tab_get(L, lj_registry_tab_acq(G(L)), &key);
-  if (!tv)
-    return;
-  lj_tv_load_acq(&cbtv, tv);
-  if (tvisfunc(&cbtv)) {
+  GCobj *f = lj_gcroot_acq(G(L), GCROOT_PROFILE_FUNC);
+  if (f) {
     JitProfileCallbackCtx ctx;
     ptrdiff_t oldtop;
     int errcode;
@@ -1258,7 +1224,7 @@ static void jit_profile_callback(void *data, lua_State *L, int samples,
     if (!lj_state_resumeclaim(L2, lj_thr_current_id(G(L)), &claim))
       return;  /* Drop samples while the hidden callback coroutine is busy. */
     ctx.caller = L;
-    ctx.fn = funcV(&cbtv);
+    ctx.fn = gco2func(f);
     ctx.samples = samples;
     ctx.vmstate = vmstate;
     oldtop = savestack(L2, L2->top);
@@ -1272,63 +1238,23 @@ static void jit_profile_callback(void *data, lua_State *L, int samples,
     if (status) {
       L2->top = L2->base;
       lj_state_dropresumeclaim(&claim);
-      (void)lj_profile_stop_hs(L);
-      jit_profile_registry_clear(L);
+      if (lj_gcroot_acq(G(L), GCROOT_PROFILE_THREAD) == obj2gco(L2))
+        (void)lj_profile_stop_hs(L);
       lj_trace_abort(G(L));
       return;
     }
     lj_state_dropresumeclaim(&claim);
-    lj_trace_abort(G(L2));
+    lj_trace_abort(G(L));
   }
-}
-
-typedef struct JitProfileStartCtx {
-  const char *mode;
-  lua_State *callback_state;
-} JitProfileStartCtx;
-
-static TValue *jit_profile_start_cp(lua_State *L, lua_CFunction dummy,
-				    void *ud)
-{
-  JitProfileStartCtx *ctx = (JitProfileStartCtx *)ud;
-  UNUSED(dummy);
-  luaJIT_profile_start(L, ctx->mode, jit_profile_callback, ctx->callback_state);
-  return NULL;
 }
 
 /* profile.start(mode, cb) */
 LJLIB_CF(jit_profile_start)
 {
-  GCtab *registry = lj_registry_tab_acq(G(L));
   GCstr *mode = lj_lib_optstr(L, 1);
   GCfunc *func = lj_lib_checkfunc(L, 2);
-  lua_State *L2 = lua_newthread(L);  /* Thread that runs profiler callback. */
-  JitProfileStartCtx ctx;
-  TValue key, tv;
-  int errcode;
-  luaJIT_profile_stop(L);
-  jit_profile_registry_clear(L);
-  /* Anchor thread and function in registry. */
-  key.u64 = KEY_PROFILE_THREAD;
-  setthreadV(L, &tv, L2);
-  jit_profile_registry_store(L, registry, &key, &tv);
-  lj_gc2_barrier_weak_write(L, registry, &key, &tv);
-  key.u64 = KEY_PROFILE_FUNC;
-  setfuncV(L, &tv, func);
-  jit_profile_registry_store(L, registry, &key, &tv);
-  lj_gc2_barrier_weak_write(L, registry, &key, &tv);
-  lj_gc_pubtab(L, registry);
-  ctx.mode = mode ? strdata(mode) : "";
-  ctx.callback_state = L2;
-  errcode = lj_vm_cpcall(L, NULL, &ctx, jit_profile_start_cp);
-  if (LJ_UNLIKELY(errcode)) {
-    /* The low-level lifecycle has already rolled STARTING back. Remove the
-    ** Lua callback roots before preserving the original profile-start error. */
-    jit_profile_registry_clear(L);
-    lj_err_throw(L, errcode);
-  }
-  if (!lj_profile_active(L))
-    jit_profile_registry_clear(L);
+  lua_State *co = lua_newthread(L);
+  lj_profile_start(L, mode ? strdata(mode) : "", jit_profile_callback, co, func);
   return 0;
 }
 
@@ -1337,7 +1263,6 @@ LJLIB_CF(jit_profile_stop)
 {
   int had_stopreq = lj_safepoint_had_stopreq(L);
   uint32_t actions = lj_profile_stop_hs(L);
-  jit_profile_registry_clear(L);
   lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
   return 0;
 }

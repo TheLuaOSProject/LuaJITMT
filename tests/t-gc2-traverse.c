@@ -1896,7 +1896,7 @@ static int gc2_profile_callback(lua_State *L)
   return 0;
 }
 
-static void test_jit_profile_registry_weak_barrier(void)
+static void test_jit_profile_callback_roots_in_weak_phase(void)
 {
   TGState *oldtg = lj_thr_get_tg();
   lua_State *L2 = luaL_newstate();
@@ -1904,7 +1904,6 @@ static void test_jit_profile_registry_weak_barrier(void)
   TGState *tg2;
   GCtab *reg;
   GCfunc *cb;
-  uint64_t weak_vals0;
 
   assert(L2 != NULL);
   lua_gc(L2, LUA_GCSTOP, 0);
@@ -1940,7 +1939,6 @@ static void test_jit_profile_registry_weak_barrier(void)
   assert(lj_gc2_ismarked(g2, obj2gco(cb)) == 0);
   lua_pop(L2, 1);
 
-  weak_vals0 = gc2_weak_values_marked_acq(g2);
   enter_weak_clear_fixture(g2, tg2);
   lua_getglobal(L2, "require");
   lua_pushliteral(L2, LUA_JITLIBNAME ".profile");
@@ -1952,8 +1950,11 @@ static void test_jit_profile_registry_weak_barrier(void)
   assert(lj_gc2_ismarked(g2, obj2gco(cb)) == 1);
   while (lj_gc2_test_weak_drain(g2, 1) != 0)
     ;
-  assert(gc2_weak_values_marked_acq(g2) >= weak_vals0);
+  assert(lj_gcroot_acq(g2, GCROOT_PROFILE_FUNC) == obj2gco(cb));
+  assert(lj_gcroot_acq(g2, GCROOT_PROFILE_THREAD));
   luaJIT_profile_stop(L2);
+  assert(!lj_gcroot_acq(g2, GCROOT_PROFILE_FUNC));
+  assert(!lj_gcroot_acq(g2, GCROOT_PROFILE_THREAD));
   lj_gc2_cycle_to_idle(g2);
   lua_close(L2);
   lj_thr_set_tg(oldtg);
@@ -9498,7 +9499,7 @@ int main(void)
   test_jit_tg_executing_trace_root(L, g, tg);
 #endif
 #if LJ_HASPROFILE
-  test_jit_profile_registry_weak_barrier();
+  test_jit_profile_callback_roots_in_weak_phase();
 #endif
   test_weak_tables(L, g, tg);
   test_weak_snapshot_growth(L, g, tg);
