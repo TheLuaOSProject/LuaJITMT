@@ -4004,15 +4004,20 @@ LUA_API int lua_resume(lua_State *L, int nargs)
     status = lj_vm_resume_unwind(L,
       L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
       0, 0);
-  } else {
-    ptrdiff_t oldtop = savestack(L, L->top);
-    int errcode = lj_vm_cpcall(L, NULL, NULL, api_resume_invalid_cp);
-    if (LJ_UNLIKELY(errcode)) {
-      L->top = restorestack(L, oldtop);
-      lj_state_dropresumeclaim(&claim);
-      lj_err_throw(L, errcode);
-    }
+  } else if (!claim.release) {
+    /* An already-running target has its own caller and error handler. */
+    (void)api_resume_invalid_cp(L, NULL, NULL);
     status = LUA_ERRRUN;
+  } else {
+    /* This caller temporarily owns a failed coroutine. Return construction
+    ** errors on that coroutine, with the error value supplied by the VM. */
+    LJStateResumeBoundary boundary;
+    uint8_t oldstatus = L->status;
+    lj_state_resumeboundary_begin(&claim, &boundary);
+    status = lj_vm_cpcall(L, NULL, NULL, api_resume_invalid_cp);
+    L->status = oldstatus;
+    lj_state_resumeboundary_restore(&claim, &boundary, status);
+    if (status == LUA_OK) status = LUA_ERRRUN;
   }
   lj_state_dropresumeclaim(&claim);
   return status;

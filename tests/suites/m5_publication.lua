@@ -573,6 +573,11 @@ return function(add)
     run = function(t)
       t:build({ clean = true, quiet = true })
       build_and_run_c(t, t:tmp("lj_t-state-owner"), "t-state-owner.c")
+      if jit.os == "Linux" and jit.arch == "x64" then
+        build_and_run_c(t, t:tmp("lj_t-api-resume-error"), "t-api-resume-error.c", {
+          libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_str_new" }
+        })
+      end
       print("M5 lua_State owner behavior passed")
     end
   })
