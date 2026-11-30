@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-11-30
 
+- Linux x64 now keeps the process opcode entry points in an immutable per-heap initialization table. Updating a hook or JIT mode publishes the mode with a compare-and-swap. Each actor rebuilds its own dispatch entries. A real SIGUSR1 installing a count hook during a mode change completed on GCC and Clang. The four shared-runtime builds and five joined-host builds passed. The existing counted redispatch and hotcount acknowledgments still synchronize affected running actors. [Dispatch implementation](../src/lj_dispatch.c), [signal and redispatch fixture](../tests/t-safepoint-handshake.c).
+
 - On `6d52cdf1a`, concurrent `jit.profile.dumpstack` callers returned another worker's bytes. Each physical Lua thread now owns its last C result. Formatting and the copy into a Lua string keep exclusive use of a buffer even when a finalizer takes a nested dump. Profiler stop releases idle results from the owning VM. Thread detach and state close also release them. The recorder takes one atomic sample of the profiler mode for each recording decision.
 - Across GCC, Clang assertions, ASan, UBSan and TSan, 120 worker processes checked dumpstack with the JIT on and off and zero or two collectors. Another 60 C embedding processes covered allocator refusal, suspended coroutines, independent heaps, stop and close. Forty stack formats and depths matched pinned stock after normalizing native function addresses. The four-build shared gate passed on top of `9baa46624`. [C API fixture](../tests/t-profile-stackdump.c), [Lua worker and nested-finalizer fixture](../tests/t-profile-stackdump.lua).
 

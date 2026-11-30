@@ -390,23 +390,38 @@ static void dispatch_apply_mode(ASMFunction *disp, uint8_t mode)
   }
 }
 
-/* Each owner rebuilds its local dispatch table and reinstalls any active
-** profiler and recorder overlays, including at a REDISPATCH acknowledgement. */
+static uint8_t dispatch_tg_mode(global_State *g, TGState *tg)
+{
+  uint8_t mode = dispatch_state_mode(g);
+#if LJ_PROFILE_TGLOCAL
+  if (lj_tg_hookmask_load(tg) & HOOK_PROFILE)
+    mode |= DISPMODE_PROF|DISPMODE_INS;
+#else
+  UNUSED(tg);
+#endif
+  return mode;
+}
+
+void lj_dispatch_apply_tg(global_State *g, TGState *tg)
+{
+  uint8_t mode;
+  /* A debug hook update may interrupt its own actor in a signal handler. */
+  do {
+    mode = dispatch_tg_mode(g, tg);
+    dispatch_apply_mode(tg->dispatch, mode);
+  } while (mode != dispatch_tg_mode(g, tg));
+}
+
+/* Install the recording overlay after ordinary and profiling dispatch. */
 void lj_dispatch_sync_tg(global_State *g, TGState *tg)
 {
 #if LJ_HASJIT
   jit_State *J;
   lua_State *L;
 #endif
-  uint8_t mode;
   if (!g || !tg)
     return;
-  mode = dispatch_state_mode(g);
-#if LJ_PROFILE_TGLOCAL
-  if (lj_tg_hookmask_load(tg) & HOOK_PROFILE)
-    mode |= DISPMODE_PROF|DISPMODE_INS;
-#endif
-  dispatch_apply_mode(tg->dispatch, mode);
+  lj_dispatch_apply_tg(g, tg);
 #if LJ_HASJIT
   J = G2J(g);
   L = lj_tg_load_cur_L(tg);
@@ -415,10 +430,21 @@ void lj_dispatch_sync_tg(global_State *g, TGState *tg)
 #endif
 }
 
+#if LJ_DISPATCH_TG_ONLY && defined(LJ_DISPATCH_TEST_HELPERS)
+static void (*dispatch_mode_test_hook)(void);
+
+void lj_dispatch_test_mode_hook(void (*hook)(void))
+{
+  dispatch_mode_test_hook = hook;
+}
+#endif
+
+#if !LJ_DISPATCH_TG_ONLY
 static void dispatch_update_wait_no_l(void)
 {
   (void)lj_thr_retry_yield(NULL);
 }
+#endif
 
 /* Update dispatch table depending on various flags. */
 void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
@@ -430,15 +456,16 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   uint8_t oldmode, mode;
 retry:
   oldmode = dispatchmode_load_acq(g);
-  if ((oldmode & DISPMODE_UPDATE)) {
+#if !LJ_DISPATCH_TG_ONLY
+  if (oldmode & DISPMODE_UPDATE) {
     /* Async profile triggers may interrupt the owner of the update token. */
     if (nolock > 1) return;
     dispatch_update_wait_no_l();
     goto retry;
   }
+#endif
   mode = dispatch_state_mode(g);
   if (oldmode != mode) {  /* Mode changed? */
-    uint8_t claim = (uint8_t)(oldmode | DISPMODE_UPDATE);
 #if LJ_HASJIT
     /* An async profile interruption must never become the publisher of an
     ** unrelated JIT off->on transition: it cannot run the counted reset
@@ -446,18 +473,25 @@ retry:
     if (nolock > 1 && ((oldmode ^ mode) & DISPMODE_JIT))
       return;
 #endif
-    if (!dispatchmode_cas(g, &oldmode, claim))
+#if LJ_DISPATCH_TG_ONLY
+    if (!dispatchmode_cas(g, &oldmode, mode))
+      goto retry;
+#if defined(LJ_DISPATCH_TEST_HELPERS)
+    if (dispatch_mode_test_hook) dispatch_mode_test_hook();
+#endif
+#else
+    if (!dispatchmode_cas(g, &oldmode, (uint8_t)(oldmode | DISPMODE_UPDATE)))
       goto retry;
     dispatch_apply_mode(G2GG(g)->dispatch, mode);
+    dispatchmode_store_rel(g, mode);
+#endif
 
 #if LJ_HASJIT
-	/* Defer off->on reset publication until DISPMODE_UPDATE is released. */
-	if ((mode & DISPMODE_JIT) && !(oldmode & DISPMODE_JIT))
-	  reset_hotcount = 1;
+    if ((mode & DISPMODE_JIT) && !(oldmode & DISPMODE_JIT))
+      reset_hotcount = 1;
 #endif
-	if (gc2_n_threads_acq(g) > 1)
-	  redispatch = 1;
-    dispatchmode_store_rel(g, mode);
+    if (gc2_n_threads_acq(g) > 1)
+      redispatch = 1;
     if (dispatch_state_mode(g) != mode)
       goto retry;
   }

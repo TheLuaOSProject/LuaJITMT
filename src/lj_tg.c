@@ -365,7 +365,7 @@ static void tg_init_common(global_State *g, TGState *tg, lua_State *L)
   ** receives generation one when luaopen_jit enables hot dispatch. */
   (void)lj_dispatch_hotcount_apply_tg(g, tg);
 #endif
-  memcpy(tg->dispatch, G2GG(g)->dispatch, sizeof(tg->dispatch));
+  lj_tg_sync_dispatch_tg(g, tg);
 }
 
 int lj_tg_init(GG_State *GG, int alloc_ready, uint32_t tid)
@@ -1688,7 +1688,7 @@ int lj_tg_any_jit_active(global_State *g)
 #endif
 }
 
-#if LJ_PROFILE_TGLOCAL
+#if LJ_PROFILE_TGLOCAL && !LJ_DISPATCH_TG_ONLY
 static void tg_profile_overlay(TGState *tg)
 {
   if (lj_tg_hookmask_load(tg) & HOOK_PROFILE) {
@@ -1705,7 +1705,9 @@ void lj_tg_sync_dispatch_tg(global_State *g, TGState *tg)
 {
   if (g && tg) {
     memcpy(tg->dispatch, G2GG(g)->dispatch, sizeof(tg->dispatch));
-#if LJ_PROFILE_TGLOCAL
+#if LJ_DISPATCH_TG_ONLY
+    lj_dispatch_apply_tg(g, tg);
+#elif LJ_PROFILE_TGLOCAL
     tg_profile_overlay(tg);
 #endif
   }

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -390,12 +391,13 @@ static void *input_stopreq_thread(void *arg)
   return NULL;
 }
 
+#define DISPMODE_UPDATE_TEST 0x80
+
+#if !LJ_DISPATCH_TG_ONLY
 static void dispatch_test_sleep_1ms(void)
 {
   sleep_ns(1000000L);
 }
-
-#define DISPMODE_UPDATE_TEST 0x80
 
 static void *dispatch_update_release_thread(void *arg)
 {
@@ -477,6 +479,71 @@ static void test_dispatch_update_async_return(lua_State *L)
   assert(dispatchmode_load_acq(g) == mode);
 }
 
+#else
+static void dispatch_test_hook(lua_State *L, lua_Debug *ar)
+{
+  (void)L; (void)ar;
+}
+
+#if defined(LJ_DISPATCH_TEST_HELPERS)
+static lua_State *dispatch_signal_L;
+static volatile sig_atomic_t dispatch_signal_called;
+
+static void dispatch_test_signal(int signo)
+{
+  (void)signo;
+  lua_sethook(dispatch_signal_L, dispatch_test_hook, LUA_MASKCOUNT, 1);
+  dispatch_signal_called = 1;
+}
+
+static void dispatch_interrupt_update(void)
+{
+  lj_dispatch_test_mode_hook(NULL);
+  assert(raise(SIGUSR1) == 0);
+}
+
+static void test_dispatch_interrupted_update(lua_State *L)
+{
+  struct sigaction sa, previous;
+  TGState *tg = G2TG(G(L));
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = dispatch_test_signal;
+  sigemptyset(&sa.sa_mask);
+  dispatch_signal_L = L;
+  dispatch_signal_called = 0;
+  assert(sigaction(SIGUSR1, &sa, &previous) == 0);
+  lj_dispatch_test_mode_hook(dispatch_interrupt_update);
+  assert(lua_sethook(L, dispatch_test_hook, LUA_MASKRET, 0));
+  assert(dispatch_signal_called && lua_gethookmask(L) == LUA_MASKCOUNT);
+  assert(tg->dispatch[BC_MOV] == lj_vm_inshook);
+  assert(lua_sethook(L, NULL, 0, 0));
+  assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+  dispatch_signal_L = NULL;
+}
+#endif
+
+static void test_dispatch_immutable_template(lua_State *L)
+{
+  global_State *g = G(L);
+  TGState *tg = G2TG(g);
+  ASMFunction initial[GG_LEN_DISP];
+  static const int modes[] = { LUA_MASKCOUNT, LUA_MASKCALL, LUA_MASKRET, 0 };
+  unsigned i;
+  assert(tg && lua_gethook(L) == NULL);
+  memcpy(initial, G2GG(g)->dispatch, sizeof(initial));
+  for (i = 0; i < sizeof(modes)/sizeof(modes[0]); i++) {
+    int mask = modes[i];
+    assert(lua_sethook(L, mask ? dispatch_test_hook : NULL, mask, 1));
+    assert(lua_gethookmask(L) == mask);
+    assert(tg->dispatch[BC_MOV] ==
+           (mask == LUA_MASKCOUNT ? lj_vm_inshook : initial[BC_MOV]));
+    if (mask == LUA_MASKCALL) assert(tg->dispatch[BC_FUNCF] == lj_vm_callhook);
+    if (mask == LUA_MASKRET) assert(tg->dispatch[BC_RET] == lj_vm_rethook);
+    assert(memcmp(initial, G2GG(g)->dispatch, sizeof(initial)) == 0);
+  }
+}
+#endif
+
 #if LJ_HASJIT
 #define DISPMODE_PROF_TEST 0x40
 
@@ -524,12 +591,16 @@ static void test_dispatch_record_owner_overlay(lua_State *L)
   assert(tg->dispatch[BC_ADDVN] == dispatch_record_target(mode));
 #endif
 
+#if !LJ_DISPATCH_TG_ONLY
   /* A peer may own the global template update claim. Recorder entry is a
   ** bounded owner-local overlay and must neither wait for nor disturb it. */
   dispatchmode_store_rel(g, (uint8_t)(mode | DISPMODE_UPDATE_TEST));
   assert(lj_dispatch_record_start(L, J));
   assert(dispatchmode_load_acq(g) ==
 	 (uint8_t)(mode | DISPMODE_UPDATE_TEST));
+#else
+  assert(lj_dispatch_record_start(L, J));
+#endif
   assert(tg->dispatch[BC_ADDVN] == dispatch_record_target(mode));
   assert(tg->dispatch[BC_FUNCF] == lj_vm_callhook);
 
@@ -1054,8 +1125,15 @@ int main(void)
   assert(g->gc2.hs_actions == actions);
   assert(tg->dispatch[BC_RET] == saved_dispatch);
   assert(tg->dispatch[BC_RET] == G2GG(g)->dispatch[BC_RET]);
+#if LJ_DISPATCH_TG_ONLY
+  test_dispatch_immutable_template(L);
+#if defined(LJ_DISPATCH_TEST_HELPERS)
+  test_dispatch_interrupted_update(L);
+#endif
+#else
   test_dispatch_update_regular_wait(L);
   test_dispatch_update_async_return(L);
+#endif
 #if LJ_HASJIT
   test_dispatch_record_owner_overlay(L);
   test_dispatch_update_never_writes_peer(L);

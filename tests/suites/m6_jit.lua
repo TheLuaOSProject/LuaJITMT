@@ -811,12 +811,13 @@ return function(add)
     name = "m6_dispatch_redispatch",
     description = "M6 dispatch redispatch and x64 TG-local dispatch behavior",
     run = function(t)
-      t:build({ clean = true, quiet = true })
+      local flags = gc2_test_cflags .. " -DLJ_DISPATCH_TEST_HELPERS"
+      t:build({ clean = true, quiet = true, xcflags = flags })
       build_and_run_c(t, t:tmp("lj_t_safepoint_handshake"),
                       "t-safepoint-handshake.c",
                       {
         build = false,
-        cflags = gc2_test_cflags
+        cflags = flags
       })
       print("M6 dispatch redispatch behavior passed")
     end

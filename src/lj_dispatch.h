@@ -103,6 +103,9 @@ typedef struct GG_State {
 #endif
 } GG_State;
 
+/* Linux x64 dispatches all bytecodes through the current TG. */
+#define LJ_DISPATCH_TG_ONLY (LJ_TARGET_X64 && LJ_TARGET_LINUX)
+
 #define GG_OFS(field)	((int)offsetof(GG_State, field))
 #define G2GG(gl)	((GG_State *)((char *)(gl) - GG_OFS(g)))
 #define J2GG(j)		((GG_State *)((char *)(j) - GG_OFS(J)))
@@ -173,6 +176,10 @@ LJ_FUNC int lj_dispatch_record_start(lua_State *L, jit_State *J);
 LJ_FUNC void lj_dispatch_test_hotcall_poll(lua_State *L);
 #endif
 #endif
+#if LJ_DISPATCH_TG_ONLY && defined(LJ_DISPATCH_TEST_HELPERS)
+LJ_FUNC void lj_dispatch_test_mode_hook(void (*hook)(void));
+#endif
+LJ_FUNC void lj_dispatch_apply_tg(global_State *g, TGState *tg);
 LJ_FUNC void lj_dispatch_sync_tg(global_State *g, TGState *tg);
 LJ_FUNC void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock);
 
