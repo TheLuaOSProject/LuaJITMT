@@ -9,6 +9,7 @@
 #include <stdlib.h>
 
 #include "lua.h"
+#include "lauxlib.h"
 
 #include "lj_obj.h"
 #include "lj_atomic.h"
@@ -37,6 +38,19 @@ typedef struct RendezvousCtx {
   uint32_t sent;
   int rc;
 } RendezvousCtx;
+
+static uint32_t receiver_held;
+static _Thread_local TValue *watched_result;
+
+void __real_lj_gc_pubroot(lua_State *L, cTValue *tv);
+void __wrap_lj_gc_pubroot(lua_State *L, cTValue *tv)
+{
+  __real_lj_gc_pubroot(L, tv);
+  if (tv == watched_result) {
+    la_store32_rel(&receiver_held, 1);
+    while (la_load32_acq(&receiver_held) != 2) la_cpu_pause();
+  }
+}
 
 static int tv_to_int(cTValue *tv)
 {
@@ -137,7 +151,43 @@ static void test_capacity_one(void)
   free(ch);
 }
 
-static void test_rendezvous(void)
+static void *send_while_receiver_held(void *arg)
+{
+  LJChan *ch = (LJChan *)arg;
+  TValue tv;
+  while (!la_load32_acq(&receiver_held)) la_cpu_pause();
+  setintV(&tv, 32);
+  assert(lj_chan_try_send(ch, &tv) == LJ_CHAN_FULL);
+  assert(lj_chan_peek_gc(NULL, ch, &tv) == LJ_CHAN_EMPTY);
+  assert(lj_chan_try_recv(ch, &tv) == LJ_CHAN_EMPTY);
+  la_store32_rel(&receiver_held, 2);
+  return NULL;
+}
+
+static void test_claimed_slot(lua_State *L, uint32_t capacity)
+{
+  LJChan *ch = (LJChan *)malloc(lj_chan_memsize(capacity));
+  pthread_t peer;
+  TValue in, out;
+  assert(ch);
+  lj_chan_init(ch, capacity);
+  setintV(&in, 31);
+  assert(lj_chan_try_send(ch, &in) == LJ_CHAN_OK);
+  watched_result = &out;
+  la_store32_rel(&receiver_held, 0);
+  assert(pthread_create(&peer, NULL, send_while_receiver_held, ch) == 0);
+  assert(lj_chan_try_recv_gc(L, ch, &out) == LJ_CHAN_OK);
+  assert(pthread_join(peer, NULL) == 0);
+  watched_result = NULL;
+  assert(tv_to_int(&out) == 31);
+  setintV(&in, 32);
+  assert(lj_chan_try_send(ch, &in) == LJ_CHAN_OK);
+  assert(lj_chan_peek_gc(L, ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 32);
+  assert(lj_chan_try_recv_gc(L, ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 32);
+  free(ch);
+}
+
+static void test_rendezvous(uint64_t ticket)
 {
   LJChan *ch = (LJChan *)malloc(lj_chan_memsize(0));
   RendezvousCtx ctx;
@@ -150,11 +200,14 @@ static void test_rendezvous(void)
   setintV(&out, 99);
   assert(lj_chan_send_timeout(NULL, ch, &out, 0) == LJ_CHAN_TIMEOUT);
   assert(lj_chan_recv_timeout(NULL, ch, &out, 0) == LJ_CHAN_TIMEOUT);
+  /* Start with an empty slot at the requested ticket, including wraparound. */
+  ch->enq = ch->deq = ticket;
+  ch->slot[0].seq = ticket * 2u;
   ctx.ch = ch;
   ctx.sent = 0;
   ctx.rc = -1;
   assert(pthread_create(&sender, NULL, rendezvous_sender, &ctx) == 0);
-  while (la_load64_acq(&ch->enq) == 0)
+  while (lj_chan_peek_gc(NULL, ch, &out) == LJ_CHAN_EMPTY)
     la_cpu_pause();
   assert(la_load32_acq(&ctx.sent) == 0);
   assert(lj_chan_recv(NULL, ch, &out) == LJ_CHAN_OK);
@@ -188,15 +241,15 @@ static void test_rendezvous_close_send(void)
   free(ch);
 }
 
-static void test_stress(void)
+static void test_stress(uint32_t capacity)
 {
   ChanStress stress;
   ProducerCtx pctx[CHAN_PRODUCERS];
   pthread_t prod[CHAN_PRODUCERS], cons[CHAN_CONSUMERS];
   int i;
-  stress.ch = (LJChan *)malloc(lj_chan_memsize(64));
+  stress.ch = (LJChan *)malloc(lj_chan_memsize(capacity));
   assert(stress.ch != NULL);
-  lj_chan_init(stress.ch, 64);
+  lj_chan_init(stress.ch, capacity);
   for (i = 0; i < CHAN_TOTAL; i++)
     stress.seen[i] = 0;
   stress.consumed = 0;
@@ -223,11 +276,19 @@ static void test_stress(void)
 
 int main(void)
 {
+  lua_State *L = luaL_newstate();
+  assert(L);
   test_basic();
   test_capacity_one();
-  test_rendezvous();
+  test_claimed_slot(L, 0);
+  test_claimed_slot(L, 1);
+  test_rendezvous(0);
+  test_rendezvous(UINT64_MAX);
   test_rendezvous_close_send();
-  test_stress();
+  test_stress(64);
+  test_stress(1);
+  test_stress(0);
+  lua_close(L);
   printf("t-chan-stress OK: bounded MPMC channel substrate verified\n");
   return 0;
 }

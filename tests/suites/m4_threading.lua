@@ -192,6 +192,12 @@ return function(add)
       opts = { joff = true }
     },
     {
+      name = "m4_channel_mpmc",
+      description = "single-slot channel value transfer during collection",
+      script = "t-channel-mpmc.lua",
+      opts = { timeout = "60s" }
+    },
+    {
       name = "m4_threading_coroutine",
       description = "coroutine yield/resume handoff across OS threads",
       script = "t-threading-coroutine.lua",
@@ -244,6 +250,7 @@ return function(add)
       description = "focused M4 channel substrate stress C fixture",
       output = "lj_t-chan-stress",
       cfile = "t-chan-stress.c",
+      opts = { libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_gc_pubroot" } },
       message = "M4 channel stress tests passed"
     },
     {
@@ -578,7 +585,7 @@ return function(add)
         default_cflags = false,
         cflags = cflags,
         link_luajit = true,
-        libs = { "-lm", "-ldl", "-pthread" },
+        libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_gc_pubroot" },
         env = env
       })
 

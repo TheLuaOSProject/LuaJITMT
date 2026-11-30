@@ -23,6 +23,18 @@ enum {
   LJ_CHAN_SPINS = 64  /* 09 section 9.5: short handoff spin before park. */
 };
 
+/* The receiver claims deq before reading the value. Its slot stays readable
+** until it finishes, even when the next producer has the same slot (cap 1). */
+static LJ_AINLINE uint64_t chan_free_seq(uint64_t ticket)
+{
+  return ticket * 2u;
+}
+
+static LJ_AINLINE uint64_t chan_ready_seq(uint64_t ticket)
+{
+  return chan_free_seq(ticket) + 1u;
+}
+
 static LJ_AINLINE void chan_storetv_rel(LJChanSlot *slot, cTValue *tv)
 {
   tv_rawstore_rel(&slot->tv, tv_rawload(tv));
@@ -70,7 +82,7 @@ void lj_chan_init(LJChan *ch, uint32_t capacity)
   ch->futex = 0;
   ch->pad = 0;
   for (i = 0; i < cap; i++) {
-    ch->slot[i].seq = i;
+    ch->slot[i].seq = chan_free_seq(i);
     chan_cleartv_rel(&ch->slot[i]);
   }
 }
@@ -159,12 +171,6 @@ static void chan_wait(lua_State *L, LJChan *ch)
   (void)chan_wait_timeout(L, ch, INT64_MAX);
 }
 
-static int chan_full_at(LJChan *ch, uint64_t pos)
-{
-  uint64_t deq = la_load64_acq(&ch->deq);
-  return (int64_t)(pos - deq) >= (int64_t)ch->cap;
-}
-
 static int chan_try_send_pos(lua_State *L, LJChan *ch, cTValue *tv,
 			     uint64_t *ppos)
 {
@@ -177,9 +183,7 @@ static int chan_try_send_pos(lua_State *L, LJChan *ch, cTValue *tv,
   for (;;) {
     LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
     uint64_t seq = la_load64_acq(&slot->seq);
-    int64_t dif = (int64_t)(seq - pos);
-    if (chan_full_at(ch, pos))
-      return LJ_CHAN_FULL;
+    int64_t dif = (int64_t)(seq - chan_free_seq(pos));
     if (dif == 0) {
       uint64_t expect = pos;
       if (la_load32_acq(&ch->closed))
@@ -194,7 +198,7 @@ static int chan_try_send_pos(lua_State *L, LJChan *ch, cTValue *tv,
 	*/
 	if (L)
 	  lj_gc_pubroot(L, tv);
-	la_store64_rel(&slot->seq, pos + 1u);
+	la_store64_rel(&slot->seq, chan_ready_seq(pos));
 	if (ppos)
 	  *ppos = pos;
 	if (ch->rendezvous)
@@ -223,7 +227,7 @@ static int chan_cancel_rendezvous_send(LJChan *ch, uint64_t pos)
   if (la_cas64(&ch->deq, &expect, pos + 1u, LA_ACQ_REL, LA_ACQ)) {
     LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
     chan_cleartv_rel(slot);
-    la_store64_rel(&slot->seq, pos + ch->cap);
+    la_store64_rel(&slot->seq, chan_free_seq(pos + ch->cap));
     chan_wake_all(ch);
     return 1;
   }
@@ -232,7 +236,7 @@ static int chan_cancel_rendezvous_send(LJChan *ch, uint64_t pos)
 
 static int chan_rendezvous_send_status(LJChan *ch, uint64_t pos)
 {
-  if (la_load64_acq(&ch->deq) > pos)
+  if (la_load64_acq(&ch->deq) != pos)
     return LJ_CHAN_OK;
   if (la_load32_acq(&ch->closed))
     return chan_cancel_rendezvous_send(ch, pos) ? LJ_CHAN_CLOSED :
@@ -277,7 +281,7 @@ static int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
   for (;;) {
     LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
     uint64_t seq = la_load64_acq(&slot->seq);
-    int64_t dif = (int64_t)(seq - (pos + 1u));
+    int64_t dif = (int64_t)(seq - chan_ready_seq(pos));
     if (dif == 0) {
       uint64_t expect = pos;
       if (la_cas64(&ch->deq, &expect, pos + 1u,
@@ -286,7 +290,7 @@ static int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
 	if (L)
 	  lj_gc_pubroot(L, out);
 	chan_cleartv_rel(slot);
-	la_store64_rel(&slot->seq, pos + ch->cap);
+	la_store64_rel(&slot->seq, chan_free_seq(pos + ch->cap));
 	if (ch->rendezvous)
 	  chan_wake_all(ch);
 	else
@@ -295,7 +299,7 @@ static int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
       }
       pos = expect;
     } else if (dif < 0) {
-      if (la_load32_acq(&ch->closed) && la_load64_acq(&ch->enq) <= pos)
+      if (la_load32_acq(&ch->closed) && la_load64_acq(&ch->enq) == pos)
 	return LJ_CHAN_CLOSED;
       return LJ_CHAN_EMPTY;
     } else {
@@ -443,7 +447,7 @@ int lj_chan_peek_gc(lua_State *L, LJChan *ch, TValue *out)
   for (;;) {
     LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
     uint64_t seq = la_load64_acq(&slot->seq);
-    int64_t dif = (int64_t)(seq - (pos + 1u));
+    int64_t dif = (int64_t)(seq - chan_ready_seq(pos));
     if (dif == 0) {
       TValue snap;
       uint64_t raw;
@@ -459,7 +463,7 @@ int lj_chan_peek_gc(lua_State *L, LJChan *ch, TValue *out)
       }
       pos = la_load64_acq(&ch->deq);
     } else if (dif < 0) {
-      if (la_load32_acq(&ch->closed) && la_load64_acq(&ch->enq) <= pos)
+      if (la_load32_acq(&ch->closed) && la_load64_acq(&ch->enq) == pos)
 	return LJ_CHAN_CLOSED;
       return LJ_CHAN_EMPTY;
     } else {

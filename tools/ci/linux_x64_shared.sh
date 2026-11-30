@@ -32,6 +32,7 @@ for script in t-gc-workers t-buffer-serial-errors t-threading-join-lifetime t-ji
   timeout 180 "$bin" "tests/$script.lua"
 done
 for jit in -jon -joff; do
+  timeout 90 "$bin" "$jit" tests/t-channel-mpmc.lua
   timeout 90 "$bin" "$jit" tests/t-threading-parked-finalizers.lua
 done
 LJ_M5_TAB_RESIZE_STRESS_CASES=jitstore,jitread,jititer \
