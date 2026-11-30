@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +80,91 @@ static void *unrelated_thread(void *unused)
   return NULL;
 }
 
+/* The host keeps each callback context addressable after stop, so a sample
+** delivered to a retired session becomes a checked lifecycle error. */
+typedef struct Session {
+  int index;
+  atomic_int samples, retired;
+} Session;
+
+static Session sessions[32];
+static atomic_int finished;
+
+static void visit(Session *s, int odd, int samples)
+{
+  assert((s->index & 1) == odd && !atomic_load(&s->retired));
+  assert(samples > 0);
+  atomic_fetch_add(&s->samples, samples);
+}
+
+static void even_sample(void *ud, lua_State *L, int n, int state)
+{
+  (void)L; (void)state;
+  visit((Session *)ud, 0, n);
+}
+
+static void odd_sample(void *ud, lua_State *L, int n, int state)
+{
+  (void)L; (void)state;
+  visit((Session *)ud, 1, n);
+}
+
+static int begin_session(lua_State *L)
+{
+  int i = luaL_checkint(L, 1);
+  Session *s;
+  assert(i >= 0 && (unsigned)i < sizeof(sessions)/sizeof(sessions[0]));
+  s = &sessions[i];
+  s->index = i;
+  luaJIT_profile_start(L, "i1000000", i & 1 ? odd_sample : even_sample, s);
+  return 0;
+}
+
+static int sampled(lua_State *L)
+{
+  int i = luaL_checkint(L, 1);
+  lua_pushboolean(L, atomic_load(&sessions[i].samples) != 0);
+  return 1;
+}
+
+static int end_session(lua_State *L)
+{
+  int i = luaL_checkint(L, 1);
+  luaJIT_profile_stop(L);
+  atomic_store(&sessions[i].retired, 1);
+  return 0;
+}
+
+static int receiver_done(lua_State *L)
+{
+  if (lua_toboolean(L, 1)) atomic_store(&finished, 1);
+  lua_pushboolean(L, atomic_load(&finished));
+  return 1;
+}
+
+static void check_session_replacement(void)
+{
+  lua_State *L = new_main();
+  lua_register(L, "begin_session", begin_session);
+  lua_register(L, "end_session", end_session);
+  lua_register(L, "sampled", sampled);
+  lua_register(L, "receiver_done", receiver_done);
+  assert(luaL_dostring(L,
+    "local th = require('threading')\n"
+    "local w = assert(th.spawn(function()\n"
+    "  while not receiver_done() do poke() end\n"
+    "  return true\n"
+    "end))\n"
+    "for i=0,31 do\n"
+    "  begin_session(i)\n"
+    "  while not sampled(i) do end\n"
+    "  end_session(i)\n"
+    "end\n"
+    "receiver_done(true)\n"
+    "local ok, v = w:join(10); assert(ok and v)") == 0);
+  lua_close(L);
+}
+
 int main(int argc, char **argv)
 {
   struct sigaction ignore = {0}, old;
@@ -116,6 +202,7 @@ int main(int argc, char **argv)
   lua_close(inner);  /* Close stops this still-active profile. */
   check(survivor, 0);
   lua_close(survivor);
+  if (isolate) check_session_replacement();
   assert(sigaction(SIGPROF, &old, NULL) == 0);
   puts("t-profile-independent-states OK");
   return 0;

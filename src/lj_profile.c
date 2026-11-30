@@ -211,25 +211,6 @@ static LJ_AINLINE int profile_state_active_g(ProfileState *ps, global_State *g)
 
 static void profile_callback_leave(ProfileState *ps);
 
-#if !LJ_PROFILE_TGLOCAL
-static int profile_callback_enter(ProfileState *ps, global_State *g,
-				  TGState *tg)
-{
-  uint32_t old = 0;
-  if (!profile_state_active_g(ps, g))
-    return 0;
-  if (!la_cas32(&ps->callbacks, &old, 1, LA_ACQ_REL, LA_ACQ))
-    return 0;
-  la_store32_rel(&ps->callback_tid, lj_thr_current_id(g));
-  la_storeptr_rel((void **)&ps->callback_tg, tg);
-  if (profile_state_active_g(ps, g))
-    return 1;
-  profile_callback_leave(ps);
-  return 0;
-}
-#endif
-
-#if LJ_PROFILE_TGLOCAL
 static int profile_callback_tryenter(ProfileState *ps, global_State *g,
 				     TGState *tg)
 {
@@ -245,7 +226,6 @@ static int profile_callback_tryenter(ProfileState *ps, global_State *g,
   profile_callback_leave(ps);
   return 0;
 }
-#endif
 
 static void profile_callback_leave(ProfileState *ps)
 {
@@ -466,11 +446,7 @@ void LJ_FASTCALL lj_profile_interpreter(lua_State *L)
   global_State *g = G(L);
 #if LJ_PROFILE_TGLOCAL
   TGState *tg = L2TG(L);
-  luaJIT_profile_callback cb = NULL;
-  void *data = NULL;
-  uint32_t samples;
-  int32_t vmstate;
-  int entered = 0;
+  int entered;
   if (tg)
     (void)lj_tg_profile_request_xchg_acqrel(tg, 0);
   if (!profile_tg_eligible(g, tg) || !(lj_tg_hookmask_load(tg) & HOOK_PROFILE))
@@ -514,19 +490,18 @@ void LJ_FASTCALL lj_profile_interpreter(lua_State *L)
     profile_tg_clearhook(L, tg);
     return;
   }
-  samples = lj_tg_profile_samples_xchg(tg, 0);
-  vmstate = lj_tg_profile_vmstate_load_acq(tg);
-  if (samples != 0) {
-    cb = profile_cb_load_acq(ps);
-    data = profile_data_load_acq(ps);
-    if (cb)
-      entered = profile_callback_tryenter(ps, g, tg);
-  }
+  entered = profile_callback_tryenter(ps, g, tg);
   /* Publish the exact callback TG before removing PROFILE. A bounded JIT
   ** event claim therefore observes one exclusion marker or the other. */
   profile_tg_clearhook(L, tg);
   if (entered) {
-    cb(data, L, (int)samples, (int)vmstate);  /* Invoke user callback. */
+    /* A stop and restart can install a new callback for the same heap.
+    ** Read its samples, function and data only while we own admission. */
+    uint32_t samples = lj_tg_profile_samples_xchg(tg, 0);
+    luaJIT_profile_callback cb = profile_cb_load_acq(ps);
+    if (samples && cb)
+      cb(profile_data_load_acq(ps), L, (int)samples,
+         lj_tg_profile_vmstate_load_acq(tg));
     profile_callback_leave(ps);
   }
   if (LJ_UNLIKELY(!lj_tg_hookmask_callback_leave_exact(tg)))
@@ -540,13 +515,13 @@ void LJ_FASTCALL lj_profile_interpreter(lua_State *L)
     return;
   }
   if (hookmask_profile_enter(g, &saved)) {
-    luaJIT_profile_callback cb = profile_cb_load_acq(ps);
-    void *data = profile_data_load_acq(ps);
-    uint32_t samples = profile_samples_xchg(ps, 0);
-    int32_t vmstate = profile_vmstate_load_acq(ps);
     lj_dispatch_update(g, 1);
-    if (cb && profile_callback_enter(ps, g, L2TG(L))) {
-      cb(data, L, (int)samples, (int)vmstate);  /* Invoke user callback. */
+    if (profile_callback_tryenter(ps, g, L2TG(L))) {
+      luaJIT_profile_callback cb = profile_cb_load_acq(ps);
+      uint32_t samples = profile_samples_xchg(ps, 0);
+      if (cb)
+        cb(profile_data_load_acq(ps), L, (int)samples,
+           profile_vmstate_load_acq(ps));
       profile_callback_leave(ps);
     }
     hookmask_profile_leave(g, saved);
