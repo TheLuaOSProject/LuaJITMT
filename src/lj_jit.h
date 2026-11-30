@@ -1195,7 +1195,7 @@ typedef struct jit_State {
 #if LJ_HASPROFILE
   GCproto *prev_pt;	/* Previous prototype. */
   BCLine prev_line;	/* Previous line. */
-  int prof_mode;	/* Profiling mode: 0, 'f', 'l'. */
+  uint32_t prof_mode;	/* Profiling mode: 0, 'f', 'l'. */
 #endif
   uint64_t trace_reclaim_epoch;  /* Last stable completed-epoch trace scan. */
   uint64_t mcode_reclaim_epoch;  /* Last stable completed-epoch mcode scan. */
@@ -1207,6 +1207,18 @@ typedef struct jit_State {
   uint64_t arm64_trace_generation;  /* Recorder-token-owned serial source. */
 #endif
 } jit_State;
+
+#if LJ_HASPROFILE
+static LJ_AINLINE uint32_t jit_profile_mode_acq(const jit_State *J)
+{
+  return la_load32_acq(&J->prof_mode);
+}
+
+static LJ_AINLINE void jit_profile_mode_rel(jit_State *J, uint32_t mode)
+{
+  la_store32_rel(&J->prof_mode, mode);
+}
+#endif
 
 /* J->L is token-private while recording, but dispatch, VM events and GC-side
 ** probes observe its publication across TGs. Every shared publish/clear and

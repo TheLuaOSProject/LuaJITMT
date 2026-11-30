@@ -352,6 +352,7 @@ static void tg_init_common(global_State *g, TGState *tg, lua_State *L)
   tg->dead_tg_unlinked_epoch = 0;
   tg->dead_tg_head = tg->dead_tg_tail = NULL;
   la_store32_rlx(&tg->dead_tg_debt, 0);
+  tg->profile_dump = NULL;
   tg_init_ssb(tg);
   la_storeptr_rlx((void **)&tg->fnew_cert_pt, NULL);
   la_storeptr_rlx((void **)&tg->fnew_cert_env, NULL);
@@ -421,6 +422,7 @@ void lj_tg_fini(global_State *g)
     lj_str_flush_num_credit(g, g->main_tg);
     tg_root_anchor_fini(g, g->main_tg);
     lj_tg_fini_ssb(g->main_tg);
+    lj_profile_drop_dump(g, g->main_tg);
     lj_buf_free(g, &g->main_tg->tmpbuf);
     if (lj_tg_flags_test_acq(g->main_tg, TGF_HUGETAB) &&
 	!lj_arena_hugetab_fini_try(&g->main_tg->huge))
@@ -525,6 +527,7 @@ static int tg_fini_thread(global_State *g, TGState *tg, int terminal)
     lj_tg_fini_state_rel(tg, TG_FINI_RETRY);
     return 0;
   }
+  lj_profile_drop_dump(g, tg);
   if (lj_tg_flags_test_acq(tg, TGF_HUGETAB)) {
     int done;
     if (terminal) {
@@ -898,6 +901,7 @@ void lj_tg_detach(global_State *g, TGState *tg)
   ** boundary, so release it while this TG is still a live registry lookup;
   ** global root scans no longer need a dead-storage exception and later
   ** allocator transfer/finalization sees an idempotently empty buffer. */
+  lj_profile_drop_dump(g, tg);
   lj_buf_free(g, &tg->tmpbuf);
   lj_buf_init(NULL, &tg->tmpbuf);
   /* Clear every remotely sampled owner publication before DEAD becomes

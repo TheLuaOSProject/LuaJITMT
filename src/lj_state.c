@@ -34,6 +34,7 @@
 #include "lj_thr.h"
 #include "lj_vm.h"
 #include "lj_prng.h"
+#include "lj_profile.h"
 #include "lj_lex.h"
 #include "lj_locale.h"
 #include "lj_alloc.h"
@@ -1166,6 +1167,7 @@ static void close_state(lua_State *L)
     abort();
   if (arena_alloc && g->main_tg) {
     lj_tg_fini_ssb(g->main_tg);
+    lj_profile_drop_dump(g, g->main_tg);
     lj_buf_free(g, &g->main_tg->tmpbuf);
   } else {
     lj_tg_fini(g);

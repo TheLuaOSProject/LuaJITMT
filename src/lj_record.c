@@ -1025,11 +1025,11 @@ static void rec_isnext(jit_State *J, BCReg ra)
 #if LJ_HASPROFILE
 
 /* Need to insert profiler hook check? */
-static int rec_profile_need(jit_State *J, GCproto *pt, const BCIns *pc)
+static int rec_profile_need(jit_State *J, GCproto *pt, const BCIns *pc,
+                            uint32_t mode)
 {
   GCproto *ppt;
-  lj_assertJ(J->prof_mode == 'f' || J->prof_mode == 'l',
-	     "bad profiler mode %c", J->prof_mode);
+  lj_assertJ(mode == 'f' || mode == 'l', "bad profiler mode %c", mode);
   if (!pt)
     return 0;
   ppt = J->prev_pt;
@@ -1038,7 +1038,7 @@ static int rec_profile_need(jit_State *J, GCproto *pt, const BCIns *pc)
     J->prev_line = -1;
     return 1;
   }
-  if (J->prof_mode == 'l') {
+  if (mode == 'l') {
     BCLine line = lj_debug_line(pt, proto_bcpos(pt, pc));
     BCLine pline = J->prev_line;
     J->prev_line = line;
@@ -1050,7 +1050,8 @@ static int rec_profile_need(jit_State *J, GCproto *pt, const BCIns *pc)
 
 static void rec_profile_ins(jit_State *J, const BCIns *pc)
 {
-  if (J->prof_mode && rec_profile_need(J, J->pt, pc)) {
+  uint32_t mode = jit_profile_mode_acq(J);
+  if (mode && rec_profile_need(J, J->pt, pc, mode)) {
     emitir(IRTG(IR_PROF, IRT_NIL), 0, 0);
     lj_snap_add(J);
   }
@@ -1058,7 +1059,7 @@ static void rec_profile_ins(jit_State *J, const BCIns *pc)
 
 static void rec_profile_ret(jit_State *J)
 {
-  if (J->prof_mode == 'f') {
+  if (jit_profile_mode_acq(J) == 'f') {
     emitir(IRTG(IR_PROF, IRT_NIL), 0, 0);
     J->prev_pt = NULL;
     lj_snap_add(J);

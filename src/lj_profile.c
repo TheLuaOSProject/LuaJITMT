@@ -16,6 +16,7 @@
 
 #include "lj_err.h"
 #include "lj_buf.h"
+#include "lj_gc2.h"
 #include "lj_frame.h"
 #include "lj_debug.h"
 #include "lj_dispatch.h"
@@ -92,7 +93,6 @@ typedef struct ProfileState {
   global_State *poll_g;		/* VM whose JIT loops require owner polls. */
   luaJIT_profile_callback cb;	/* Profiler callback. */
   void *data;			/* Profiler callback data. */
-  SBuf sb;			/* String buffer for stack dumps. */
   int interval;			/* Sample interval in milliseconds. */
   uint32_t changes;		/* Wake same-VM lifecycle waiters. */
   uint32_t callbacks;		/* Active callbacks using callback data. */
@@ -1341,6 +1341,55 @@ static uint32_t profile_timer_stop(ProfileState *ps, lua_State *L)
 
 #endif
 
+/* Formatting withdraws the buffer from the calling TG. A nested dump or a
+** concurrent stop can only take an idle buffer. */
+typedef struct ProfileDumpBuffer {
+  SBuf sb;
+  struct ProfileDumpBuffer *next;
+} ProfileDumpBuffer;
+
+static ProfileDumpBuffer *profile_dump_exchange(TGState *tg, ProfileDumpBuffer *buf)
+{
+  return (ProfileDumpBuffer *)la_xchgptr_acqrel((void **)&tg->profile_dump, buf);
+}
+
+static void profile_dump_free(global_State *g, ProfileDumpBuffer *buf)
+{
+  if (buf) {
+    lj_buf_free(g, &buf->sb);
+    lj_mem_freet(g, buf);
+  }
+}
+
+void lj_profile_drop_dump(global_State *g, TGState *tg)
+{
+  profile_dump_free(g, profile_dump_exchange(tg, NULL));
+}
+
+static void profile_drop_dumps(global_State *g)
+{
+  TGState *tg;
+  ProfileDumpBuffer *list = NULL;
+  LJGC2RegistryLease lease = LJ_GC2_REGISTRY_NONE;
+  /* The main TG owns retirement. A live worker cannot acknowledge the raw
+  ** directory grace period in this callback-free loop. A controller without
+  ** a TG uses a counted directory lease. */
+  if (!G2TG(g)) lease = lj_gc2_registry_read_enter(g);
+  for (tg = gc2_tg_list_acq(g); tg; tg = lj_tg_next_acq(tg)) {
+    ProfileDumpBuffer *buf = profile_dump_exchange(tg, NULL);
+    if (buf) {
+      buf->next = list;
+      list = buf;
+    }
+  }
+  lj_gc2_registry_read_leave(g, &lease);
+  while (list) {
+    ProfileDumpBuffer *next = list->next;
+    profile_dump_free(g, list);
+    list = next;
+  }
+}
+
 /* -- Public profiling API ------------------------------------------------ */
 
 /* Start profiling. */
@@ -1398,12 +1447,12 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
   /* Publish the recording policy before flushing every pre-policy trace.
   ** Concurrent recordings either predate the flush or observe poll_g and emit
   ** an XPOLL. The timer is not armed until this boundary is complete. */
-  L2J(L)->prof_mode = prof_mode;
+  jit_profile_mode_rel(L2J(L), prof_mode);
   profile_poll_g_store_rel(ps, g);
   flush_errcode = profile_trace_flush_catch(L, &flush_status);
   if (flush_errcode != 0 || flush_status != 0) {
     profile_poll_g_store_rel(ps, NULL);
-    L2J(L)->prof_mode = 0;
+    jit_profile_mode_rel(L2J(L), 0);
     profile_state_store_rel(ps, LJ_PROFILE_IDLE);
     if (flush_errcode != 0)
       lj_err_throw(L, flush_errcode);
@@ -1411,7 +1460,7 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
   }
 #else
   if (prof_mode) {
-    L2J(L)->prof_mode = prof_mode;
+    jit_profile_mode_rel(L2J(L), prof_mode);
     (void)lj_trace_flushall_hs(L);
   }
 #endif
@@ -1424,7 +1473,6 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
 #if LJ_PROFILE_TGLOCAL
   profile_tg_drop_all(g);
 #endif
-  lj_buf_init(L, &ps->sb);
 #if LJ_PROFILE_SIGPROF
   if (!profile_timer_start(ps, L2TG(L))) {
     uint32_t start_actions = profile_signals_wait(L, ps);
@@ -1435,18 +1483,16 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
     int flush_status;
     int flush_errcode;
     profile_poll_g_store_rel(ps, NULL);
-    G2J(g)->prof_mode = 0;
+    jit_profile_mode_rel(G2J(g), 0);
     flush_errcode = profile_trace_flush_catch(L, &flush_status);
     UNUSED(flush_status);  /* Residual poll traces are safe, only slower. */
 #else
-    if (G2J(g)->prof_mode != 0) {
-      G2J(g)->prof_mode = 0;
+    if (jit_profile_mode_acq(G2J(g)) != 0) {
+      jit_profile_mode_rel(G2J(g), 0);
       (void)lj_trace_flushall_hs(L);
     }
 #endif
 #endif
-    lj_buf_free(g, &ps->sb);
-    ps->sb.b = ps->sb.w = ps->sb.e = NULL;
     profile_cb_store_rel(ps, NULL);
     profile_data_store_rel(ps, NULL);
     (void)profile_samples_xchg(ps, 0);
@@ -1512,18 +1558,17 @@ uint32_t lj_profile_stop_hs(lua_State *L)
 #if LJ_HASJIT
 #if LJ_THR_TG_SIGNAL_CACHE
   profile_poll_g_store_rel(ps, NULL);
-  G2J(g)->prof_mode = 0;
+  jit_profile_mode_rel(G2J(g), 0);
   flush_errcode = profile_trace_flush_catch(L, &flush_status);
   UNUSED(flush_status);  /* Residual poll traces are safe, only slower. */
 #else
-  if (G2J(g)->prof_mode != 0) {
-    G2J(g)->prof_mode = 0;
+  if (jit_profile_mode_acq(G2J(g)) != 0) {
+    jit_profile_mode_rel(G2J(g), 0);
     (void)lj_trace_flushall_hs(L);
   }
 #endif
 #endif
-  lj_buf_free(g, &ps->sb);
-  ps->sb.b = ps->sb.w = ps->sb.e = NULL;
+  profile_drop_dumps(g);
   profile_cb_store_rel(ps, NULL);
   profile_data_store_rel(ps, NULL);
   (void)profile_samples_xchg(ps, 0);
@@ -1548,45 +1593,74 @@ LUA_API void luaJIT_profile_stop(lua_State *L)
 }
 
 typedef struct ProfileDumpstackCtx {
-  SBuf *sb;
+  LJStateClaim claim;
+  ProfileDumpBuffer *buf;
   const char *fmt;
   int depth;
-  size_t len;
+  int push;
 } ProfileDumpstackCtx;
 
 static TValue *profile_dumpstack_cp(lua_State *L, lua_CFunction dummy,
-				    void *ud)
+                                    void *ud)
 {
   ProfileDumpstackCtx *ctx = (ProfileDumpstackCtx *)ud;
+  SBuf *sb;
   UNUSED(dummy);
-  setsbufL(ctx->sb, L);
-  lj_buf_reset(ctx->sb);
-  lj_debug_dumpstack(L, ctx->sb, ctx->fmt, ctx->depth);
-  ctx->len = (size_t)sbuflen(ctx->sb);
+  if (ctx->buf) {
+    sb = &ctx->buf->sb;
+    setsbufL(sb, L);
+    lj_buf_reset(sb);
+  } else {
+    ctx->buf = lj_mem_newt(L, sizeof(ProfileDumpBuffer), ProfileDumpBuffer);
+    sb = &ctx->buf->sb;
+    lj_buf_init(L, sb);
+  }
+  lj_debug_dumpstack(ctx->claim.L, sb, ctx->fmt, ctx->depth);
+  lj_state_dropclaim(&ctx->claim);
+  /* String allocation can run a finalizer. Keep the bytes private through
+  ** the copy, and release the inspected coroutine before re-entering Lua. */
+  if (ctx->push)
+    lua_pushlstring(L, sb->b, sbuflen(sb));
   return NULL;
 }
 
-/* Return a compact stack dump. */
-LUA_API const char *luaJIT_profile_dumpstack(lua_State *L, const char *fmt,
-					     int depth, size_t *len)
+static const char *profile_dumpstack(lua_State *caller, lua_State *target,
+                                     const char *fmt, int depth, size_t *len)
 {
-  LJStateClaim claim;
-  ProfileState *ps = &profile_state;
-  SBuf *sb = &ps->sb;
+  global_State *g = G(target);
   ProfileDumpstackCtx ctx;
+  const char *p;
   int errcode;
-  if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
-    lj_err_callermsg(profile_errstate(L), "thread busy");
-  ctx.sb = sb;
+  uint32_t tid = lj_thr_api_id(g);
+  ctx.push = caller != NULL;
+  if (!caller) caller = profile_errstate(target);
+  if (!lj_state_tryclaim(target, tid, &ctx.claim))
+    lj_err_callermsg(caller, "thread busy");
   ctx.fmt = fmt;
   ctx.depth = depth;
-  ctx.len = 0;
-  errcode = lj_vm_cpcall(L, NULL, &ctx, profile_dumpstack_cp);
-  lj_state_dropclaim(&claim);
-  if (LJ_UNLIKELY(errcode))
-    lj_err_throw(L, errcode);
-  *len = ctx.len;
-  return sb->b;
+  ctx.buf = profile_dump_exchange(ctx.claim.owner_tg, NULL);
+  errcode = lj_vm_cpcall(caller, NULL, &ctx, profile_dumpstack_cp);
+  lj_state_dropclaim(&ctx.claim);
+  if (LJ_UNLIKELY(errcode)) {
+    profile_dump_free(g, ctx.buf);
+    lj_err_throw(caller, errcode);
+  }
+  p = ctx.buf->sb.b;
+  if (len) *len = sbuflen(&ctx.buf->sb);
+  profile_dump_free(g, profile_dump_exchange(ctx.claim.owner_tg, ctx.buf));
+  return p;
+}
+
+void lj_profile_pushdumpstack(lua_State *L, lua_State *target,
+                              const char *fmt, int depth)
+{
+  (void)profile_dumpstack(L, target, fmt, depth, NULL);
+}
+
+LUA_API const char *luaJIT_profile_dumpstack(lua_State *L, const char *fmt,
+                                             int depth, size_t *len)
+{
+  return profile_dumpstack(NULL, L, fmt, depth, len);
 }
 
 #endif

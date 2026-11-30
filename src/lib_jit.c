@@ -1348,18 +1348,15 @@ LJLIB_CF(jit_profile_dumpstack)
 {
   lua_State *L2 = L;
   int arg = 0;
-  size_t len;
   int depth;
   GCstr *fmt;
-  const char *p;
   if (L->top > L->base && tvisthread(L->base)) {
     L2 = threadV(L->base);
     arg = 1;
   }
   fmt = lj_lib_checkstr(L, arg+1);
   depth = lj_lib_checkint(L, arg+2);
-  p = luaJIT_profile_dumpstack(L2, strdata(fmt), depth, &len);
-  lua_pushlstring(L, p, len);
+  lj_profile_pushdumpstack(L, L2, strdata(fmt), depth);
   return 1;
 }
 

@@ -23,6 +23,9 @@ LJ_FUNC int lj_profile_pending(lua_State *L);
 LJ_FUNC int lj_profile_active(lua_State *L);
 LJ_FUNC int lj_profile_callback_active_tg(TGState *tg);
 LJ_FUNC int lj_profile_poll_required(global_State *g);
+LJ_FUNC void lj_profile_drop_dump(global_State *g, TGState *tg);
+LJ_FUNC void lj_profile_pushdumpstack(lua_State *L, lua_State *target,
+                                      const char *fmt, int depth);
 LJ_FUNC uint32_t lj_profile_stop_hs(lua_State *L);
 #if LJ_PROFILE_SIGPROF && defined(LJ_PROFILE_TIMER_TEST_HELPERS)
 LJ_FUNC void lj_profile_timer_test_reset(void);
@@ -53,6 +56,7 @@ LJ_FUNC void LJ_FASTCALL lj_profile_hook_leave(global_State *g);
 #else
 
 #define LJ_PROFILE_TGLOCAL	0
+#define lj_profile_drop_dump(g, tg) ((void)0)
 
 #endif
 

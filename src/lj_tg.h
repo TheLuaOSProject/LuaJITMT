@@ -433,6 +433,7 @@ struct TGState {
   uint64_t dead_tg_unlinked_epoch;
   TGState *dead_tg_head, *dead_tg_tail;  /* Main-owned pending unlink queue. */
   uint32_t dead_tg_debt;  /* A relinquished owner may need another main turn. */
+  struct ProfileDumpBuffer *profile_dump;  /* Idle stack dump. */
 };
 
 LJ_STATIC_ASSERT(sizeof(((GC2SSBNode *)0)->slot) == TG_GC2_SSB_BYTES);
@@ -548,8 +549,8 @@ LJ_STATIC_ASSERT(offsetof(TGState, jit_event_sessions) >=
 LJ_STATIC_ASSERT(offsetof(TGState, vmevent_regkey) +
 		 sizeof(((TGState *)0)->vmevent_regkey) <= sizeof(TGState));
 LJ_STATIC_ASSERT(sizeof(TGState) -
-		 (offsetof(TGState, dead_tg_debt) +
-		  sizeof(((TGState *)0)->dead_tg_debt)) <
+		 (offsetof(TGState, profile_dump) +
+		  sizeof(((TGState *)0)->profile_dump)) <
 		 __alignof__(TGState));
 
 static LJ_AINLINE int32_t lj_tg_vmstate_load_acq(TGState *tg)

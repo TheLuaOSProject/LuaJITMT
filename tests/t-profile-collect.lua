@@ -19,6 +19,7 @@ end
 
 profile.start("i2", function(sampled, samples)
   if called then return end
+  assert(profile.dumpstack(sampled, "A", 1) == "A")
   make_weak_value()
   collectgarbage("collect")
   cleared = weak[1] == nil

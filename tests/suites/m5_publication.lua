@@ -728,6 +728,20 @@ return function(add)
   })
 
   add({
+    name = "m5_profile_stackdump",
+    description = "independent stack dumps across workers and suspended coroutines",
+    run = function(t)
+      t:build({ quiet = true })
+      build_and_run_c(t, t:tmp("lj_t-profile-stackdump"),
+                      "t-profile-stackdump.c", { timeout = "60s" })
+      build_and_run_luajit_script(t, "t-profile-stackdump.lua", nil,
+                                  { build = false, timeout = "60s" })
+      build_and_run_luajit_script(t, "t-profile-stackdump.lua", nil,
+                                  { build = false, joff = true, timeout = "60s" })
+    end
+  })
+
+  add({
     name = "m5_profile_collect",
     description = "full collection in a profiler callback sampling the main thread",
     run = function(t)
