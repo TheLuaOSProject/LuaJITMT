@@ -993,6 +993,51 @@ static void test_multistate_public_api_gc(lua_State *L1)
   assert(lj_thr_get_tg() == tg1);
 }
 
+/* The abort/restore protocol requires arenas whose allocations have not
+** committed terminal destruction. Exercise it before the FFI and module
+** loading tests can finish a collection on this heap. */
+static void test_reset_alloc_handshake(lua_State *L)
+{
+  global_State *g = G(L);
+  TGState *tg = G2TG(g);
+  void *plain_reset, *plain_after_reset, *trav_reset;
+  GCArena *plain_reset_a, *trav_reset_a;
+  uint64_t epoch0;
+  uint32_t actions = LJ_GC2_HS_RESET_ALLOC;
+  plain_reset = lj_arena_alloc(&tg->alloc, &tg->prng, 64, 0);
+  trav_reset = lj_arena_alloc(&tg->alloc, &tg->prng, 64,
+			      LJ_AF_TRAVERSABLE);
+  assert(plain_reset != NULL);
+  assert(trav_reset != NULL);
+  plain_reset_a = lj_arena_of(plain_reset);
+  trav_reset_a = lj_arena_of(trav_reset);
+  epoch0 = g->gc2.hs_epoch;
+  assert(lj_gc2_handshake(g, actions) == 1);
+  assert(g->gc2.hs_epoch == epoch0 + 1u);
+  assert(g->gc2.hs_pending == 0);
+  assert(g->gc2.hs_actions == actions);
+  assert(tg->alloc.bump[LJ_ARENAK_TRAVERSABLE].a == NULL);
+  assert(arena_list_contains(tg->alloc.owned[LJ_ARENAK_PLAIN],
+			     plain_reset_a));
+  assert(tg->alloc.owned[LJ_ARENAK_TRAVERSABLE] == NULL);
+  assert(tg->alloc.needsweep[LJ_ARENAK_PLAIN] == NULL);
+  assert(arena_list_contains(tg->alloc.needsweep[LJ_ARENAK_TRAVERSABLE],
+			     trav_reset_a));
+  assert((plain_reset_a->hdr.flags & LJ_AF_NEEDSWEEP) == 0);
+  assert((trav_reset_a->hdr.flags & LJ_AF_NEEDSWEEP) != 0);
+  plain_after_reset = lj_arena_alloc(&tg->alloc, &tg->prng, 64, 0);
+  assert(plain_after_reset != NULL);
+  assert(arena_list_contains(tg->alloc.owned[LJ_ARENAK_PLAIN],
+			     lj_arena_of(plain_after_reset)));
+  assert(lj_arena_alloc_restore_sweep_kind(&tg->alloc, LJ_ARENAK_TRAVERSABLE));
+  assert(lj_arena_alloc_restore_sweep_kind(&tg->alloc, LJ_ARENAK_PLAIN));
+  assert(tg->alloc.needsweep[LJ_ARENAK_PLAIN] == NULL);
+  assert(tg->alloc.needsweep[LJ_ARENAK_TRAVERSABLE] == NULL);
+  lj_arena_free(&tg->alloc, plain_after_reset, 64);
+  lj_arena_free(&tg->alloc, plain_reset, 64);
+  lj_arena_free(&tg->alloc, trav_reset, 64);
+}
+
 int main(void)
 {
   lua_State *L = luaL_newstate();
@@ -1001,10 +1046,8 @@ int main(void)
   TGState extra_tg;
   TGState arena_tg;
   GCtab *root_tab, *native_tab;
-  void *plain_reset, *plain_after_reset, *trav_reset;
   void *transfer_small, *transfer_huge;
   size_t transfer_huge_size = LJ_HUGE_THRESHOLD + 8192u;
-  GCArena *plain_reset_a, *trav_reset_a;
   LJHugeInfo hi;
   uint32_t i, ssb_published0, ssb_drained0;
   uint64_t ssb_items_published0, ssb_items_drained0;
@@ -1015,6 +1058,7 @@ int main(void)
   ASMFunction saved_dispatch;
 
   assert(L != NULL);
+  test_reset_alloc_handshake(L);
   luaL_openlibs(L);
   lua_pushcfunction(L, publish_alloc_white_c);
   lua_setglobal(L, "publish_alloc_white");
@@ -1778,39 +1822,6 @@ int main(void)
   }
 #endif
 
-  plain_reset = lj_arena_alloc(&tg->alloc, &tg->prng, 64, 0);
-  trav_reset = lj_arena_alloc(&tg->alloc, &tg->prng, 64,
-			      LJ_AF_TRAVERSABLE);
-  assert(plain_reset != NULL);
-  assert(trav_reset != NULL);
-  plain_reset_a = lj_arena_of(plain_reset);
-  trav_reset_a = lj_arena_of(trav_reset);
-  actions = LJ_GC2_HS_RESET_ALLOC;
-  epoch0 = g->gc2.hs_epoch;
-  assert(lj_gc2_handshake(g, actions) == 1);
-  assert(g->gc2.hs_epoch == epoch0 + 1u);
-  assert(g->gc2.hs_pending == 0);
-  assert(g->gc2.hs_actions == actions);
-  assert(tg->alloc.bump[LJ_ARENAK_TRAVERSABLE].a == NULL);
-  assert(arena_list_contains(tg->alloc.owned[LJ_ARENAK_PLAIN],
-			     plain_reset_a));
-  assert(tg->alloc.owned[LJ_ARENAK_TRAVERSABLE] == NULL);
-  assert(tg->alloc.needsweep[LJ_ARENAK_PLAIN] == NULL);
-  assert(arena_list_contains(tg->alloc.needsweep[LJ_ARENAK_TRAVERSABLE],
-			     trav_reset_a));
-  assert((plain_reset_a->hdr.flags & LJ_AF_NEEDSWEEP) == 0);
-  assert((trav_reset_a->hdr.flags & LJ_AF_NEEDSWEEP) != 0);
-  plain_after_reset = lj_arena_alloc(&tg->alloc, &tg->prng, 64, 0);
-  assert(plain_after_reset != NULL);
-  assert(arena_list_contains(tg->alloc.owned[LJ_ARENAK_PLAIN],
-			     lj_arena_of(plain_after_reset)));
-  lj_arena_alloc_restore_sweep_kind(&tg->alloc, LJ_ARENAK_TRAVERSABLE);
-  lj_arena_alloc_restore_sweep_kind(&tg->alloc, LJ_ARENAK_PLAIN);
-  assert(tg->alloc.needsweep[LJ_ARENAK_PLAIN] == NULL);
-  assert(tg->alloc.needsweep[LJ_ARENAK_TRAVERSABLE] == NULL);
-  lj_arena_free(&tg->alloc, plain_after_reset, 64);
-  lj_arena_free(&tg->alloc, plain_reset, 64);
-  lj_arena_free(&tg->alloc, trav_reset, 64);
 
   lj_tg_init_thread(g, &extra_tg, NULL, 0);
   extra_tg.cur_L = L;
