@@ -1438,6 +1438,11 @@ LUA_API void luaJIT_profile_start(lua_State *L, const char *mode,
       luaJIT_profile_stop(L);
       continue;
     }
+    /* An overlapping stop already owns this session and must drain this
+    ** very callback before it can finish. Its stop supersedes this start. */
+    if ((word & LJ_PROFILE_PHASE_MASK) == LJ_PROFILE_STOPPING &&
+        lj_profile_callback_active_tg(G2TG(g)))
+      return;
     profile_state_wait_l(L, ps, word);
   }
 #if LJ_HASJIT
@@ -1543,6 +1548,9 @@ uint32_t lj_profile_stop_hs(lua_State *L)
 	break;
       continue;
     }
+    if ((word & LJ_PROFILE_PHASE_MASK) == LJ_PROFILE_STOPPING &&
+        lj_profile_callback_active_tg(G2TG(g)))
+      return 0;  /* The peer owns the stop and is draining this callback. */
     profile_state_wait_l(L, ps, word);
   }
   actions = profile_timer_stop(ps, L);

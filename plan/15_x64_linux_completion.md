@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-11-30
 
+- A profiler callback that called stop or start could deadlock if another thread had already begun stopping the same session and was waiting for the callback to return. The callback error path also calls stop. All three schedules timed out on `d43837461`. The callback now recognizes the overlapping stop and returns to its drainer. The Lua callback adapter also uses the exact public callback signature. The nine timer schedules passed 70 processes across five builds, and the four Linux shared-runtime gates passed. [Timer and callback fixture](../tests/t-profile-independent-progress.c).
+
 - Linux x64 now keeps the process opcode entry points in an immutable per-heap initialization table. Updating a hook or JIT mode publishes the mode with a compare-and-swap. Each actor rebuilds its own dispatch entries. A real SIGUSR1 installing a count hook during a mode change completed on GCC and Clang. The four shared-runtime builds and five joined-host builds passed. The existing counted redispatch and hotcount acknowledgments still synchronize affected running actors. [Dispatch implementation](../src/lj_dispatch.c), [signal and redispatch fixture](../tests/t-safepoint-handshake.c).
 
 - On `6d52cdf1a`, concurrent `jit.profile.dumpstack` callers returned another worker's bytes. Each physical Lua thread now owns its last C result. Formatting and the copy into a Lua string keep exclusive use of a buffer even when a finalizer takes a nested dump. Profiler stop releases idle results from the owning VM. Thread detach and state close also release them. The recorder takes one atomic sample of the profiler mode for each recording decision.

@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/time.h>
 
 #include "lua.h"
@@ -16,6 +17,7 @@
 enum Transition { START = 1, STOP };
 enum Operation { TRY_START, TRY_STOP, CLOSE };
 static atomic_int armed, paused, release_timer;
+static atomic_int disarming;
 
 int __real_setitimer(int which, const struct itimerval *value,
 		     struct itimerval *oldvalue);
@@ -26,6 +28,7 @@ int __wrap_setitimer(int which, const struct itimerval *value,
   if (which == ITIMER_PROF && value) {
     int transition = value->it_value.tv_usec || value->it_value.tv_sec ?
 		     START : STOP;
+    if (transition == STOP) atomic_store(&disarming, 1);
     if (atomic_compare_exchange_strong(&armed, &transition, 0)) {
       atomic_store(&paused, 1);
       while (!atomic_load(&release_timer)) sched_yield();
@@ -117,6 +120,42 @@ static void run(enum Transition transition, enum Operation operation)
   }
 }
 
+static int wait_for_disarm(lua_State *L)
+{
+  (void)L;
+  while (!atomic_load(&disarming)) sched_yield();
+  return 0;
+}
+
+static void callback_stop(const char *mode)
+{
+  lua_State *L = new_vm();
+  int samples = 0;
+  lua_register(L, "wait_for_disarm", wait_for_disarm);
+  lua_pushstring(L, mode);
+  lua_setglobal(L, "operation");
+  atomic_store(&disarming, 0);
+  assert(luaL_dostring(L,
+    "local th, profile = require('threading'), require('jit.profile')\n"
+    "local entered, done = th.channel(1), false\n"
+    "local w = assert(th.spawn(function()\n"
+    "  assert(entered:recv(10)); profile.stop(); return true\n"
+    "end))\n"
+    "profile.start('i1000000', function()\n"
+    "  assert(entered:send(true, 10)); wait_for_disarm()\n"
+    "  if operation == 'error' then done = true; error('sample callback error') end\n"
+    "  if operation == 'restart' then profile.start('i1000000', "
+         "function() end) else profile.stop() end\n"
+    "  done = true\n"
+    "end)\n"
+    "poke(); local n = 0; for i=1,100 do n=n+i end\n"
+    "local ok, value = w:join(10); assert(ok and value and done and n==5050)"
+    ) == 0);
+  luaJIT_profile_start(L, "i1000000", sample, &samples);
+  check_samples(L, &samples);
+  lua_close(L);
+}
+
 int main(int argc, char **argv)
 {
   struct sigaction ignore = {0}, prior;
@@ -124,12 +163,17 @@ int main(int argc, char **argv)
   ignore.sa_handler = SIG_IGN;
   sigemptyset(&ignore.sa_mask);
   assert(sigaction(SIGPROF, &ignore, &prior) == 0);
-  if (argc == 3) {
+  if (argc == 2 && strcmp(argv[1], "all") != 0) {
+    callback_stop(argv[1]);
+  } else if (argc == 3) {
     run((enum Transition)atoi(argv[1]), (enum Operation)atoi(argv[2]));
   } else {
     for (t = START; t <= STOP; t++)
       for (op = TRY_START; op <= CLOSE; op++)
 	run((enum Transition)t, (enum Operation)op);
+    callback_stop("stop");
+    callback_stop("restart");
+    callback_stop("error");
   }
   assert(sigaction(SIGPROF, &prior, NULL) == 0);
   puts("t-profile-independent-progress OK");

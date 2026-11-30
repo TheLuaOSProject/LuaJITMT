@@ -1237,9 +1237,10 @@ static TValue *jit_profile_callback_setup_cp(lua_State *L,
   return NULL;
 }
 
-static void jit_profile_callback(lua_State *L2, lua_State *L, int samples,
+static void jit_profile_callback(void *data, lua_State *L, int samples,
 				 int vmstate)
 {
+  lua_State *L2 = (lua_State *)data;
   LJStateClaim claim;
   TValue key;
   cTValue *tv;
@@ -1291,9 +1292,7 @@ static TValue *jit_profile_start_cp(lua_State *L, lua_CFunction dummy,
 {
   JitProfileStartCtx *ctx = (JitProfileStartCtx *)ud;
   UNUSED(dummy);
-  luaJIT_profile_start(L, ctx->mode,
-		       (luaJIT_profile_callback)jit_profile_callback,
-		       ctx->callback_state);
+  luaJIT_profile_start(L, ctx->mode, jit_profile_callback, ctx->callback_state);
   return NULL;
 }
 
