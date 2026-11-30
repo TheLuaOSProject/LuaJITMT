@@ -82,13 +82,16 @@ int main(int argc, char **argv)
       "y;}',0,1);mt=debug.getmetatable(p);oldindex=mt.__index\n"
       "function run(p,n) local s=0;for i=0,n do if i>0 then p.x=i;s=s+p.x+p.y "
       "end end;return s end\n"
-      "exits=0;calls=0;cut=0;local function replacement(p,k) "
-      "calls=calls+1;return oldindex(p,k)+1000 end\n"
+      "exits=0;calls=0;cut=0;done={};local expected;local function replacement(p,k) "
+      "calls=calls+1;if calls==1 or calls==40001 then "
+      "local name,sum=debug.getlocal(2,3);assert(name=='s');"
+      "if calls==1 then expected=sum else assert(sum==expected);error(done) end end;"
+      "local v=oldindex(p,k)+1000;expected=expected+v;return v end\n"
       "local function onexit() exits=exits+1;local x=oldindex(p,'x');if "
       "gate_exit(x) then cut=x;mt.__index=replacement end end\n"
       "jit.off(onexit,true);jit.opt.start('hotloop=1','hotexit=1');jit.attach("
       "onexit,'texit')\n"
-      "assert(run(p,80)==3320);assert(exits>0)\n"
+      "assert(run(p,80.5)==3320);assert(exits>0)\n"
       "local info=assert(util.traceinfo(1));local loop,pre,post,poll=0,0,0,0\n"
       "assert(info.link==1 and info.linktype=='loop')\n"
       "for r=1,info.nins do local _,ot,a,b=util.traceir(1,r);if ot then\n"
@@ -107,9 +110,11 @@ int main(int argc, char **argv)
   ** Method mutation always happens on the Lua owner after native exit. */
   /* Parse/root the continuation before opening MARK; parser allocation can
   ** otherwise complete that cycle before native entry. */
-  ljt_lua_loadstring(L, "local result=run(p,2000000);assert(cut>0 and "
-                        "cut<2000000);assert(result==2000003000000+2000*("
-                        "2000000-cut));assert(calls==2*(2000000-cut))\n");
+  /* Warmup uses a fractional limit to record the same numeric loop as the
+  ** unbounded continuation. A descheduled controller cannot miss the loop.
+  ** Its replacement checks the next 40,000 reads against the live sum. */
+  ljt_lua_loadstring(L, "local ok,err=pcall(run,p,math.huge);assert(cut>0);"
+                        "assert(not ok and err==done,tostring(err));assert(calls==40001)\n");
   lj_gc2_mark_begin(testg);
   assert(gc2_phase_acq(testg) == LJ_GC2_MARK);
   assert(lj_gc2_jit_entry_open(testg));
@@ -119,16 +124,16 @@ int main(int argc, char **argv)
   assert(pthread_join(t, NULL) == 0);
   assert(la_load32_acq(&saw_native));
   assert(la_load32_acq(&early_exit));
-  assert(at_exit > 0 && at_exit < 2000000);
+  assert(at_exit > 0);
   ljt_lua_dostring(L, "calls=0;mt.__index=function(p,k) calls=calls+1;return "
                       "oldindex(p,k)+1000 end\n"
-                      "collectgarbage('collect');exits=0;assert(run(p,80)=="
+                      "collectgarbage('collect');exits=0;assert(run(p,80.5)=="
                       "163320);assert(calls==160);assert(exits>0)\n"
                       "mt.__index=oldindex\n");
   assert(gc2_phase_acq(testg) == LJ_GC2_IDLE);
-  printf("pure-phase %s early-exit=%.0f limit=2000000 exit-callback-mutation=1 "
-         "continuation-calls=%.0f second-calls=160 final-IDLE\n",
-         argv[1], at_exit, 2 * (2000000 - at_exit));
+  printf("pure-phase %s early-exit=%.0f exit-callback-mutation=1 "
+         "continuation-calls=40001 second-calls=160 final-IDLE\n",
+         argv[1], at_exit);
   assert(gc2_n_workers_acq(testg) == 0);
   lua_close(L);
   return 0;
