@@ -447,14 +447,17 @@ static int ffi_direct_qualified_ctype(lua_State *L, CTState *cts,
   }
   info = ctype_info_acq(&raw);
   size = ctype_size_acq(&raw);
+  /* The declaration parser distributes these qualifiers through arrays and
+  ** function declarators, and preserves intervening alignment attributes. */
+  if (rid != baseid || ctype_isrefarray(info) || ctype_isfunc(info) ||
+      ctype_isref(info))
+    return 0;
   if (ctype_isstruct(info) || ctype_isenum(info)) {
     *idp = lj_ctype_intern_l(L, cts,
 			     CTINFO(CT_ATTRIB, CTATTRIB(CTA_QUAL)|rid),
 			     qual);
     return 1;
   }
-  if (ctype_isattrib(info))
-    return 0;
   *idp = lj_ctype_intern_l(L, cts, info|qual, size);
   return 1;
 }
@@ -664,6 +667,11 @@ static int ffi_direct_ctype_part(lua_State *L, CTState *cts, GCstr *s,
     }
     if (nptr != 0 && baselen != 0 &&
 	ffi_direct_ctype_base_string(L, cts, s, p, baselen, &baseid)) {
+      CTInfo info;
+      CTSize size;
+      if (ffi_ctype_info_read(L, cts, baseid, &info, &size, NULL, NULL) <= 0 ||
+          ctype_isref(info))
+        return 0;
       while (nptr-- != 0)
 	baseid = lj_ctype_intern_l(L, cts,
 				   CTINFO(CT_PTR,
@@ -780,12 +788,12 @@ static int ffi_direct_layout_base_info(lua_State *L, CTState *cts, GCstr *s,
   return ffi_ctype_info_read(L, cts, id, infop, szp, NULL, NULL) > 0;
 }
 
-static int ffi_direct_sizeof_string(lua_State *L, CTState *cts, GCstr *s,
-				    CTSize *szp)
+static int ffi_direct_layout_string(lua_State *L, CTState *cts, GCstr *s,
+				    int want_align, CTSize *out)
 {
   const char *p = strdata(s);
-  MSize len = s->len, baselen, narr = 0, i;
-  CTSize nelem[FFI_DIRECT_MAX_DECL_SUFFIXES], esize;
+  MSize len = s->len, baselen, narr = 0, nptr = 0, i;
+  CTSize nelem[FFI_DIRECT_MAX_DECL_SUFFIXES], esize, align;
   CTInfo einfo;
   while (len != 0 && ffi_cspace(*p)) { p++; len--; }
   while (len != 0 && ffi_cspace(p[len-1])) len--;
@@ -800,65 +808,6 @@ static int ffi_direct_sizeof_string(lua_State *L, CTState *cts, GCstr *s,
     nelem[narr++] = n;
     baselen = nextlen;
   }
-  {
-    MSize nptr = 0;
-    for (;;) {
-      CTInfo qual;
-      MSize nextlen = baselen;
-      if (!ffi_direct_pointer_suffix(p, &nextlen, &qual))
-	break;
-      if (nptr == FFI_DIRECT_MAX_DECL_SUFFIXES)
-	return 0;
-      nptr++;
-      baselen = nextlen;
-    }
-    if (narr == 0 && nptr == 0)
-      return 0;
-    if (nptr != 0) {
-      CTInfo baseinfo;
-      CTSize basesize;
-      if (!ffi_direct_layout_base_info(L, cts, s, p, baselen, &baseinfo,
-				       &basesize))
-	return 0;
-      esize = CTSIZE_PTR;
-    } else {
-      if (!ffi_direct_layout_base_info(L, cts, s, p, baselen, &einfo,
-				       &esize) ||
-	  ctype_isref(einfo) || ctype_isvltype(einfo) ||
-	  esize == CTSIZE_INVALID)
-	return 0;
-    }
-  }
-  for (i = 0; i < narr; i++) {
-    uint64_t asize = (uint64_t)nelem[i] * esize;
-    if (asize >= 0x80000000u)
-      return 0;
-    esize = (CTSize)asize;
-  }
-  *szp = esize;
-  return 1;
-}
-
-static int ffi_direct_alignof_string(lua_State *L, CTState *cts, GCstr *s,
-				     CTSize *alignp)
-{
-  const char *p = strdata(s);
-  MSize len = s->len, baselen, narr = 0, nptr = 0;
-  CTInfo einfo;
-  CTSize esize;
-  while (len != 0 && ffi_cspace(*p)) { p++; len--; }
-  while (len != 0 && ffi_cspace(p[len-1])) len--;
-  baselen = len;
-  for (;;) {
-    CTSize n;
-    MSize nextlen = baselen;
-    if (!ffi_direct_array_suffix(p, &nextlen, &n))
-      break;
-    if (narr == FFI_DIRECT_MAX_DECL_SUFFIXES)
-      return 0;
-    narr++;
-    baselen = nextlen;
-  }
   for (;;) {
     CTInfo qual;
     MSize nextlen = baselen;
@@ -869,17 +818,25 @@ static int ffi_direct_alignof_string(lua_State *L, CTState *cts, GCstr *s,
     nptr++;
     baselen = nextlen;
   }
-  if (narr == 0 && nptr == 0)
+  if ((narr == 0 && nptr == 0) ||
+      !ffi_direct_layout_base_info(L, cts, s, p, baselen, &einfo, &esize) ||
+      ctype_isref(einfo))
     return 0;
   if (nptr != 0) {
-    if (!ffi_direct_layout_base_info(L, cts, s, p, baselen, &einfo, &esize))
-      return 0;
-    *alignp = CTSIZE_PTR;
+    esize = align = CTSIZE_PTR;
   } else {
-    if (!ffi_direct_layout_base_info(L, cts, s, p, baselen, &einfo, &esize))
+    if (ctype_isvltype(einfo) || esize == CTSIZE_INVALID)
       return 0;
-    *alignp = (CTSize)1u << ctype_align(einfo);
+    align = (CTSize)1u << ctype_align(einfo);
   }
+  /* Alignment also requires a valid array declaration at each dimension. */
+  for (i = 0; i < narr; i++) {
+    uint64_t asize = (uint64_t)nelem[i] * esize;
+    if (asize >= 0x80000000u)
+      return 0;
+    esize = (CTSize)asize;
+  }
+  *out = want_align ? align : esize;
   return 1;
 }
 
@@ -2522,7 +2479,7 @@ LJLIB_CF(ffi_sizeof)	LJLIB_REC(ffi_xof FF_ffi_sizeof)
     int isstr, neednelem = 0;
     id = ffi_checkctype_noparse(L, NULL, &isstr);
     if (isstr) {
-      if (ffi_direct_sizeof_string(L, cts, strV(L->base), &sz))
+      if (ffi_direct_layout_string(L, cts, strV(L->base), 0, &sz))
 	goto got_size;
       id = ffi_checkctype(L, cts, NULL);
     }
@@ -2565,7 +2522,7 @@ LJLIB_CF(ffi_alignof)	LJLIB_REC(ffi_xof FF_ffi_alignof)
   ffi_publish_stack_args(L);
   id = ffi_checkctype_noparse(L, NULL, &isstr);
   if (isstr) {
-    if (ffi_direct_alignof_string(L, cts, strV(L->base), &align))
+    if (ffi_direct_layout_string(L, cts, strV(L->base), 1, &align))
       goto got_align;
     id = ffi_checkctype(L, cts, NULL);
   }

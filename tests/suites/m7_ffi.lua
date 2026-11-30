@@ -1184,6 +1184,7 @@ assert(cl.lj_clib_ldscript_value() == 42)
     description = "FFI ctype metadata snapshot behavior",
     run = function(t)
       clean_build(t)
+      run_luajit_script(t, "t-ffi-derived-layout.lua")
       build_and_run_c(t, t:tmp("lj_t-ffi-typeinfo-snapshot"),
                       "t-ffi-typeinfo-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-tonumber-snapshot"),
