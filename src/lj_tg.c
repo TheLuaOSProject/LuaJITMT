@@ -908,9 +908,12 @@ void lj_tg_detach(global_State *g, TGState *tg)
   ** visible. Subsequent foreign state-release cleanup remains protected by
   ** mt_live, which prevents physical registry reclamation until that lookup
   ** and every other VM access is complete. */
-  if (cur_L && cur_L->tg_hint == tg)
+  /* Detach can run after the carrier was released for a new actor. Only the
+  ** current paired owner can inspect or clear the carrier's private hint. */
+  if (lj_tg_owns_state_acq(tg, cur_L) && cur_L->tg_hint == tg)
     cur_L->tg_hint = NULL;
-  if (thread_L && thread_L != cur_L && thread_L->tg_hint == tg)
+  if (thread_L != cur_L && lj_tg_owns_state_acq(tg, thread_L) &&
+      thread_L->tg_hint == tg)
     thread_L->tg_hint = NULL;
   lj_tg_store_cur_L(tg, NULL);
   lj_tg_store_thread_L(tg, NULL);
