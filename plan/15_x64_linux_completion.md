@@ -31,6 +31,10 @@ Follow a buffer through its entire lifetime in these checks. A Lua stack can shr
 
 The bytecode reader already converts supported imported local captures to cells, and the writer can emit a current-format dump. Include load, dump, reload, and execution in parity checks. The older M0–M10 descriptions predate that implementation. [Bytecode normalization and fixtures](../notes/legacy-bytecode-cells.md)
 
+### Integrated correctness checks on 2026-12-01
+
+- Automatic collection repeatedly traversed the whole ownership list while workers allocated after the SWEEP snapshot. One sweep inspected 4.36 million entries and restarted 145 times. At the end of the list, the collector now classifies the detached publications during the existing validation walk. It preserves table array and hash storage for proven new small allocations and restarts for old, huge, unclassified or repaired entries. Seven boundary cases passed 32 times per build across GCC, checked Clang, ASan, UBSan and TSan. Both compilers passed the registered pending-root suite. Worker retirement under sustained allocation still exceeds the five-second bound in some runs.
+
 ### Integrated correctness checks on 2026-11-30
 
 - When the pthread that started a profiler exited, its successor could use the main Lua state but received zero of 100 explicit `SIGPROF` samples. A successful main-state claim now also admits the new pthread to signal-side sampling. Each of 80 isolated processes across five builds delivered all 100 samples. GCC and Clang passed the registered signal-safety suite, and GCC passed the signal-artifact and DSO lifetime suites.

@@ -1943,6 +1943,8 @@ static int gc2_sweep_ticket_huge(global_State *g, GCobj *o,
   return 1;
 }
 
+static uint32_t gc_flush_root_pending(global_State *g, int *sweep_old);
+
 uint32_t lj_gc_sweep_gc2_unmarked(global_State *g)
 {
   GCRef *p;
@@ -2095,9 +2097,10 @@ uint32_t lj_gc_sweep_gc2_unmarked(global_State *g)
   }
   gc2_sweep_root_cursor_rel(g, p);
   if (gcref_acq(*p) == NULL) {
-    uint32_t flushed = lj_gc_flush_root_pending(g);
-    (void)lj_gc_repair_root_spine(g);
-    if (flushed != 0 || lj_gcroot_pending_hint_acq(g) != 0) {
+    int sweep_old = 0;
+    (void)gc_flush_root_pending(g, &sweep_old);
+    if (lj_gc_repair_root_spine(g) != 0 || sweep_old ||
+        lj_gcroot_pending_hint_acq(g) != 0) {
       gc2_sweep_root_cursor_rel(g, lj_gc_root_ref(g));
     } else {
       gc2_sweep_root_done_rel(g, 1);
@@ -5255,7 +5258,36 @@ static LJ_AINLINE void gc_root_set_next_rel(GCobj *o, const GCobj *next)
     lj_obj_setgcwnullrel(o);
 }
 
-static uint32_t gc_root_chain_tail(global_State *g, GCobj *head, GCobj **tailp)
+/* The final SWEEP flush owns worker_active and the registry lease. Its
+** detached chain validation has already identified each mapped small arena.
+** A new-generation entry only needs its table side bodies preserved, exactly
+** as in the ownership-spine walk. Revisit the spine for any other entry. */
+static void gc_root_sweep_pending(global_State *g, GCobj *o,
+                                  GCArena *arena, int *sweep_old)
+{
+  TGState *owner;
+  uint32_t cell;
+  if (!sweep_old || *sweep_old)
+    return;
+  if (!arena || lj_arena_ishuge(arena)) {
+    *sweep_old = 1;
+    return;
+  }
+  cell = lj_arena_cellof(o);
+  owner = lj_tg_find_owner(g, lj_arena_owner_acq(arena));
+  if (!owner || !lj_gc2_sweep_tg_ready(owner) ||
+      la_load32_acq(&owner->alloc.prepare_epoch) != gc2_cycle_acq(g) ||
+      lj_arena_root_state_acq(arena, cell) != LJ_ARENA_ROOT_MEMBER ||
+      (lj_arena_flags_acq(arena) &
+       (LJ_AF_PREPSWEEP|LJ_AF_NEEDSWEEP|LJ_AF_QUARANTINE))) {
+    *sweep_old = 1;
+    return;
+  }
+  gc2_preserve_root_spine_body(g, o);
+}
+
+static uint32_t gc_root_chain_tail(global_State *g, GCobj *head, GCobj **tailp,
+                                   int *sweep_old)
 {
   GCobj *tail, *next, *tortoise, *hare;
   void *known_arena;
@@ -5278,6 +5310,7 @@ restart:
       lj_assertG(0, "invalid detached pending-root node");
       abort();
   }
+  gc_root_sweep_pending(g, head, (GCArena *)known_arena, sweep_old);
   tail = head;
   next = lj_obj_gcw_acq(head);
   if (!next)
@@ -5290,6 +5323,7 @@ restart:
       lj_assertG(0, "invalid detached pending-root successor");
       abort();
     }
+    gc_root_sweep_pending(g, hare, (GCArena *)known_arena, sweep_old);
     if (n != ~(uint32_t)0)
       n++;
     tail = hare;
@@ -5305,6 +5339,8 @@ restart:
     if (lam != ~(uint32_t)0)
       lam++;
   }
+  if (sweep_old)
+    *sweep_old = 1;
   (void)gc_root_chain_break_cycle_held(g, head);
   goto restart;
 done:
@@ -5359,10 +5395,11 @@ static void gc_root_prepend_known_chain(global_State *g, GCobj *head,
   gc_root_prepend_chain_at(g, lj_gc_root_ref(g), head, tail);
 }
 
-static uint32_t gc_root_prepend_chain(global_State *g, GCobj *head)
+static uint32_t gc_root_prepend_chain(global_State *g, GCobj *head,
+                                      int *sweep_old)
 {
   GCobj *tail;
-  uint32_t n = gc_root_chain_tail(g, head, &tail);
+  uint32_t n = gc_root_chain_tail(g, head, &tail, sweep_old);
   if (!n)
     return 0;
   gc_root_prepend_known_chain(g, head, tail);
@@ -5370,10 +5407,10 @@ static uint32_t gc_root_prepend_chain(global_State *g, GCobj *head)
 }
 
 static uint32_t gc_root_prepend_chain_after(global_State *g, GCobj *anchor,
-					    GCobj *head)
+					    GCobj *head, int *sweep_old)
 {
   GCobj *tail;
-  uint32_t n = gc_root_chain_tail(g, head, &tail);
+  uint32_t n = gc_root_chain_tail(g, head, &tail, sweep_old);
   if (!n)
     return 0;
   if (LJ_UNLIKELY(!anchor)) {
@@ -5392,7 +5429,8 @@ static uint32_t gc_root_prepend_chain_after(global_State *g, GCobj *anchor,
   return n;
 }
 
-static uint32_t gc_flush_root_pending_tg(global_State *g, TGState *tg)
+static uint32_t gc_flush_root_pending_tg(global_State *g, TGState *tg,
+                                         int *sweep_old)
 {
   GCobj *head, *after_main;
   uint32_t n;
@@ -5418,9 +5456,9 @@ static uint32_t gc_flush_root_pending_tg(global_State *g, TGState *tg)
     lj_assertG(0, "pending-root flusher lost exact owner");
     abort();
   }
-  n = gc_root_prepend_chain(g, head);
+  n = gc_root_prepend_chain(g, head, sweep_old);
   n += gc_root_prepend_chain_after(
-	g, obj2gco(mainthread_acq(g)), after_main);
+	g, obj2gco(mainthread_acq(g)), after_main, sweep_old);
   return n;
 }
 
@@ -5449,7 +5487,7 @@ static int gc_root_pending_tg_nonempty(TGState *tg)
      lj_tg_gcroot_pending_after_main_acq(tg) != NULL);
 }
 
-uint32_t lj_gc_flush_root_pending(global_State *g)
+static uint32_t gc_flush_root_pending(global_State *g, int *sweep_old)
 {
   TGState *tg, *main_tg, *self;
   uint32_t n = 0, saw_main = 0, saw_self = 0;
@@ -5497,18 +5535,23 @@ uint32_t lj_gc_flush_root_pending(global_State *g)
       saw_main = 1;
     if (tg == self)
       saw_self = 1;
-    n += gc_flush_root_pending_tg(g, tg);
+    n += gc_flush_root_pending_tg(g, tg, sweep_old);
   }
   if (main_tg && !saw_main)
-    n += gc_flush_root_pending_tg(g, main_tg);
+    n += gc_flush_root_pending_tg(g, main_tg, sweep_old);
   if (self && self != main_tg && !saw_self)
-    n += gc_flush_root_pending_tg(g, self);
-  if (n != 0)
-    (void)lj_gc_repair_root_spine(g);
+    n += gc_flush_root_pending_tg(g, self, sweep_old);
+  if (n != 0 && lj_gc_repair_root_spine(g) != 0 && sweep_old)
+    *sweep_old = 1;
   gc_pending_root_stats(g, n);
   if (!reclaim_held)
     lj_gc2_smr_read_leave(g);
   return n;
+}
+
+uint32_t lj_gc_flush_root_pending(global_State *g)
+{
+  return gc_flush_root_pending(g, NULL);
 }
 
 static int gc_linkobj_pending(global_State *g, GCobj *o)

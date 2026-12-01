@@ -313,6 +313,8 @@ return function(add)
       make_default(t, { jobs = false })
       compile_and_run_c(t, t:tmp("lj_t-gc-root-pending"),
                         "t-gc-root-pending.c")
+      compile_and_run_c(t, t:tmp("lj_t-gc-root-pending-sweep"),
+                        "t-gc-root-pending-sweep.c", { timeout = "30s" })
       if jit.os == "Linux" then
         compile_and_run_c(t, t:tmp("lj_t-coroutine-entry-publication"),
                           "t-coroutine-entry-publication.c", {
