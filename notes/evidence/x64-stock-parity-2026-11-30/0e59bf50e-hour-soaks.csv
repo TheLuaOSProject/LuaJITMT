@@ -1,0 +1,6 @@
+revision,build,jit,workers,collector_threads,collection_mode,seed,linux_cpus,elapsed_seconds,checked_batches,background_full_requests,exit_code
+0e59bf50e,gcc,on,4,2,continuous,151,12-15,3600,88727,2342244,0
+0e59bf50e,clang-assert,off,3,2,allocation-only,1379,16-19,3600,44150,0,0
+0e59bf50e,clang-asan,off,4,0,continuous,1399,20-23,3600,33966,850039,0
+0e59bf50e,clang-ubsan,on,4,2,allocation-only,859,24-27,3600,34158,0,0
+0e59bf50e,gcc-tsan,on,3,2,continuous,659,28-31,3604,2694,75514,0
