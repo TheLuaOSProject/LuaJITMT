@@ -165,6 +165,32 @@ static void check_session_replacement(void)
   lua_close(L);
 }
 
+#ifdef __linux__
+static void *profile_creator(void *ud)
+{
+  Samples *samples = (Samples *)ud;
+  lua_State *L = new_main();
+  start(L, samples);
+  return L;
+}
+
+static void check_joined_active_profile(void)
+{
+  pthread_t creator;
+  Samples samples;
+  void *state;
+  lua_State *L;
+  assert(pthread_create(&creator, NULL, profile_creator, &samples) == 0);
+  assert(pthread_join(creator, &state) == 0);
+  L = (lua_State *)state;
+  drive(L, 0);
+  luaJIT_profile_stop(L);
+  assert(samples.count == 100);
+  lua_close(L);
+}
+
+#endif
+
 int main(int argc, char **argv)
 {
   struct sigaction ignore = {0}, old;
@@ -174,6 +200,9 @@ int main(int argc, char **argv)
   ignore.sa_handler = SIG_IGN;
   sigemptyset(&ignore.sa_mask);
   assert(sigaction(SIGPROF, &ignore, &old) == 0);
+#ifdef __linux__
+  if (isolate) check_joined_active_profile();
+#endif
   outer = new_main();
   inner = new_main();
   check(outer, 0);

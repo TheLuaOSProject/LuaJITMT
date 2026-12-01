@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-11-30
 
+- When the pthread that started a profiler exited, its successor could use the main Lua state but received zero of 100 explicit `SIGPROF` samples. A successful main-state claim now also admits the new pthread to signal-side sampling. Each of 80 isolated processes across five builds delivered all 100 samples. GCC and Clang passed the registered signal-safety suite, and GCC passed the signal-artifact and DSO lifetime suites.
+
 - An exiting thread group could still read a callback carrier's private `tg_hint` after another pthread acquired the carrier. TSan observed the read racing the new owner's update. Detach now checks the paired actor and thread-group owner before accessing the hint. The public FFI callback and carrier-reuse fixtures each passed 40 processes across five builds. The four full shared gates passed.
 
 - The direct FFI layout queries now validate every array dimension for both size and alignment. Applying qualifiers to an array or function typedef, a reference or an attributed type uses the declaration parser to retain the element qualifiers and alignment. A public regression checks read-only elements, aligned typedefs, incomplete types, function pointers, references and oversized arrays. For 1,152 declarations, the type string, size and alignment matched pinned stock with JIT enabled and disabled on GCC, checked Clang, ASan, UBSan and TSan. All four full shared gates passed. [LuaJIT FFI C type semantics](https://luajit.org/ext_ffi_semantics.html)

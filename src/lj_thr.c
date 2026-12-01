@@ -1721,6 +1721,11 @@ static int thr_main_claim(lua_State *L, int closing)
     return 0;
   }
   lj_thr_main_task_bind(g);
+#if LJ_THR_TG_SIGNAL_CACHE
+  /* A running profile can move with the main state. Admit this pthread's
+  ** signal-side actor while the acquired TG still proves its identity. */
+  (void)lj_thr_tg_signal_prepare_current(tg);
+#endif
   /* A hook can change while this TG has no running owner. The new actor
   ** must dispatch its first bytecode with the published mode. */
   lj_dispatch_sync_tg(g, tg);
