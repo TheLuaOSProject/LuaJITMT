@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-12-01
 
+- During a real `ffi.cdef` transaction, `ffi.typeinfo` can now read the previous layout of a struct that the parser is completing. The reader uses the versioned undo record until commit. The regression checks the incomplete struct, an unrelated complete struct and a newly published function type before releasing the parser. After release it checks the new field on commit and the original metadata on rollback. GCC, Clang assertions and all three sanitizer builds passed eight repetitions each, plus the synthetic-token wait and busy-recorder controls.
+
 - While another thread held a declaration open, `ffi.typeinfo` still waited before describing a freshly published function signature. It now recognizes independently published type IDs and reads the committed record. The earlier implementation timed out in the paused-parser fixture. All five builds passed eight repetitions each, including both commit and rollback, plus the existing typeinfo and layout fixtures.
 
 - Repeated `ffi.typeof` calls on a function typedef and on pointers derived from it now produce the distinct type identities stock returns. A named pointer typedef keeps its identity. The direct declaration reader validates array dimensions before allocating the new signature, and the recorder no longer folds a fresh function type into a constant. Callback invocation, `ffi.istype` and a hot cast loop exercise the distinction. The results matched pinned stock on all five builds, and the four full shared gates passed.

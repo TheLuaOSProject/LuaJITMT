@@ -1718,6 +1718,15 @@ static int ffi_typeinfo_snapshot_wait(lua_State *L, CTState *cts,
     if (id < ctype_top_acq(cts) &&
         la_load32_acq(&ctype_get(cts, id)->internstate) == CTINTERN_PUBLIC)
       return lj_ctype_read(L, cts, id, out);
+    /* A real transaction retains the old layout for its committed prefix. */
+    if ((ctype_layout_version(cts) & 1u) &&
+        id < la_load32_acq(&cts->layout_top)) {
+#if LJ_HASJIT
+      jit_State *J = ffi_active_recorder(L);
+      if (J) lj_trace_err(J, LJ_TRERR_CTBUSY);
+#endif
+      return lj_ctype_read(L, cts, id, out);
+    }
     ffi_ctype_wait_or_record_ctbusy(L, cts);
   }
 }
