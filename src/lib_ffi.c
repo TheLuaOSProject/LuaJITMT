@@ -430,35 +430,47 @@ static int ffi_direct_qual_part(const char **pp, MSize *lenp, CTInfo *qualp)
   return seen;
 }
 
+#define FFI_DIRECT_MAX_DECL_SUFFIXES 16
+
 static int ffi_direct_qualified_ctype(lua_State *L, CTState *cts,
 				      CTypeID baseid, CTInfo qual,
-				      CTypeID *idp)
+				      MSize depth, CTypeID *idp)
 {
-  CType raw;
-  CTypeID rid;
+  CType ct;
   CTInfo info;
   CTSize size;
-  int ok = ffi_ctype_info_read(L, cts, baseid, &info, &size, &rid, &raw);
-  if (ok <= 0)
+  if (depth >= FFI_DIRECT_MAX_DECL_SUFFIXES ||
+      !lj_ctype_read(L, cts, baseid, &ct))
     return 0;
   if (qual == 0) {
     *idp = baseid;
     return 1;
   }
-  info = ctype_info_acq(&raw);
-  size = ctype_size_acq(&raw);
-  /* The declaration parser distributes these qualifiers through arrays and
-  ** function declarators, and preserves intervening alignment attributes. */
-  if (rid != baseid || ctype_isrefarray(info) || ctype_isfunc(info) ||
-      ctype_isref(info))
+  info = ct.info;
+  size = ct.size;
+  if (ctype_isfunc(info) || ctype_isref(info))
     return 0;
-  if (ctype_isstruct(info) || ctype_isenum(info)) {
-    *idp = lj_ctype_intern_l(L, cts,
-			     CTINFO(CT_ATTRIB, CTATTRIB(CTA_QUAL)|rid),
-			     qual);
-    return 1;
+  if (ctype_isattrib(info) || ctype_isrefarray(info)) {
+    /* Match cp_push_type: qualify array elements and retain each surrounding
+    ** attribute. Array size and alignment survive an element qualifier. */
+    CTypeID child;
+    CTInfo cq = qual;
+    if (ctype_isxattrib(info, CTA_QUAL))
+      cq &= ~size;
+    else if (ctype_isattrib(info) && !ctype_isxattrib(info, CTA_ALIGN))
+      return 0;
+    if (!ffi_direct_qualified_ctype(L, cts, ctype_cid(info), cq,
+				    depth + 1, &child))
+      return 0;
+    info = (info & ~CTMASK_CID) | child;
+    if (ctype_isrefarray(info)) info |= qual;
+  } else if (ctype_isstruct(info) || ctype_isenum(info)) {
+    info = CTINFO(CT_ATTRIB, CTATTRIB(CTA_QUAL)|baseid);
+    size = qual;
+  } else {
+    info |= qual;
   }
-  *idp = lj_ctype_intern_l(L, cts, info|qual, size);
+  *idp = lj_ctype_intern_l(L, cts, info, size);
   return 1;
 }
 
@@ -544,7 +556,7 @@ static int ffi_direct_ctype_base_string(lua_State *L, CTState *cts, GCstr *s,
     if (qlen == 0)
       return 0;
     if (ffi_direct_ctype_base_unqualified(L, cts, s, q, qlen, &baseid) &&
-	ffi_direct_qualified_ctype(L, cts, baseid, qual, idp))
+	ffi_direct_qualified_ctype(L, cts, baseid, qual, 0, idp))
       return 1;
     return 0;
   }
@@ -640,8 +652,6 @@ static int ffi_direct_array_ctype(lua_State *L, CTState *cts, CTypeID elemid,
   *idp = lj_ctype_intern_l(L, cts, ainfo, (CTSize)asize);
   return 1;
 }
-
-#define FFI_DIRECT_MAX_DECL_SUFFIXES 16
 
 static int ffi_direct_ctype_part(lua_State *L, CTState *cts, GCstr *s,
 				 const char *p, MSize len, CTypeID *idp)
