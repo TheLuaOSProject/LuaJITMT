@@ -544,25 +544,6 @@ static int ffi_direct_ctype_base_unqualified(lua_State *L, CTState *cts,
   return 0;
 }
 
-static int ffi_direct_ctype_base_string(lua_State *L, CTState *cts, GCstr *s,
-					const char *p, MSize len,
-					CTypeID *idp)
-{
-  const char *q = p;
-  MSize qlen = len;
-  CTInfo qual;
-  if (ffi_direct_qual_part(&q, &qlen, &qual)) {
-    CTypeID baseid;
-    if (qlen == 0)
-      return 0;
-    if (ffi_direct_ctype_base_unqualified(L, cts, s, q, qlen, &baseid) &&
-	ffi_direct_qualified_ctype(L, cts, baseid, qual, 0, idp))
-      return 1;
-    return 0;
-  }
-  return ffi_direct_ctype_base_unqualified(L, cts, s, p, len, idp);
-}
-
 static int ffi_pointer_qual_suffix(const char *p, MSize *lenp, CTInfo *qualp)
 {
   MSize len = *lenp;
@@ -634,101 +615,74 @@ static int ffi_direct_array_suffix(const char *p, MSize *lenp, CTSize *nelemp)
   return 1;
 }
 
-static int ffi_direct_array_ctype(lua_State *L, CTState *cts, CTypeID elemid,
-				  CTSize nelem, CTypeID *idp)
-{
-  CTInfo einfo, ainfo;
-  CTSize esize;
-  uint64_t asize;
-  int ok = ffi_ctype_info_read(L, cts, elemid, &einfo, &esize, NULL, NULL);
-  if (ok <= 0 || ctype_isref(einfo) || ctype_isvltype(einfo) ||
-      esize == CTSIZE_INVALID)
-    return 0;
-  asize = (uint64_t)nelem * esize;
-  if (asize >= 0x80000000u)
-    return 0;
-  ainfo = CTINFO(CT_ARRAY, elemid);
-  ainfo |= (einfo & (CTF_ALIGN|CTF_QUAL));
-  *idp = lj_ctype_intern_l(L, cts, ainfo, (CTSize)asize);
-  return 1;
-}
-
-static int ffi_direct_ctype_part(lua_State *L, CTState *cts, GCstr *s,
-				 const char *p, MSize len, CTypeID *idp)
-{
-  while (len != 0 && ffi_cspace(*p)) { p++; len--; }
-  while (len != 0 && ffi_cspace(p[len-1])) len--;
-  {
-    MSize baselen = len;
-    CTInfo pqual[FFI_DIRECT_MAX_DECL_SUFFIXES];
-    MSize nptr = 0;
-    CTypeID baseid;
-    for (;;) {
-      CTInfo qual;
-      MSize nextlen = baselen;
-      if (!ffi_direct_pointer_suffix(p, &nextlen, &qual))
-	break;
-      if (nptr == FFI_DIRECT_MAX_DECL_SUFFIXES) {
-	nptr = 0;
-	break;
-      }
-      pqual[nptr++] = qual;
-      baselen = nextlen;
-    }
-    if (nptr != 0 && baselen != 0 &&
-	ffi_direct_ctype_base_string(L, cts, s, p, baselen, &baseid)) {
-      CTInfo info;
-      CTSize size;
-      if (ffi_ctype_info_read(L, cts, baseid, &info, &size, NULL, NULL) <= 0 ||
-          ctype_isref(info))
-        return 0;
-      while (nptr-- != 0)
-	baseid = lj_ctype_intern_l(L, cts,
-				   CTINFO(CT_PTR,
-					  CTALIGN_PTR|pqual[nptr]|baseid),
-				   CTSIZE_PTR);
-      *idp = baseid;
-      return 1;
-    }
-  }
-  return ffi_direct_ctype_base_string(L, cts, s, p, len, idp);
-}
-
 static int ffi_direct_ctype_string(lua_State *L, CTState *cts, GCstr *s,
-				   CTypeID *idp)
+                                   CTypeID *idp)
 {
   const char *p = strdata(s);
-  MSize len = s->len;
-  while (len != 0 && ffi_cspace(*p)) { p++; len--; }
-  while (len != 0 && ffi_cspace(p[len-1])) len--;
-  {
-    MSize baselen = len;
-    CTSize nelem[FFI_DIRECT_MAX_DECL_SUFFIXES];
-    CTypeID elemid;
-    MSize narr = 0;
-    for (;;) {
-      CTSize n;
-      MSize nextlen = baselen;
-      if (!ffi_direct_array_suffix(p, &nextlen, &n))
-	break;
-      if (narr == FFI_DIRECT_MAX_DECL_SUFFIXES) {
-	narr = 0;
-	break;
-      }
-      nelem[narr++] = n;
-      baselen = nextlen;
-    }
-    if (narr != 0 && ffi_direct_ctype_part(L, cts, s, p, baselen, &elemid)) {
-      MSize i;
-      for (i = 0; i < narr; i++) {
-	if (!ffi_direct_array_ctype(L, cts, elemid, nelem[i], &elemid))
-	  return 0;
-      }
-      *idp = elemid;
-      return 1;
-    }
+  MSize len = s->len, narr = 0, nptr = 0, i;
+  CTSize dims[FFI_DIRECT_MAX_DECL_SUFFIXES], size;
+  CTInfo pqual[FFI_DIRECT_MAX_DECL_SUFFIXES], qual, info, aflags = 0;
+  CType raw;
+  CTypeID id;
+  while (len && ffi_cspace(p[len-1])) len--;
+  for (;;) {
+    CTSize n;
+    if (!ffi_direct_array_suffix(p, &len, &n)) break;
+    if (narr == FFI_DIRECT_MAX_DECL_SUFFIXES) return 0;
+    dims[narr++] = n;
   }
-  return ffi_direct_ctype_part(L, cts, s, p, len, idp);
+  for (;;) {
+    CTInfo q;
+    if (!ffi_direct_pointer_suffix(p, &len, &q)) break;
+    if (nptr == FFI_DIRECT_MAX_DECL_SUFFIXES) return 0;
+    pqual[nptr++] = q;
+  }
+  ffi_direct_qual_part(&p, &len, &qual);
+  if (!len || !ffi_direct_ctype_base_unqualified(L, cts, s, p, len, &id) ||
+      ffi_ctype_info_read(L, cts, id, &info, &size, NULL, &raw) <= 0)
+    return 0;
+
+  if (ctype_isfunc(raw.info)) {
+    /* cp_push_type shares the argument list. The function itself is unique,
+    ** and a base qualifier belongs to its first pointer, when present. */
+    if (nptr) pqual[nptr-1] |= qual;
+    else if (narr) lj_err_msg(L, LJ_ERR_FFI_INVSIZE);
+  } else if (qual) {
+    if (!ffi_direct_qualified_ctype(L, cts, id, qual, 0, &id)) return 0;
+    if (narr && !nptr &&
+        ffi_ctype_info_read(L, cts, id, &info, &size, NULL, NULL) <= 0)
+      return 0;
+  }
+  if (nptr) {
+    if (ctype_isref(info)) return 0;
+    size = CTSIZE_PTR;
+    aflags = CTALIGN_PTR|pqual[0];
+  } else if (narr) {
+    if (ctype_isref(info) || ctype_isvltype(info) || size == CTSIZE_INVALID)
+      return 0;
+    aflags = info & (CTF_ALIGN|CTF_QUAL);
+  }
+  /* Validate every dimension before reserving a unique function ID. */
+  for (i = 0; i < narr; i++) {
+    uint64_t bytes = (uint64_t)dims[i] * size;
+    if (bytes >= 0x80000000u) lj_err_msg(L, LJ_ERR_FFI_INVSIZE);
+    dims[i] = size = (CTSize)bytes;
+  }
+  if (ctype_isfunc(raw.info)) {
+    CType *fn;
+    id = lj_ctype_new_l(L, cts, &fn);
+    ctype_size_rel(fn, raw.size);
+    ctype_sib_rel(fn, raw.sib);
+    ctype_info_rel(fn, raw.info);
+    la_store32_rel(&fn->internstate, CTINTERN_PUBLIC);
+  }
+  while (nptr--)
+    id = lj_ctype_intern_l(L, cts, CTINFO(CT_PTR, CTALIGN_PTR|pqual[nptr]|id),
+                           CTSIZE_PTR);
+  for (i = 0; i < narr; i++)
+    id = lj_ctype_intern_l(L, cts, CTINFO(CT_ARRAY, aflags|id), dims[i]);
+  *idp = id;
+  return 1;
 }
 
 static int ffi_direct_layout_base_info(lua_State *L, CTState *cts, GCstr *s,

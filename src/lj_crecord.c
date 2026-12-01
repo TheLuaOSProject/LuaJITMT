@@ -500,7 +500,12 @@ static int crec_direct_ctype_base_unqualified(jit_State *J, CTState *cts,
     if (ok > 0) {
       info = ctype_info_acq(&ct);
       if (ctype_istypedef(info)) {
+	CTSize size;
 	*idp = ctype_cid(info);
+	if (crec_direct_ctype_info(J, cts, *idp, &info, &size, NULL, NULL) <= 0)
+	  return 0;
+	if (ctype_isfunc(info))
+	  lj_trace_err(J, LJ_TRERR_BADTYPE);  /* Each use requires a fresh ID. */
 	return 1;
       }
     }

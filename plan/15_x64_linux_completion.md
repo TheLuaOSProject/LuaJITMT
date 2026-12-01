@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-12-01
 
+- Repeated `ffi.typeof` calls on a function typedef and on pointers derived from it now produce the distinct type identities stock returns. A named pointer typedef keeps its identity. The direct declaration reader validates array dimensions before allocating the new signature, and the recorder no longer folds a fresh function type into a constant. Callback invocation, `ffi.istype` and a hot cast loop exercise the distinction. The results matched pinned stock on all five builds, and the four full shared gates passed.
+
 - The `9c4112bdd` UBSan interpreter exited with a pending finalizer for worker 1 after 449 seconds. The previous batch's receipt still had zero calls after 20 seconds of explicit collections. The run used three Lua workers, zero pool workers and a separate Lua worker continuously requesting full collection. Reproduce with CPUs 24–27, `LJ_MT_SOAK_SECONDS=3600 LJ_MT_SOAK_GC=continuous` and `src/luajit -joff tests/stress/kitchen.lua 1 3 0 3163`. The process emitted a Lua assertion with no UBSan diagnostic. This result keeps finalizer progress open for release.
 
 - The x64 feature switches again build with warnings treated as errors. The JIT-disabled build compiles out the exclusive closure-construction helpers. The FFI-disabled build omits cdata finalization and the FFI call snapshot emitter and retains the constant folder's default case. GCC and Clang each passed the registered default and no-JIT matrix (509 and 387 stock cases). With FFI disabled, both compilers passed 409 JIT and 304 interpreter cases.
