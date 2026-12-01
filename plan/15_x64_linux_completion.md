@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-12-01
 
+- Stopping the profiler could clear a worker's profile bit while the VM was already entering the profile dispatch function. The worker then redispatched the same bytecode through the obsolete function indefinitely, and the host waited for the worker to acknowledge the stop. The worker now restores its own dispatch table, including any active recorder, before retrying the instruction. A regression stops the real timer at that boundary and checks the worker's Lua result. It failed before the change on GCC and Clang. The timer transition and repeated replacement fixtures each passed 160 processes across five builds, and the four full shared gates passed.
+
 - Automatic collection repeatedly traversed the whole ownership list while workers allocated after the SWEEP snapshot. One sweep inspected 4.36 million entries and restarted 145 times. At the end of the list, the collector now classifies the detached publications during the existing validation walk. It preserves table array and hash storage for proven new small allocations and restarts for old, huge, unclassified or repaired entries. Seven boundary cases passed 32 times per build across GCC, checked Clang, ASan, UBSan and TSan. Both compilers passed the registered pending-root suite. Worker retirement under sustained allocation still exceeds the five-second bound in some runs.
 
 ### Integrated correctness checks on 2026-11-30

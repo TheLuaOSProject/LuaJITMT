@@ -13,11 +13,33 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "luajit.h"
+#include "lj_bc.h"
+#include "lj_tg.h"
+#include "lj_vm.h"
 
 enum Transition { START = 1, STOP };
 enum Operation { TRY_START, TRY_STOP, CLOSE };
 static atomic_int armed, paused, release_timer;
 static atomic_int disarming;
+static atomic_int at_profile_instruction;
+static _Thread_local int stop_at_profile_instruction;
+
+int LJ_FASTCALL __real_lj_profile_interpreter(lua_State *L);
+int LJ_FASTCALL __wrap_lj_profile_interpreter(lua_State *L)
+{
+  TGState *tg;
+  int status;
+  if (!stop_at_profile_instruction)
+    return __real_lj_profile_interpreter(L);
+  stop_at_profile_instruction = 0;
+  tg = L2TG(L);
+  assert(lj_tg_hookmask_load(tg) & HOOK_PROFILE);
+  atomic_store(&at_profile_instruction, 1);
+  while (lj_tg_hookmask_load(tg) & HOOK_PROFILE) sched_yield();
+  status = __real_lj_profile_interpreter(L);
+  assert(tg->dispatch[BC_MOV] != lj_vm_profhook);
+  return status;
+}
 
 int __real_setitimer(int which, const struct itimerval *value,
 		     struct itimerval *oldvalue);
@@ -127,6 +149,37 @@ static int wait_for_disarm(lua_State *L)
   return 0;
 }
 
+static int sample_and_wait(lua_State *L)
+{
+  stop_at_profile_instruction = 1;
+  return poke(L);
+}
+
+static int wait_for_instruction(lua_State *L)
+{
+  (void)L;
+  while (!atomic_load(&at_profile_instruction)) sched_yield();
+  return 0;
+}
+
+static void stop_at_dispatch(void)
+{
+  lua_State *L = new_vm();
+  int samples = 0;
+  lua_register(L, "sample_and_wait", sample_and_wait);
+  lua_register(L, "wait_for_instruction", wait_for_instruction);
+  luaJIT_profile_start(L, "i1000000", sample, &samples);
+  assert(luaL_dostring(L,
+    "local th = require('threading')\n"
+    "local w = assert(th.spawn(function()\n"
+    "  sample_and_wait(); local s = 0; for j=1,20 do s=s+j end; return s\n"
+    "end))\n"
+    "wait_for_instruction(); require('jit.profile').stop()\n"
+    "local ok, sum = w:join(10); assert(ok and sum == 210)") == 0);
+  assert(samples == 0);
+  lua_close(L);
+}
+
 static void callback_stop(const char *mode)
 {
   lua_State *L = new_vm();
@@ -163,7 +216,9 @@ int main(int argc, char **argv)
   ignore.sa_handler = SIG_IGN;
   sigemptyset(&ignore.sa_mask);
   assert(sigaction(SIGPROF, &ignore, &prior) == 0);
-  if (argc == 2 && strcmp(argv[1], "all") != 0) {
+  if (argc == 2 && strcmp(argv[1], "dispatch") == 0) {
+    stop_at_dispatch();
+  } else if (argc == 2 && strcmp(argv[1], "all") != 0) {
     callback_stop(argv[1]);
   } else if (argc == 3) {
     run((enum Transition)atoi(argv[1]), (enum Operation)atoi(argv[2]));
@@ -174,6 +229,7 @@ int main(int argc, char **argv)
     callback_stop("stop");
     callback_stop("restart");
     callback_stop("error");
+    stop_at_dispatch();
   }
   assert(sigaction(SIGPROF, &prior, NULL) == 0);
   puts("t-profile-independent-progress OK");

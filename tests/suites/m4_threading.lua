@@ -360,7 +360,8 @@ return function(add)
           build.compile_and_run_c(t, t:tmp("lj_t-profile-independent-progress"),
             "t-profile-independent-progress.c", {
               cflags = flags, timeout = "20s",
-              libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=setitimer" }
+              libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=setitimer",
+                       "-Wl,--wrap=lj_profile_interpreter" }
             })
           build.compile_and_run_c(t, t:tmp("lj_t-profile-callback-roots"),
             "t-profile-callback-roots.c", {

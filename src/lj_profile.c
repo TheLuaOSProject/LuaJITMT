@@ -491,8 +491,14 @@ int LJ_FASTCALL lj_profile_interpreter(lua_State *L)
   int entered;
   if (tg)
     (void)lj_tg_profile_request_xchg_acqrel(tg, 0);
-  if (!profile_tg_eligible(g, tg) || !(lj_tg_hookmask_load(tg) & HOOK_PROFILE))
+  if (!profile_tg_eligible(g, tg))
     return 0;
+  if (!(lj_tg_hookmask_load(tg) & HOOK_PROFILE)) {
+    /* A peer may clear PROFILE after this TG enters the overlay. The VM
+    ** redispatches the same instruction, so restore the owner's table first. */
+    lj_dispatch_sync_tg(g, tg);
+    return 0;
+  }
   /* A profile overlay which raced a local VM-event claim is consumed without
   ** entering another user callback. Keep accumulated samples for a later
   ** timer tick; clearhook removes only PROFILE and preserves the callback's
