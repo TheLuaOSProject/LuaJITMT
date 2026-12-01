@@ -4127,7 +4127,7 @@ static void asm_stack_restore(ASMState *as, SnapShot *snap)
   asm_stack_restore_reg(as, snap, RID_BASE);
 }
 
-#if LJ_TARGET_X64
+#if LJ_HASJIT_FFI_CALLXS
 /* Emit a complete XSAVE stack materialization followed by owner-private TG
 ** staging. Code emission runs backwards, so the apparent order below becomes
 ** at runtime: full stack restore, root BASE, current-frame offset, extent.

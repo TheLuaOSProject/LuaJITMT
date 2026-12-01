@@ -1391,9 +1391,11 @@ static int lj_gc2_finreg_cdata_preclaim_take(lua_State *L, global_State *g,
 					     GCobj *o, TValue *fin);
 static int gc2_call_finalizer(global_State *g, lua_State *L,
 			      cTValue *mo, GCobj *o, GC2MarkScope *scope);
+#if LJ_HASFFI
 static int lj_gc2_finreg_cdata_dispatch(lua_State *L, global_State *g,
 					GCobj *o, cTValue *fin, uint64_t id,
 					GC2MarkScope *scope);
+#endif
 static int lj_gc2_finreg_udata_dispatch(lua_State *L, global_State *g,
 					GCobj *o, cTValue *fin,
 					GC2MarkScope *scope);
@@ -1652,6 +1654,7 @@ static int gc2_worker_claim_count_busy(global_State *g)
   return 0;
 }
 
+#if LJ_HASFFI
 static int gc2_small_cdata_span_exact(GCArena *a, uint32_t start,
 				       GCcdata *cd, GCSize size)
 {
@@ -1675,6 +1678,7 @@ static int gc2_small_cdata_span_exact(GCArena *a, uint32_t start,
   ** loads; neither plane in the next cell describes this object's extent. */
   return 1;
 }
+#endif
 
 static void gc2_worker_release(global_State *g)
 {
@@ -12178,6 +12182,7 @@ static void gc2_weak_reset(global_State *g)
   gc2_weak_clear_cursor_store_rlx(g, 0);
 }
 
+#if LJ_HASFFI
 static void gc2_finclaim_publish(lua_State *L, global_State *g, MSize idx,
 				 GCobj *o, cTValue *fin)
 {
@@ -12205,6 +12210,7 @@ static void gc2_finclaim_clear(lua_State *L, global_State *g, MSize idx)
   setnilV(&nilv);
   copyTVrel(L, &finv[idx], &nilv);
 }
+#endif
 
 static void gc2_finclaim_copy_slot(lua_State *L, GCRef *newobj, TValue *newfin,
 				   MSize dst, GCRef *oldobj,
@@ -13887,11 +13893,11 @@ static void gc2_finreg_queue_mark(global_State *g, GCobj *o)
     (void)lj_gc2_preserve_sweep_root(g, o);
 }
 
+#if LJ_HASFFI
 static void gc2_finreg_cdata_finalizer_enqueue_admitted(global_State *g,
 							 GCobj *o,
 							 cTValue *fin)
 {
-#if LJ_HASFFI
   /* The FINREG walker retains this exact cdata incarnation through slot
   ** consumption and queue publication. Do not re-enter observational
   ** admission after unlinking the root: a transient rescue/huge-reader miss
@@ -13900,10 +13906,8 @@ static void gc2_finreg_cdata_finalizer_enqueue_admitted(global_State *g,
   gc2_finreg_queue_mark(g, o);
   gc2_finreg_cdata_queued_add(g, 1);
   lj_gc2_finalizer_enqueue_fin(g, o, fin);
-#else
-  UNUSED(g); UNUSED(o); UNUSED(fin);
-#endif
 }
+#endif
 
 static void lj_gc2_finreg_cdata_finalizer_enqueue(global_State *g, GCobj *o,
 						  cTValue *fin)
@@ -14364,11 +14368,11 @@ static int gc2_finreg_dispatch_requeue(global_State *g, GCobj *o)
   return link;
 }
 
+#if LJ_HASFFI
 static int lj_gc2_finreg_cdata_dispatch(lua_State *L, global_State *g,
 					GCobj *o, cTValue *fin, uint64_t id,
 					GC2MarkScope *scope)
 {
-#if LJ_HASFFI
   UNUSED(fin);  /* The queue carries an additional root for its snapshot. */
   if (!id || !L || !gc2_finreg_cdata_obj_valid(g, o))
     return 0;
@@ -14404,11 +14408,8 @@ static int lj_gc2_finreg_cdata_dispatch(lua_State *L, global_State *g,
     tv_rawstore(&tmp, old.lo);
     return gc2_call_finalizer(g, L, &tmp, o, scope) ? 1 : -1;
   }
-#else
-  UNUSED(L); UNUSED(g); UNUSED(o); UNUSED(fin); UNUSED(id); UNUSED(scope);
-  return 0;
-#endif
 }
+#endif
 
 static int gc2_finreg_udata_set_admitted(global_State *g, GCobj *o,
 					  int enabled)

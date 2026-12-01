@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-12-01
 
+- The x64 feature switches again build with warnings treated as errors. The JIT-disabled build compiles out the exclusive closure-construction helpers. The FFI-disabled build omits cdata finalization and the FFI call snapshot emitter and retains the constant folder's default case. GCC and Clang each passed the registered default and no-JIT matrix (509 and 387 stock cases). With FFI disabled, both compilers passed 409 JIT and 304 interpreter cases.
+
 - A paused `ffi.cdef` allows another worker to construct qualified multidimensional arrays, aligned typedefs and variable-length arrays from committed types. The reader rebuilds the qualifiers from committed element and attribute records. A public regression checks read-only elements and exact type identity through both commit and rollback. The old reader blocked until the paused worker resumed. Across five builds, both JIT modes matched pinned stock for 5,152 nested declarations in addition to the 1,152 original layout cases. All four full shared gates passed.
 
 - A nested C-to-Lua frame could consume a thread-group retirement notification before the outer allocation frame was eligible to unlink the group. The outer frame now retries outstanding retirement debt on an allocation checkpoint while the collector is idle. A regression checks that the nested frame retains the group and that the restored frame advances the unlink epoch without another completed collection. It passed 40 processes across five builds and the registered GCC and Clang suite. The longer worker-retention workload still measures time through physical withdrawal and reader acknowledgement.

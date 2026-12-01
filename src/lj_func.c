@@ -785,6 +785,7 @@ static LJ_AINLINE void func_pubuv_payload(lua_State *L, GCupval *uv)
     lj_gc_pubobjtv(L, uv, &uv->tv);
 }
 
+#if LJ_HASJIT
 static LJ_AINLINE int func_bump_child_marked(global_State *g, GCobj *child)
 {
   GCArena *a;
@@ -840,6 +841,7 @@ static LJ_AINLINE void func_pubfreshobjobj_(lua_State *L, TGState *tg,
 
 #define func_pubfreshobjobj(L, tg, p, o) \
   func_pubfreshobjobj_((L), (tg), obj2gco(p), obj2gco(o))
+#endif
 
 static LJ_AINLINE void func_fnew_preserve_operand(lua_State *L, GCobj *o)
 {
@@ -1077,6 +1079,7 @@ static void func_proto_clcount_inc_mt(GCproto *pt)
   }
 }
 
+#if LJ_HASJIT
 /* Bump constructors are admitted only while this TG is the sole allocator and
 ** no attached mutator/worker can update the prototype counter concurrently.
 ** Match the generated x64 fast path's byte load/store under that same gate. */
@@ -1088,6 +1091,7 @@ static LJ_AINLINE void func_proto_clcount_inc_exclusive(global_State *g,
   la_store8_rlx(&pt->flags,
 		func_proto_clcount_next(la_load8_rlx(&pt->flags)));
 }
+#endif
 
 static GCfunc *func_newC_at_anchor(lua_State *L, MSize nelems, GCtab *env,
 				   TValue *anchor, uint32_t idx)
