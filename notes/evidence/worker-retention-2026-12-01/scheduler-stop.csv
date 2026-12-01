@@ -1,0 +1,9 @@
+configuration,workers,exit_status,join_ms
+fixed,1,0,0.283
+fixed,2,0,0.548
+fixed,1,0,0.306
+fixed,2,0,0.334
+no-stop-wake,1,0,1195.555
+no-stop-wake,2,0,1195.504
+no-stop-wake,1,0,1195.284
+no-stop-wake,2,0,1196.293

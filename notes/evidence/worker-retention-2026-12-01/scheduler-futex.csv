@@ -1,0 +1,13 @@
+configuration,affinity,pool,issuing_thread,tid,yields,futex_wait,futex_wait_success,futex_wake,threads_woken,worker_word_wait,worker_word_wait_success,worker_word_wake,worker_threads_woken
+baseline,30-31,0,main,691013,0,9,9,95658,19,0,0,0,0
+baseline,30-31,0,lua-peer,691017,4,20,19,23041,9,0,0,0,0
+baseline,30-31,2,main,691444,29,19,19,1117896,280898,0,0,1039269,280849
+baseline,30-31,2,lua-peer,691447,130,62,49,109994,43572,0,0,92819,43553
+baseline,30-31,2,gc-worker-1,691445,0,159279,156058,64766,2960,159279,156058,54750,2960
+baseline,30-31,2,gc-worker-2,691446,0,176401,173180,61563,1878,176401,173180,51786,1878
+stop-word-backoff,30-31,0,main,702157,0,12,12,47802,26,0,0,0,0
+stop-word-backoff,30-31,0,lua-peer,702158,7,27,26,27000,12,0,0,0,0
+stop-word-backoff,30-31,2,main,702306,4,17,16,806636,2124,0,0,746107,2094
+stop-word-backoff,30-31,2,lua-peer,702309,116,33,32,68147,1832,0,0,55516,1816
+stop-word-backoff,30-31,2,gc-worker-1,702307,0,3053,1969,18973,206,2058,1969,15057,204
+stop-word-backoff,30-31,2,gc-worker-2,702308,0,3371,2273,18672,129,2373,2273,15161,129

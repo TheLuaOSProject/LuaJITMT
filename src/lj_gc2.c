@@ -2745,6 +2745,7 @@ static int gc2_worker_stop_locked_l(global_State *g, lua_State *L,
     return gc2_worker_release_tg_slots(g);
   }
   gc2_worker_stop_rel(g, 1);
+  la_futex_wake(&g->gc2.worker_stop, LJ_GC2_WORKER_MAX);
   lj_gc2_worker_wake_all(g);
   self = NULL;
   if (L) {
@@ -2851,36 +2852,28 @@ static void gc2_worker_deferred_backoff(global_State *g)
   uint64_t now = lj_thr_now_ns();
   uint64_t deadline;
   gc2_worker_parks_add(g, 1);
+  /* Only a stop request or this deadline ends the minimum backoff. Wait on
+  ** the stop word so ordinary publications leave a deferred worker asleep.
+  ** Shutdown changes that word before waking both kinds of parked worker. */
   if (LJ_UNLIKELY(now == 0 ||
-		  now > ~(uint64_t)0 - GC2_DEFERRED_BACKOFF_NS)) {
-    /* A failed/overflowed monotonic clock must not turn retry backoff into an
-    ** unbounded loop. One timed wait still prevents immediate hot spinning. */
-    uint32_t wake = gc2_worker_wake_acq(g);
-    if (gc2_worker_stop_acq(g) == 0)
-      gc2_worker_wake_futex_wait(g, wake, GC2_DEFERRED_BACKOFF_NS);
+                  now > ~(uint64_t)0 - GC2_DEFERRED_BACKOFF_NS)) {
+    la_futex_wait(&g->gc2.worker_stop, 0, GC2_DEFERRED_BACKOFF_NS);
     return;
   }
   deadline = now + GC2_DEFERRED_BACKOFF_NS;
   while (gc2_worker_stop_acq(g) == 0) {
     uint64_t left;
-    uint32_t wake;
     now = lj_thr_now_ns();
     if (LJ_UNLIKELY(now == 0)) {
-      wake = gc2_worker_wake_acq(g);
-      gc2_worker_wake_futex_wait(g, wake, GC2_DEFERRED_BACKOFF_NS);
+      la_futex_wait(&g->gc2.worker_stop, 0, GC2_DEFERRED_BACKOFF_NS);
       break;
     }
     if (now >= deadline)
       break;
     left = deadline - now;
-    wake = gc2_worker_wake_acq(g);
-    /* All wake-sequence changes interrupt the individual futex wait, but are
-    ** deliberately reabsorbed until this minimum deadline. This prevents two
-    ** workers from ping-ponging the same durable locator. Only stop or the
-    ** deadline ends the outer backoff loop. */
-    gc2_worker_wake_futex_wait(
-      g, wake, (int)(left > GC2_DEFERRED_BACKOFF_NS ?
-		      GC2_DEFERRED_BACKOFF_NS : left));
+    la_futex_wait(&g->gc2.worker_stop, 0,
+                  (int)(left > GC2_DEFERRED_BACKOFF_NS ?
+                        GC2_DEFERRED_BACKOFF_NS : left));
   }
 }
 
