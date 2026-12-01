@@ -16,7 +16,7 @@
 #include "lj_thr.h"
 
 static atomic_int enabled, target, parked, resume_peer, timed_out;
-static atomic_int setup_native, allow_native, became_native;
+static atomic_int allow_native, became_native;
 static int late_native;
 static uint64_t epoch0;
 
@@ -28,21 +28,11 @@ static void pause_briefly(void)
 
 static int peer_poll(lua_State *L)
 {
-  LJNativeFrame setup;
-  if (!lj_str_qcount_acq(G(L))) {
-    lua_pushboolean(L, atomic_load(&resume_peer));
-    return 1;
-  }
-  /* Let a real cohort form at a VM boundary, then keep the worker in C
-  ** until the explicit step sees it at IDLE. This closes the race with
-  ** automatic collection retiring every candidate between two steps. */
-  lj_native_enter_l(L, &setup);
-  atomic_store(&setup_native, 1);
-  while (!atomic_load(&target) && !atomic_load(&resume_peer))
-    pause_briefly();
-  (void)lj_native_leave_l(L, &setup);
+  /* Keep reaching VM checkpoints until the initiator has a real IDLE
+  ** step with a live quarantine. Parking after an earlier cohort appeared
+  ** can leave only a stale root epoch after that cohort commits. */
   if (!atomic_load(&target)) {
-    lua_pushboolean(L, 1);
+    lua_pushboolean(L, atomic_load(&resume_peer));
     return 1;
   }
   assert(lj_tg_in_native_acq(L2TG(L)) == 0);
@@ -65,7 +55,7 @@ static int peer_poll(lua_State *L)
 int __real_lj_str_gc2_reclaim_checkpoint(global_State *, uint32_t);
 int __wrap_lj_str_gc2_reclaim_checkpoint(global_State *g, uint32_t limit)
 {
-  if (atomic_load(&enabled) && atomic_load(&setup_native) &&
+  if (G2TG(g) == g->main_tg && atomic_load(&enabled) &&
       !atomic_load(&target) && gc2_phase_acq(g) == LJ_GC2_IDLE &&
       !gc2_cycle_leader_acq(g) &&
       lj_str_body_retired_head_acq(g) && lj_str_qcount_acq(g) &&

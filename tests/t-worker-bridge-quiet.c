@@ -83,6 +83,11 @@ int main(int argc, char **argv)
     lua_pushinteger(L, i);
     lua_rawseti(L, -2, 1);
     lua_rawseti(L, 1, (int)((i - 1) % 32 + 1));
+    /* Put a multi-batch prefix on the ownership spine before the paused
+    ** worker starts pruning. Leave the final table pending so its certified
+    ** new-generation flush still exercises completion at EOF. */
+    if (i == 1023)
+      assert(lj_gc_flush_root_pending(g) != 0);
   }
   lj_native_enter(tg);
   cursor = gc2_sweep_root_cursor_acq(g);
