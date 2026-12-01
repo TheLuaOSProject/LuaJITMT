@@ -1013,10 +1013,12 @@ void lj_safepoint_vm_checkpoint(lua_State *L, int trace_exit)
   pending = la_load32_acq(&tg->vm_checkpoint_pending);
   reap = (pending & LJ_VM_TG_REAP) ?
     lj_tg_checkpoint_take(tg, LJ_VM_TG_REAP) : 0;
-  /* A read lease can briefly defeat withdrawal after the last grace ack.
-  ** Retry queued bodies on the next allocation checkpoint already due. */
+  /* A nested frame may consume the first wake before a detached TG can be
+  ** unlinked. A read lease can also defer withdrawal after the last grace
+  ** acknowledgement. Retry either durable debt on an IDLE allocation turn. */
   if ((reap || ((pending & LJ_STR_AUTO_ALLOC) && tg == g->main_tg &&
-	       G2TG(g) == tg && tg->dead_tg_head)) &&
+	       G2TG(g) == tg && gc2_phase_acq(g) == LJ_GC2_IDLE &&
+	       (tg->dead_tg_head || la_load32_acq(&tg->dead_tg_debt)))) &&
       lj_gc_auto_running(g) && curr_funcisL(L))
     lj_safepoint_reap_checkpoint(L);
   if (pending & LJ_STR_AUTO_MASK) {

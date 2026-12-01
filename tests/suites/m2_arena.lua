@@ -16,6 +16,7 @@ local M2_ORDER = {
   "m2_arena_plain_late",
   "m2_arena_plain_progress",
   "m2_arena_plain_shrink",
+  "m2_arena_worker_reap_retry",
   "m2_arena_worker_storage",
   "m2_arena_hugetab",
   "m2_arena_huge_tail",
@@ -121,6 +122,19 @@ return function(add)
                               "t-arena-directory-oom.c", {
         timeout = "30s",
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_arena_hugetab_init" }
+      })
+    end
+  })
+
+  register({
+    name = "m2_arena_worker_reap_retry",
+    description = "restored Lua allocation retries detached worker reclamation",
+    run = function(t)
+      if jit.os ~= "Linux" or jit.arch ~= "x64" then return end
+      build_and_run_c(t, t:tmp("lj_t_tg_reap_alloc_retry"),
+                      "t-tg-reap-alloc-retry.c", {
+        timeout = "30s",
+        libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_safepoint_vm_checkpoint" }
       })
     end
   })
