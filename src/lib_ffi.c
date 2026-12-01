@@ -1713,6 +1713,11 @@ static int ffi_typeinfo_snapshot_wait(lua_State *L, CTState *cts,
     int ok = ffi_typeinfo_snapshot_read(cts, id, out);
     if (ok >= 0)
       return ok;
+    /* Independent structural types and function signatures stay public
+    ** across an unrelated parser's rollback. */
+    if (id < ctype_top_acq(cts) &&
+        la_load32_acq(&ctype_get(cts, id)->internstate) == CTINTERN_PUBLIC)
+      return lj_ctype_read(L, cts, id, out);
     ffi_ctype_wait_or_record_ctbusy(L, cts);
   }
 }

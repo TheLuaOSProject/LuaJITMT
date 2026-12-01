@@ -33,6 +33,8 @@ The bytecode reader already converts supported imported local captures to cells,
 
 ### Integrated correctness checks on 2026-12-01
 
+- While another thread held a declaration open, `ffi.typeinfo` still waited before describing a freshly published function signature. It now recognizes independently published type IDs and reads the committed record. The earlier implementation timed out in the paused-parser fixture. All five builds passed eight repetitions each, including both commit and rollback, plus the existing typeinfo and layout fixtures.
+
 - Repeated `ffi.typeof` calls on a function typedef and on pointers derived from it now produce the distinct type identities stock returns. A named pointer typedef keeps its identity. The direct declaration reader validates array dimensions before allocating the new signature, and the recorder no longer folds a fresh function type into a constant. Callback invocation, `ffi.istype` and a hot cast loop exercise the distinction. The results matched pinned stock on all five builds, and the four full shared gates passed.
 
 - The `9c4112bdd` UBSan interpreter exited with a pending finalizer for worker 1 after 449 seconds. The previous batch's receipt still had zero calls after 20 seconds of explicit collections. The run used three Lua workers, zero pool workers and a separate Lua worker continuously requesting full collection. Reproduce with CPUs 24–27, `LJ_MT_SOAK_SECONDS=3600 LJ_MT_SOAK_GC=continuous` and `src/luajit -joff tests/stress/kitchen.lua 1 3 0 3163`. The process emitted a Lua assertion with no UBSan diagnostic. This result keeps finalizer progress open for release.
