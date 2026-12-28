@@ -600,29 +600,6 @@ local function exercise_metatable_resize()
 	 "metatable __index probe changed after resize")
 end
 
--- The controller owns the universe-wide callback until every worker joins.
-local function watch_worker_jit_exits(workers)
-  local seen = {}
-  for i = 1, #workers do seen[workers[i]:id()] = false end
-  local function onexit()
-    local id = th.current():id()
-    if seen[id] ~= nil then seen[id] = true end
-  end
-  local function finish()
-    jit.attach(onexit)
-    local exits = 0
-    for _, hit in pairs(seen) do
-      if hit then exits = exits + 1 end
-    end
-    return exits
-  end
-  jit.off(onexit, true)
-  jit.off(finish, true)
-  jit.attach(onexit, "texit")
-  return finish
-end
-jit.off(watch_worker_jit_exits, true)
-
 local function jit_store_loop(tbl, key, n)
   for i = 1, n do
     tbl[key] = i
@@ -632,27 +609,27 @@ end
 
 local store_probe_reps = 256
 
-local function watch_store_loop(tbl, worker, seen)
+-- The controller owns the universe-wide callback until all workers join.
+-- Only count exits from the selected worker's actual read or store loop.
+local function watch_worker_loop(worker, seen, loop, op, native_op, completed)
   local util, names = require("jit.util"), require("jit.vmdef").bcnames
   local bit = require("bit")
   local id, loop_pc = worker:id()
-  for pc = 1, util.funcinfo(jit_store_loop).bytecodes - 1 do
-    local op = bit.band(util.funcbc(jit_store_loop, pc), 255) * 6
-    if names:sub(op+1, op+6) == "FORL  " then
+  for pc = 1, util.funcinfo(loop).bytecodes - 1 do
+    local offset = bit.band(util.funcbc(loop, pc), 255) * 6
+    if names:sub(offset+1, offset+6) == op then
       loop_pc = pc
       break
     end
   end
-  assert(loop_pc, "missing bytecode for worker store loop")
+  assert(loop_pc, "missing worker loop bytecode " .. op)
 
   local function onexit(trace)
     if seen.active ~= false or th.current():id() ~= id then return end
-    local ins = util.funcbc(jit_store_loop, loop_pc)
-    local op = bit.band(ins, 255) * 6
-    -- The probe starts with a different value. Seeing its final store
-    -- during this loop's native exit also rules out entry-only guards.
-    if names:sub(op+1, op+6) == "JFORL " and
-       bit.rshift(ins, 16) == trace and tbl[1] == store_probe_reps then
+    local ins = util.funcbc(loop, loop_pc)
+    local offset = bit.band(ins, 255) * 6
+    if names:sub(offset+1, offset+6) == native_op and
+       bit.rshift(ins, 16) == trace and (not completed or completed()) then
       seen.active = true
     end
   end
@@ -660,13 +637,12 @@ local function watch_store_loop(tbl, worker, seen)
   jit.attach(onexit, "texit")
   return onexit
 end
-jit.off(watch_store_loop)
+jit.off(watch_worker_loop, true)
 
-local function observe_store_loop(tbl, key, seen)
+local function observe_worker_loop(seen, run, ...)
   for _ = 1, 128 do
-    tbl[key] = 0
     seen.active = false
-    jit_store_loop(tbl, key, store_probe_reps)
+    run(...)
     local observed = seen.active
     seen.active = nil
     if observed then return true end
@@ -677,20 +653,27 @@ local function observe_store_loop(tbl, key, seen)
   end
   return false
 end
-jit.off(observe_store_loop)
+jit.off(observe_worker_loop)
+
+local function store_probe(tbl, key)
+  tbl[key] = 0
+  jit_store_loop(tbl, key, store_probe_reps)
+end
+jit.off(store_probe)
 
 local function jit_store_worker(tbl, ready, start, key, n, probe, seen)
   assert(ready:send(true, 10))
   if key == 1 then
     assert(select(2, probe:recv(10)))
-    assert(ready:send(observe_store_loop(tbl, key, seen), 10))
+    assert(ready:send(observe_worker_loop(seen, store_probe, tbl, key), 10))
   end
   assert(select(2, start:recv(10)))
   jit_store_loop(tbl, key, n)
   assert(tbl[key] == n, "worker store lost across resize")
   if key == 1 then
     assert(select(2, probe:recv(10)))
-    assert(observe_store_loop(tbl, key, seen), "no native worker store after resize")
+    assert(observe_worker_loop(seen, store_probe, tbl, key),
+           "no native worker store after resize")
     jit_store_loop(tbl, key, n)
   end
   return true
@@ -708,7 +691,9 @@ local function exercise_jit_store_resize()
   end
   harness.wait_ready(ready, nworkers, 10, "jit resize")
   jit.opt.start("hotloop=1", "hotexit=1")
-  local onexit = watch_store_loop(t, workers[1], seen)
+  -- Seeing the final store during the native exit rules out entry-only guards.
+  local onexit = watch_worker_loop(workers[1], seen, jit_store_loop,
+    "FORL  ", "JFORL ", function() return t[1] == store_probe_reps end)
   assert(probe:send(true, 10))
   assert(ready:recv(10), "no native worker store before resize")
   harness.release_start(start, nworkers, 10)
@@ -729,15 +714,8 @@ local function exercise_jit_store_resize()
 end
 jit.off(exercise_jit_store_resize)
 
-local function jit_read_worker(tbl, ready, start, array_key, hash_key, want, n)
+local function jit_read_loop(tbl, array_key, hash_key, want, n)
   local assertf, typef, collect = assert, type, collectgarbage
-  local okjit, jitmod = pcall(require, "jit")
-  if okjit and jitmod.status() then
-    jitmod.opt.start("hotloop=1", "hotexit=1")
-  end
-  assertf(ready:send(true, 10) == true)
-  local _, ok = start:recv(10)
-  assertf(ok == true)
   local i = 1
   while i <= n do
     local av = tbl[array_key]
@@ -751,24 +729,40 @@ local function jit_read_worker(tbl, ready, start, array_key, hash_key, want, n)
     if i % 251 == 0 then collect("step") end
     i = i + 1
   end
+end
+
+local function jit_read_worker(tbl, ready, start, array_key, hash_key, want,
+                               n, seen)
+  assert(ready:send(true, 10))
+  assert(select(2, start:recv(10)))
+  if array_key == 1 then
+    assert(observe_worker_loop(seen, jit_read_loop, tbl, array_key, hash_key,
+                               want, n),
+           "no native exit from resize read loop")
+  else
+    jit_read_loop(tbl, array_key, hash_key, want, n)
+  end
   return true
 end
+jit.off(jit_read_worker)
 
 local function exercise_jit_read_resize()
   local t = {}
   local nreaders = writers
   local ready, start = ready_start(nreaders)
-  local workers = {}
+  local workers, seen = {}, {}
   for i = 1, nreaders do
     t[i] = i
     t["read:" .. i] = i
   end
   for i = 1, nreaders do
     workers[i] = th.spawn(jit_read_worker, t, ready, start, i,
-			  "read:" .. i, i, jit_read_reps)
+			  "read:" .. i, i, jit_read_reps, seen)
   end
   harness.wait_ready(ready, nreaders, 10, "jit read resize")
-  local finish_exits = watch_worker_jit_exits(workers)
+  jit.opt.start("hotloop=1", "hotexit=1")
+  local onexit = watch_worker_loop(workers[1], seen, jit_read_loop,
+                                   "LOOP  ", "JLOOP ")
   harness.release_start(start, nreaders, 10)
   for i = 1, reps do
     local k = 20000 + i
@@ -780,14 +774,14 @@ local function exercise_jit_read_resize()
   harness.join_each(workers, function(result)
     assert(result == true, tostring(result))
   end, 30)
-  assert(finish_exits() > 0,
-	 "no native exit observed from JIT resize read workers")
+  jit.attach(onexit)
   for i = 1, nreaders do
     assert(t[i] == i, "stable array key changed after traced resize reads")
     assert(t["read:" .. i] == i, "stable hash key changed after traced resize reads")
   end
   harness.fullgc(2)
 end
+jit.off(exercise_jit_read_resize)
 
 local function jit_iter_resize_writer(tbl, ready, start, id, n)
   assert(ready:send(true, 10) == true)
