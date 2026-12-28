@@ -50,8 +50,7 @@ LJ_FUNC TValue *lj_debug_local_slot(lua_State *L, const lj_Debug *ar, int n,
 LJ_FUNC int lj_debug_pushlocal_try(lua_State *L, TValue *slot);
 LJ_FUNC const char *lj_debug_setlocal_claimed(lua_State *L,
 					      const lj_Debug *ar, int n,
-					      cTValue *tv, TValue **pubuv,
-					      GCfunc **fnout,
+					      cTValue *tv, GCfunc **fnout,
 					      struct LJStateClaim *claim);
 LJ_FUNC void lj_debug_pushactivelines(lua_State *L, GCfunc *fn);
 #if LJ_HASPROFILE

@@ -19,6 +19,7 @@
 #include "lj_gc.h"
 #include "lj_gc2.h"
 #include "lj_frame.h"
+#include "lj_func.h"
 #include "lj_bc.h"
 #include "lj_str.h"
 #include "lj_strfmt.h"
@@ -476,22 +477,6 @@ static TValue *debug_localcell(TValue *o, GCupval **uvp)
   return o;
 }
 
-/* A promoted local may be constified through an immutable child upvalue.
-** Invalidate those traces before changing the shared cell, as setupvalue does.
-** The cell is heap-resident, so a flush callback cannot move its TValue. */
-static void debug_localcell_flush(lua_State *L, GCupval *uv, cTValue *tv,
-				  LJStateClaim *claim)
-{
-  if (lj_trace_hasany(G(L)) &&
-      tv_rawload_acq(uvval(uv)) != tv_rawload(tv)) {
-    lua_State *errL = debug_errstate(L);
-    if (lj_trace_flushall_hs(errL)) {
-      lj_state_dropclaim(claim);
-      lj_err_caller(errL, LJ_ERR_NOGCMM);
-    }
-  }
-}
-
 static GCfunc *debug_func_from_ar(lua_State *L, const lj_Debug *ar,
 				  TValue **framep, TValue **nextframep)
 {
@@ -570,23 +555,36 @@ int lj_debug_pushlocal_try(lua_State *L, TValue *slot)
 }
 
 const char *lj_debug_setlocal_claimed(lua_State *L, const lj_Debug *ar, int n,
-				      cTValue *tv, TValue **pubuv,
-				      GCfunc **fnout, LJStateClaim *claim)
+				      cTValue *tv, GCfunc **fnout,
+				      LJStateClaim *claim)
 {
   const char *name = NULL;
   TValue *o = debug_localname(L, (const lua_Debug *)ar, &name, (BCReg)n);
-  if (pubuv) *pubuv = NULL;
   if (fnout) *fnout = NULL;
   if (name) {
     GCupval *uv;
     if (fnout) *fnout = debug_func_from_ar(L, ar, NULL, NULL);
     o = debug_localcell(o, &uv);
     if (uv) {
-      debug_localcell_flush(L, uv, tv, claim);
+      if (tv_rawload_acq(o) == tv_rawload(tv))
+	return name;
+      /* As with setupvalue, a pre-sharing trace may have folded this
+      ** closed cell. Shared x64 code reloads it without a recorder claim. */
+      if (!lj_func_shared_cell_loads(G(L)) && lj_trace_hasany(G(L))) {
+	lua_State *errL = debug_errstate(L);
+	if (lj_trace_flushall_hs(errL)) {
+	  lj_state_dropclaim(claim);
+	  lj_err_caller(errL, LJ_ERR_NOGCMM);
+	}
+      }
       copyTVrel(L, o, tv);
-      if (pubuv) *pubuv = o;
+      /* A sibling can replace the payload immediately. Publish the exact
+      ** value stored while the claimed frame still retains the parent. */
+      if (tvisgcv(tv))
+	lj_gc2_barrier_tv_pair_g(G(L), obj2gco(uv), tv);
     } else {
-      copyTV(L, o, tv);
+      copyTVrel(L, o, tv);
+      lj_state_stack_pubtv(L, L, o);
     }
   }
   return name;
@@ -595,27 +593,15 @@ const char *lj_debug_setlocal_claimed(lua_State *L, const lj_Debug *ar, int n,
 LUA_API const char *lua_setlocal(lua_State *L, const lua_Debug *ar, int n)
 {
   LJStateClaim claim;
-  const char *name = NULL;
-  TValue *o;
-  int pubuv = 0;
+  const char *name;
+  TValue value;
   if (!lj_state_tryclaim(L, lj_thr_api_id(G(L)), &claim))
     lj_err_callermsg(debug_errstate(L), "thread busy");
-  o = debug_localname(L, ar, &name, (BCReg)n);
-  if (name) {
-    GCupval *uv;
-    o = debug_localcell(o, &uv);
-    if (uv) {
-      debug_localcell_flush(L, uv, L->top-1, &claim);
-      copyTVrel(L, o, L->top-1);
-      pubuv = 1;
-    } else {
-      copyTV(L, o, L->top-1);
-    }
-  }
+  copyTV(L, &value, L->top-1);
+  name = lj_debug_setlocal_claimed(L, (const lj_Debug *)ar, n, &value, NULL,
+                                   &claim);
   L->top--;
   lj_state_dropclaim(&claim);
-  if (pubuv)
-    lj_gc_pubuv(G(L), o);
   return name;
 }
 

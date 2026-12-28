@@ -12,6 +12,14 @@
 LJ_FUNC void LJ_FASTCALL lj_func_freeproto(global_State *g, GCproto *pt);
 
 /* Upvalues. */
+/* The first shared admission retires code that could have constified a
+** captured value. Subsequent shared traces resolve closed cells at run time
+** on these targets. C upvalues and open aliases have no such guarantee. */
+static LJ_AINLINE int lj_func_shared_cell_loads(global_State *g)
+{
+  return LJ_HAS_X64_MT_JIT_HELPERS && mt_active_acq(g);
+}
+
 struct LJGC2Lease;
 LJ_FUNC int lj_func_uv_lease_try(global_State *g, GCobj *obj,
                                  struct LJGC2Lease *lease);

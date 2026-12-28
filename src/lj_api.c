@@ -3185,11 +3185,8 @@ static int api_accessupvalue_try(lua_State *L, int idx, uint32_t n,
       !lj_str_tv_rescue_held(&value))
     goto leave;
   write = store && (!lua || tv_rawload_acq(slot) != tv_rawload(&value));
-  /* First attachment retires old code before publishing mt_active. Shared
-  ** x64 traces read a closed Lua cell again at each UGET or captured CGET.
-  ** C upvalues and open stack aliases still require invalidation. */
   if (write && !flushed &&
-      !(LJ_HAS_X64_MT_JIT_HELPERS && lua && !open && mt_active_acq(G(L)))) {
+      !(lua && !open && lj_func_shared_cell_loads(G(L)))) {
     status = API_UV_FLUSH;
     goto leave;
   }
@@ -3390,7 +3387,7 @@ static int api_upvaluejoin_try(lua_State *L, int idx1, uint32_t n1,
   cell = func_uvptr_acq(&from->l, n2);
   old = func_uvptr_acq(&to->l, n1);
   if (old != cell) {
-    if (!flushed && !(LJ_HAS_X64_MT_JIT_HELPERS && mt_active_acq(G(L)))) {
+    if (!flushed && !lj_func_shared_cell_loads(G(L))) {
       status = API_UV_FLUSH;
       goto leave;
     }

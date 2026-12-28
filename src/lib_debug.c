@@ -263,7 +263,6 @@ LJLIB_CF(debug_setlocal)
   lj_Debug ar;
   TValue tvcopy;
   TValue *tv;
-  TValue *pubuv = NULL;
   GCfunc *fnroot = NULL;
   const char *name;
   int level = lj_lib_checkint(L, arg+1);
@@ -276,13 +275,11 @@ LJLIB_CF(debug_setlocal)
     lj_state_dropclaim(&claim);
     lj_err_arg(L, arg+1, LJ_ERR_LVLRNG);
   }
-  name = lj_debug_setlocal_claimed(L1, &ar, slot, &tvcopy, &pubuv, &fnroot,
+  name = lj_debug_setlocal_claimed(L1, &ar, slot, &tvcopy, &fnroot,
 				 &claim);
   if (name && fnroot)
     debug_pushfunc_root(L, fnroot);
   lj_state_dropclaim(&claim);
-  if (pubuv)
-    lj_gc_pubuv(G(L1), pubuv);
   lua_pushstring(L, name);
   if (name && fnroot)
     lua_remove(L, -2);

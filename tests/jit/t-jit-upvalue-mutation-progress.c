@@ -102,6 +102,8 @@ static void check_native(lua_State *L, TraceNo tr, int step)
 int main(void)
 {
   lua_State *L = ljt_lua_newstate_openlibs();
+  lua_State *co;
+  lua_Debug ar = {0};
   const char *name;
   GCproto *pt;
   TraceNo tr;
@@ -109,6 +111,7 @@ int main(void)
   alarm(15);
   lua_gc(L, LUA_GCSTOP, 0);
   ljt_lua_dostring(L,
+    "local co = coroutine.create(function()\n"
     "local value = 3\n"
     "local function sum(n)\n"
     "  local total = 0\n"
@@ -122,11 +125,19 @@ int main(void)
     "  for i=1,n do last = value end\n"
     "  return last\n"
     "end\n"
+    "coroutine.yield(sum, record)\n"
+    "return value\n"
+    "end)\n"
+    "local ok, sum, record = coroutine.resume(co)\n"
+    "assert(ok)\n"
     "jit.flush(); jit.opt.start('hotloop=1', 'hotexit=1000')\n"
     "local replacement = 7\n"
-    "return sum, record, function() return replacement end");
-  pt = funcproto(funcV(L->top-3));
-  peer_pt = funcproto(funcV(L->top-2));
+    "return sum, record, function() return replacement end, co");
+  pt = funcproto(funcV(L->top-4));
+  peer_pt = funcproto(funcV(L->top-3));
+  co = lua_tothread(L, 4);
+  assert(co != NULL && lua_getstack(co, 1, &ar));
+  assert(luaL_loadstring(L, "assert(debug.setlocal(..., 1, 1, 9) == 'value')") == 0);
   peer = lua_newthread(L);
   lua_pushvalue(L, 2);
   lua_xmove(L, peer, 1);
@@ -156,6 +167,18 @@ int main(void)
   assert(pthread_mutex_unlock(&mutex) == 0);
 
   assert(lua_upvalueid(L, 1, 1) == lua_upvalueid(L, 2, 1));
+  /* The recorder is indefinitely parked. Debug access to the same cell
+  ** must work from either API without invalidating a shared trace. */
+  lua_pushinteger(co, 4);
+  name = lua_setlocal(co, &ar, 1);
+  assert(name && strcmp(name, "value") == 0);
+  assert(proto_trace_acq(pt) == tr);
+  check_native(L, tr, 4);
+  lua_pushvalue(L, 5);
+  lua_pushvalue(L, 4);
+  ljt_lua_pcall(L, 1, 0, "debug.setlocal with paused recorder");
+  assert(proto_trace_acq(pt) == tr);
+  check_native(L, tr, 9);
   lua_pushnil(L);
   name = lua_setupvalue(L, 1, 1);
   assert(name && strcmp(name, "value") == 0);

@@ -89,6 +89,10 @@ caller's stack. On a failed read it drops its claim before waiting and
 resolves the level again. The C API keeps its target claimed while growing
 the result stack, locates the local by offset after growth, and restores
 the suspended state before propagating an error to the caller.
+Both local setters publish the exact stored value while the frame is
+claimed. They can change a captured local without the recorder once
+shared x64 traces reload closed cells. Earlier code may have folded
+the value and still needs invalidation.
 
 Hash insertion reserves capacity in one generation. A stopped writer can
 leave a debit or a nil-valued key there. A resize can retire the generation
