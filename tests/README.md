@@ -89,7 +89,10 @@ Keep the upstream [attribution](stock/README) with the tests.
 
 The [legacy bytecode fixtures](fixtures/) include both byte orders,
 stripped debug data, shared captures, frame layout checks and wide line
-tables. Regenerate them only when intentionally updating the fixtures.
-Use a little-endian stock compiler with FR2 support and review the diff.
+tables. Verify them with the pinned little-endian upstream compiler
+using FR2. The generator uses deterministic dumps so the compiler's hash
+seed does not affect the result.
 
-    python3 tools/ci/generate_legacy_bytecode_fixtures.py "$LUAJIT_STOCK"
+    python3 tools/ci/generate_legacy_bytecode_fixtures.py --check "$LUAJIT_STOCK"
+
+Omit `--check` to regenerate the fixtures and review the changes.
