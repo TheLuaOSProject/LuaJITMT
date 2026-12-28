@@ -14427,10 +14427,11 @@ static int trace_slot_read_lease(jit_State *J, TraceVec *tv, TraceNo tr,
   return 1;
 }
 
-/* Distinguish an empty or retired slot from an inconclusive admission.
-** A mutator may act on absence only in the directory generation it checked. */
-static int trace_published_read_lease(jit_State *J, TraceNo tr,
-                                      GCtrace **out, LJGC2Lease *body)
+/* Distinguish an empty or retired reservation from an inconclusive admission.
+** A mutator may act on absence only in the directory generation it checked.
+** A body still owning its number may have more retirement work pending. */
+static int trace_number_read_lease(jit_State *J, TraceNo tr,
+                                   GCtrace **out, LJGC2Lease *body)
 {
   LJGC2Lease vector;
   TraceVec *tv;
@@ -14445,14 +14446,21 @@ static int trace_published_read_lease(jit_State *J, TraceNo tr,
     if (status > 0) lj_gc2_lease_release(body);
     status = -1;
   } else if (status > 0) {
-    if (la_load64_acq(&T->retire_epoch) != 0) {
-      lj_gc2_lease_release(body);
-      status = 0;
-    } else {
-      *out = T;
-    }
+    *out = T;
   }
   lj_gc2_lease_release(&vector);
+  return status;
+}
+
+static int trace_published_read_lease(jit_State *J, TraceNo tr,
+                                      GCtrace **out, LJGC2Lease *body)
+{
+  int status = trace_number_read_lease(J, tr, out, body);
+  if (status > 0 && la_load64_acq(&(*out)->retire_epoch) != 0) {
+    lj_gc2_lease_release(body);
+    *out = NULL;
+    return 0;
+  }
   return status;
 }
 
@@ -14980,8 +14988,24 @@ void lj_trace_setptmode(global_State *g, GCproto *pt, int mode)
 uint32_t lj_trace_flushscope(jit_State *J, TraceNo traceno)
 {
   LJTraceFlushRequest req = {NULL, traceno, 0, 0};
-  int token = lj_jit_token_acquire_wait(J);
-  if (traceno && traceno < trace_sizetrace_acq(J))
+  int token = 0;
+  if (traceno == 0 || traceno >= trace_sizetrace_acq(J))
+    return 0;
+  if (!lj_jit_token_held(J)) {
+    token = lj_jit_token_try(J);
+    if (!token) {
+      GCtrace *T;
+      LJGC2Lease body;
+      int status = trace_number_read_lease(J, traceno, &T, &body);
+      /* A vacant number can be flushed at the slot observation, even if a
+      ** stopped recorder is preparing a trace for it. An inconclusive read or
+      ** a body still owning this number requires the ordinary transaction. */
+      if (status == 0) return 0;
+      if (status > 0) lj_gc2_lease_release(&body);
+      token = lj_jit_token_acquire_wait(J);
+    }
+  }
+  if (traceno < trace_sizetrace_acq(J))
     trace_flush_selected(J, &req);
   if (token) lj_jit_token_release(J);
   return req.work;

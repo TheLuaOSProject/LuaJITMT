@@ -593,6 +593,45 @@ static void expect_gc_trace_free_defers_for_token(lua_State *L)
   /* J->freetrace may move for an unrelated older body reclaimed by the same
   ** process-wide pass; the exact target slot remaining T proves it was not
   ** released for reuse. */
+
+  /* An already retired reservation does not need a second flush. There is no
+  ** releasing thread for this callback reservation. */
+  jit_owner_test_rel(g, 0, foreign);
+  assert(luaJIT_setmode(L, (int)traceno, LUAJIT_MODE_TRACE | LUAJIT_MODE_FLUSH));
+  assert(jit_owner_word_acq(g) == jit_owner_pack(0, foreign));
+  assert(!(la_load32_acq(&g->jit_owner_wait_seq) & 1u));
+  jit_owner_test_rel(g, 0, 0);
+}
+
+static void expect_empty_number_flush_without_token(lua_State *L)
+{
+  global_State *g = G(L);
+  jit_State *J = G2J(g);
+  uint32_t owner = foreign_token_owner(L);
+  TraceNo tr;
+  uint64_t epoch;
+  const int mode = LUAJIT_MODE_TRACE | LUAJIT_MODE_FLUSH;
+
+  for (tr = 1; tr < trace_sizetrace_acq(J); tr++)
+    if (gcref_acq(*traceslot_ref_acq(J, tr)) == NULL)
+      break;
+  assert(tr < trace_sizetrace_acq(J));
+  epoch = gc2_hs_epoch_acq(g);
+  jit_owner_test_rel(g, owner, 0);
+  assert(luaJIT_setmode(L, 0, mode));
+  assert(luaJIT_setmode(L, -1, mode));
+  assert(luaJIT_setmode(L, (int)tr, mode));
+
+  /* Model an active recorder stopped after reserving a number but before
+  ** publishing its body. A numeric flush leaves that reservation alone. */
+  traceslot_pending(J, tr);
+  assert(luaJIT_setmode(L, (int)tr, mode));
+  assert((uintptr_t)gcref_acq(*traceslot_ref_acq(J, tr)) == LJ_TRACE_PENDING);
+  traceslot_clear(J, tr);
+  assert(jit_owner_word_acq(g) == jit_owner_pack(owner, 0));
+  assert(!(la_load32_acq(&g->jit_owner_wait_seq) & 1u));
+  assert(gc2_hs_epoch_acq(g) == epoch);
+  jit_owner_test_rel(g, 0, 0);
 }
 
 static void expect_flush_waits_for_token(lua_State *L, const char *code,
@@ -1249,6 +1288,7 @@ int main(void)
     "for tr = 1, 1024 do\n"
     "  if util.traceinfo(tr) then jit.flush(tr); break end\n"
     "end\n", 0);
+  expect_empty_number_flush_without_token(L);
 #if LJ_DISPATCH_TG_ONLY
   expect_enable_without_token(L);
 #endif
@@ -1258,7 +1298,11 @@ int main(void)
     "assert(not ok and tostring(err):find('VM shutdown', 1, true))\n");
   make_token_flush_trace(L);
   expect_token_wait_stopreq(L,
-    "local ok, err = pcall(jit.flush, 1)\n"
+    "local util = require('jit.util')\n"
+    "local tr = 1\n"
+    "while tr <= 1024 and not util.traceinfo(tr) do tr = tr + 1 end\n"
+    "assert(tr <= 1024)\n"
+    "local ok, err = pcall(jit.flush, tr)\n"
     "assert(not ok and tostring(err):find('VM shutdown', 1, true))\n");
 
   expect_gc_trace_free_defers_for_token(L);
