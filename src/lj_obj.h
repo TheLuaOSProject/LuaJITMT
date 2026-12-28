@@ -2710,12 +2710,6 @@ static LJ_AINLINE uint32_t mt_live_sub_acqrel(global_State *g, uint32_t n)
   return la_sub32_acqrel(&g->mt_live, n);
 }
 
-static LJ_AINLINE void mt_live_futex_wait(global_State *g, uint32_t live,
-					  int64_t timeout_ns)
-{
-  (void)la_futex_wait(&g->mt_live, live, timeout_ns);
-}
-
 static LJ_AINLINE void mt_live_futex_wake(global_State *g, int n)
 {
   la_futex_wake(&g->mt_live, n);
@@ -2740,13 +2734,6 @@ static LJ_AINLINE uint32_t mt_entering_add_acqrel(global_State *g,
 static LJ_AINLINE uint32_t mt_entering_sub_acqrel(global_State *g, uint32_t n)
 {
   return la_sub32_acqrel(&g->mt_entering, n);
-}
-
-static LJ_AINLINE void mt_entering_futex_wait(global_State *g,
-					      uint32_t entering,
-					      int64_t timeout_ns)
-{
-  (void)la_futex_wait(&g->mt_entering, entering, timeout_ns);
 }
 
 static LJ_AINLINE void mt_entering_futex_wake(global_State *g, int n)
@@ -2815,7 +2802,9 @@ static LJ_AINLINE void mt_gc_exclusive_futex_wait(global_State *g,
 
 static LJ_AINLINE void mt_gc_exclusive_futex_wake(global_State *g, int n)
 {
-  la_futex_wake(&g->mt_gc_exclusive, n);
+  /* threading_entering_begin registers before checking the gate. Every
+  ** waiter retains that reservation through the entire attach attempt. */
+  la_futex_wake_counted(&g->mt_gc_exclusive, &g->mt_entering, n);
 }
 
 static LJ_AINLINE uint32_t mt_shutdown_acq(global_State *g)
@@ -5449,11 +5438,6 @@ static LJ_AINLINE uint32_t gc2_worker_exited_acq(global_State *g)
 static LJ_AINLINE uint32_t gc2_worker_exited_add(global_State *g, uint32_t n)
 {
   return la_add32_rlx(&g->gc2.worker_exited, n);
-}
-
-static LJ_AINLINE void gc2_worker_exited_futex_wake(global_State *g, int n)
-{
-  la_futex_wake(&g->gc2.worker_exited, n);
 }
 
 LJ_GC2_COUNTER64_ACCESSORS(gc2_worker_runs, worker_runs)

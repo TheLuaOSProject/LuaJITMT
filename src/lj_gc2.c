@@ -2977,7 +2977,6 @@ static void *gc2_worker_main(void *arg)
   lj_tg_detach(g, tg);
   lj_thr_set_tg(NULL);
   (void)gc2_worker_exited_add(g, 1);
-  gc2_worker_exited_futex_wake(g, LJ_GC2_WORKER_MAX);
   return NULL;
 }
 
