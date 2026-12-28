@@ -23,6 +23,10 @@
 #include "lj_thr.h"
 #include "lj_trace.h"
 #include "lj_tg.h"
+#if LJ_HASFFI
+#include "lj_ctype.h"
+#include "lj_state.h"
+#endif
 
 /* Built by the M5 harness with LJ_TAB_TEST_HELPERS enabled. */
 
@@ -779,7 +783,24 @@ static void exercise_hash_cutover_owner(lua_State *L, int read_first)
   assert_hash_cutover_values(L);
 }
 
-static void exercise_metatable_cutover_owner(lua_State *L, const char *probe)
+#if LJ_HASFFI
+static int ffi_miscmap_for_resize(lua_State *L)
+{
+  CTState *cts = ctype_ctsG(G(L));
+  GCtab *miscmap;
+  assert(cts);
+  luaL_checkstack(L, 1, NULL);
+  miscmap = ctype_miscmap_acq(cts);
+  assert(miscmap);
+  settabV(L, L->top, miscmap);
+  lj_state_stack_pubtv(L, L, L->top);
+  L->top++;
+  return 1;
+}
+#endif
+
+static void exercise_metatable_cutover_owner(lua_State *L, const char *setup,
+					    const char *probe)
 {
   volatile int ready = 0, owner_start = 0, peer_start = 0;
   volatile int owner_done = 0, peer_done = 0, copying = 0, release = 0;
@@ -789,17 +810,11 @@ static void exercise_metatable_cutover_owner(lua_State *L, const char *probe)
   Node *oldnode;
 
   lua_settop(L, 0);
-  lua_createtable(L, 0, 4);
-  metatable = tabV(L->top - 1);
-  lua_pushliteral(L, "protected");
-  lua_setfield(L, 1, "__metatable");
-  lua_newtable(L);
-  lua_pushinteger(L, 73);
-  lua_setfield(L, -2, "answer");
-  lua_setfield(L, 1, "__index");
-  lua_newtable(L);
-  lua_pushvalue(L, 1);
-  assert(lua_setmetatable(L, 2));
+  lua_gc(L, LUA_GCSTOP, 0);
+  assert_lua_ok(L, luaL_loadstring(L, setup));
+  assert_lua_ok(L, lua_pcall(L, 0, 2, 0));
+  assert(tvistab(L->top - 2) && tvistab(L->top - 1));
+  metatable = tabV(L->top - 2);
   oldnode = lj_tab_node_acq(metatable);
   owner.L = new_child_with_table(L, 1);
   owner.ready = &ready;
@@ -836,6 +851,7 @@ static void exercise_metatable_cutover_owner(lua_State *L, const char *probe)
   resize_hook_tab = NULL;
   resize_hook_entered = NULL;
   resize_hook_release = NULL;
+  lua_gc(L, LUA_GCRESTART, 0);
 }
 
 static void exercise_hash_cutover_weak_value(lua_State *L)
@@ -1806,6 +1822,17 @@ static void exercise_owner_reserved_key(void)
 
 int main(void)
 {
+  const char *lua_metatable_setup =
+    "local mt = {__metatable = 'protected', __index = {answer = 73}}\n"
+    "return mt, setmetatable({}, mt)";
+#if LJ_HASFFI
+  const char *ffi_metatable_setup =
+    "local ffi = require('ffi')\n"
+    "local mt = {__index = {answer = 73},\n"
+    "            __add = function(self, n) return self.x + n end}\n"
+    "local ct = ffi.metatype(ffi.typeof('struct { int x; }'), mt)\n"
+    "return mt, {value = ct(73)}";
+#endif
   lua_State *L = luaL_newstate();
   int installed, mixed;
 
@@ -1819,10 +1846,22 @@ int main(void)
   exercise_resize_owner(L, 1);
   exercise_hash_cutover_owner(L, 0);
   exercise_hash_cutover_owner(L, 1);
-  exercise_metatable_cutover_owner(L,
+  exercise_metatable_cutover_owner(L, lua_metatable_setup,
     "assert(getmetatable(...) == 'protected')");
-  exercise_metatable_cutover_owner(L,
+  exercise_metatable_cutover_owner(L, lua_metatable_setup,
     "local t = ...; assert(t.answer == 73)");
+#if LJ_HASFFI
+  exercise_metatable_cutover_owner(L, ffi_metatable_setup,
+    "local t = ...; assert(t.value.answer == 73)");
+  exercise_metatable_cutover_owner(L, ffi_metatable_setup,
+    "local t = ...; assert(t.value + 2 == 75)");
+  lua_pushcfunction(L, ffi_miscmap_for_resize);
+  lua_setglobal(L, "ffi_miscmap_for_resize");
+  exercise_metatable_cutover_owner(L,
+    "local ffi = require('ffi')\n"
+    "return ffi_miscmap_for_resize(), {value = ffi.cast('int(*)(int)', nil)}",
+    "local t = ...; assert(type(t.value.free) == 'function')");
+#endif
   exercise_hash_cutover_weak_value(L);
   exercise_array_migration_owner(L, 0, 0, 0, 0);
   exercise_array_migration_owner(L, 1, 0, 0, 0);

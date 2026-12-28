@@ -980,9 +980,8 @@ static cTValue *ffi_ctype_metatv_read(lua_State *L, CTState *cts,
 			   LJ_TRERR_CTBUSY : LJ_TRERR_NYIBC);
     }
 #endif
-    /* The bounded helper has closed SMR and every lease before either wait.
-    ** cdef remains an allowed control-plane wait; structural retries stay on
-    ** the ordinary table help/yield path and can become fully helpable later. */
+    /* The lookup releases every lease before either wait. A published table
+    ** resize gets a helping attempt before mutator lookup returns RETRY. */
     lj_ctype_metaroot_release(root);
     if (status == LJ_CTYPE_METATV_CTBUSY)
       lj_ctype_parse_wait(cts, L, ctype_parse_token_acq(cts));

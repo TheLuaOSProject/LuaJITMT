@@ -1860,6 +1860,14 @@ void lj_ctype_metaroot_release(LJCTypeMetaRoot *root)
   root->active = 0;
 }
 
+typedef enum CTypeMetaLookup {
+  CTYPE_META_RECORD,
+  CTYPE_META_COMMITTED,
+  CTYPE_META_COMMITTED_HELP
+} CTypeMetaLookup;
+
+enum { CTYPE_METATV_HELPED = 2 };
+
 /* Root one ctype metamethod without waiting. CType slots and the metatable
 ** directory live until state close. Each lookup pins its hash vector and
 ** result through publication into the next root. Parser
@@ -1870,7 +1878,7 @@ void lj_ctype_metaroot_release(LJCTypeMetaRoot *root)
 ** every pointer-to-function CType uses the same miscmap -> shared metatable
 ** hop, irrespective of argument and result classes. */
 static int ctype_metatv_rooted_try(lua_State *L, CTState *cts, TValue *outroot,
-				  CTypeID id, MMS mm, int committed)
+				  CTypeID id, MMS mm, CTypeMetaLookup mode)
 {
   global_State *g;
   LJGC2Lease sourcelease = { 0 }, mtlease = { 0 }, resultlease = { 0 };
@@ -1882,7 +1890,8 @@ static int ctype_metatv_rooted_try(lua_State *L, CTState *cts, TValue *outroot,
   uint32_t seq0;
   uint64_t version;
   TValue sourcev, mtv, result, nilv;
-  GCtab *source, *mt;
+  GCtab *source, *mt, *resize = NULL;
+  int committed = mode != CTYPE_META_RECORD;
   int function_meta = 0;
   int lookup;
   int rc = LJ_CTYPE_METATV_RETRY;
@@ -1945,8 +1954,10 @@ static int ctype_metatv_rooted_try(lua_State *L, CTState *cts, TValue *outroot,
 
   if (function_meta) {
     lookup = lj_tab_getstr_leased_try(g, source, &g->strempty, &mtv, &mtlease);
-    if (lookup == LJ_TAB_GC_LOOKUP_RETRY)
+    if (lookup == LJ_TAB_GC_LOOKUP_RETRY) {
+      resize = source;
       goto retry;
+    }
     if (lookup != LJ_TAB_GC_LOOKUP_FOUND)
       goto absent;
     if (!tvistab(&mtv))
@@ -1956,8 +1967,10 @@ static int ctype_metatv_rooted_try(lua_State *L, CTState *cts, TValue *outroot,
 
   lookup = lj_tab_getstr_leased_try(g, mt, mmname_str(g, mm), &result,
                                     &resultlease);
-  if (lookup == LJ_TAB_GC_LOOKUP_RETRY)
+  if (lookup == LJ_TAB_GC_LOOKUP_RETRY) {
+    resize = mt;
     goto retry;
+  }
   if (lookup != LJ_TAB_GC_LOOKUP_FOUND)
     goto absent;
   rc = LJ_CTYPE_METATV_FOUND;
@@ -1983,7 +1996,11 @@ busy:
   goto done;
 
 retry:
+  /* The failed table lookup released its vector lease. The exact table
+  ** lease keeps the descriptor's owner address valid during helping. */
   rc = LJ_CTYPE_METATV_RETRY;
+  if (mode == CTYPE_META_COMMITTED_HELP && resize && lj_tab_resize_help(L, resize))
+    rc = CTYPE_METATV_HELPED;
 
 done:
   /* Publish only a terminal, sequence-valid result. The exact result lease
@@ -1999,13 +2016,18 @@ done:
 int lj_ctype_metatv_rooted_try(lua_State *L, CTState *cts, TValue *outroot,
 			       CTypeID id, MMS mm)
 {
-  return ctype_metatv_rooted_try(L, cts, outroot, id, mm, 0);
+  return ctype_metatv_rooted_try(L, cts, outroot, id, mm, CTYPE_META_RECORD);
 }
 
 int lj_ctype_metatv_committed_try(lua_State *L, CTState *cts, TValue *outroot,
 				 CTypeID id, MMS mm)
 {
-  return ctype_metatv_rooted_try(L, cts, outroot, id, mm, 1);
+  int rc = ctype_metatv_rooted_try(L, cts, outroot, id, mm,
+				   CTYPE_META_COMMITTED_HELP);
+  /* Re-read the CType topology and miscmap after releasing all old leases. */
+  if (rc == CTYPE_METATV_HELPED)
+    rc = ctype_metatv_rooted_try(L, cts, outroot, id, mm, CTYPE_META_COMMITTED);
+  return rc;
 }
 
 /* -- C type information -------------------------------------------------- */

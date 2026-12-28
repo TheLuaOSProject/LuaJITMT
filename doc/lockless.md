@@ -59,7 +59,7 @@ operations contend or let a stale wake authorize a new operation.
 | --- | --- | --- |
 | Buffered channels, `lj_chan.c` | A 16-byte CAS publishes or removes the value and sequence together. Either side can advance lagging cursors and finish a close. | A full or empty queue can park by API contract. An unbuffered send needs a receiver. Returning a collectable value also needs a GC lease and a rooted destination. |
 | Completed joins, `lib_threading.c` | The worker publishes one immutable tuple. Readers can finish with another joiner or a GC scanner stopped on the child stack. | Waiting for completion is explicit. One joiner reaps the native thread and removes the live root. The handle keeps results alive until collection. |
-| FFI metadata, `lj_ctype.c`, `lj_cdata.c` | Readers of committed types can use the parser's saved layout. `ffi.typeinfo` reports a provisional ID as absent. Callback blacklist insertions probe past CAS winners. A competing cdata finalizer publisher can adopt the winning registration. | A layout version change can require a retry. A registry reader can yield if GC refuses its lease. Operations that depend on declarations under construction can wait. |
+| FFI metadata, `lj_ctype.c`, `lj_cdata.c` | Readers of committed types can use the parser's saved layout. Mutators can finish a published resize of a metatype table or function-pointer miscmap. `ffi.typeinfo` reports a provisional ID as absent. Callback blacklist insertions probe past CAS winners. A competing cdata finalizer publisher can adopt the winning registration. | A layout version change can require a retry. A registry reader can yield if GC refuses its lease. Operations that depend on declarations under construction can wait. |
 | Tables, `lj_tab.c` | Atomic slot updates and helping on published resize descriptors let peers continue. Blocking metamethod lookups can finish a resize of their metatable. Read epochs protect old storage. Idle VM hits revalidate before exposing a result. | A private migration cursor or a GC store gate can delay access. A stalled reader can defer reclamation. |
 | Strings, `lj_str.c` | Interners can race to publish one canonical identity. Speculative growth can back off if readers are active. | Interning can retry a retiring generation or wait for a lease on a quarantined string during sweep. Reusing a string being reclaimed would break identity and memory safety. |
 | Lua stacks and coroutines, `lj_thr.c` | Independent states run concurrently. A conflicting public claim can return busy. | A stack has one execution owner. GC needs a stable stack or an acknowledged native snapshot. State handoff and teardown can wait. |
@@ -124,9 +124,9 @@ Useful checks include the following.
   derived allocation limits, trace deadline and assist budget.
 * `tests/table/t-tab-struct-owner.c` checks unrelated-table progress and
   that a resize loser drops its read epoch while the old array is still
-  retiring. It covers protected metatable reads and `__index` while the
-  metatable's resize initiator is stopped, shrinking a table without an
-  old hash, and a key reservation that becomes visible late.
+  retiring. It covers Lua and FFI metamethod lookup while the resize
+  initiator is stopped, shrinking a table without an old hash, and a key
+  reservation that becomes visible late.
 * `tests/jit/t-jit-token.c` and `tests/threading/t-safepoint-handshake.c`
   exercise a stopped recorder and owner-local dispatch repair.
 * `tests/threading/t-lockless-progress-metrics.c` and the Linux CI
