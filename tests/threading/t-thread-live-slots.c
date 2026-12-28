@@ -6,6 +6,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "lj_gc2.h"
+#include "lj_state.h"
 #include "lj_thr.h"
 #include "../lib/lua_fixture_helpers.h"
 
@@ -28,6 +29,40 @@ static GCudata *global_handle(lua_State *L, const char *name)
   assert(lj_udata_udtype_acq(ud) == UDTYPE_THREAD);
   lua_pop(L, 1);
   return ud;
+}
+
+static void test_completed_results(lua_State *L, int large)
+{
+  LJThread *th;
+  lua_State *child;
+  LJStateClaim claim;
+  uint32_t i;
+  /* Remove the original stack values after the first join. The handle
+  ** alone must retain every result, including references beyond a hole. */
+  ljt_lua_dostring(L, large ?
+    "done = th.spawn(function() return {x=42}, nil, 'end', {y=81} end)\n"
+    "assert(done:join(10))" :
+    "done = th.spawn(function() return {x=42}, nil end)\n"
+    "assert(done:join(10))");
+  th = (LJThread *)uddata(global_handle(L, "done"));
+  child = lj_thread_state_load_acq(th);
+  assert(child && th->nresults == (large ? 4u : 2u));
+  assert(lj_state_tryclaim(child, lj_thr_current_id(G(L)), &claim));
+  for (i = 0; i < th->nresults; i++)
+    setnilV(child->base+i);
+  lj_state_dropclaim(&claim);
+  ljt_lua_dostring(L,
+    "collectgarbage(); collectgarbage(); collectgarbage('stop')");
+  ljt_lua_loadstring(L, large ?
+    "local ok,x,hole,s,y = done:join(0)\n"
+    "assert(ok and x.x == 42 and hole == nil and s == 'end' and y.y == 81)" :
+    "local ok,x,hole = done:join(0)\n"
+    "assert(ok and x.x == 42 and hole == nil and select('#',done:join()) == 3)");
+  /* There is no thread to drop the scan claim while this call is active. */
+  assert(lj_state_gcscan_claim(child, &claim));
+  ljt_lua_pcall(L, 0, 0, "join during a held child scan");
+  lj_state_dropclaim(&claim);
+  ljt_lua_dostring(L, "done = nil; collectgarbage('restart')");
 }
 
 static void run(int workers)
@@ -80,6 +115,8 @@ static void run(int workers)
     "ok,n = b:join(); assert(ok and n == 20)\n"
     "gate:send(1); assert(sentinel:join()); th.gcworkers(0)\n");
   assert(la_load32_acq(&g->threading_live_count) == 0);
+  test_completed_results(L, 0);
+  test_completed_results(L, 1);
   lua_close(L);
 }
 

@@ -231,11 +231,14 @@ void LJ_FASTCALL lj_udata_free(global_State *g, GCudata *ud)
   if (lj_udata_udtype_acq(ud) == UDTYPE_THREAD) {
     LJThread *th = (LJThread *)uddata(ud);
     TValue *roots = lj_thread_start_roots_acq(th);
+    TValue *results = lj_thread_results_acq(th);
     uint32_t n = lj_thread_start_root_count_acq(th);
     lj_assertG(lj_thread_live_node_acq(th) == NULL,
 	       "free of published threading.thread userdata");
     if (roots)
       lj_mem_free(g, roots, (size_t)n * sizeof(TValue));
+    if (results && results != th->inline_results)
+      lj_mem_free(g, results, (size_t)th->nresults * sizeof(TValue));
   }
 #if LJ_HASFFI
   if (lj_udata_udtype_acq(ud) == UDTYPE_FFI_CLIB) {

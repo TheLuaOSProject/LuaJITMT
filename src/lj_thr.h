@@ -232,6 +232,8 @@ typedef struct LJThread {
   TGState *tg;
   LJThreadLive *live_node;
   TValue *start_roots;
+  TValue *results;
+  TValue inline_results[2];
   uint32_t state;
   uint32_t joined;
   uint32_t futex;
@@ -242,6 +244,18 @@ typedef struct LJThread {
   uint32_t start_ready;
   uint32_t main_thread;
 } LJThread;
+
+/* One worker publishes a complete, immutable result tuple. The userdata
+** owns the external vector, if any, until its own physical reclamation. */
+static LJ_AINLINE TValue *lj_thread_results_acq(const LJThread *th)
+{
+  return (TValue *)la_loadptr_acq((void *const *)&th->results);
+}
+
+static LJ_AINLINE void lj_thread_results_rel(LJThread *th, TValue *results)
+{
+  la_storeptr_rel((void **)&th->results, results);
+}
 
 static LJ_AINLINE GCudata *lj_thread_udata_acq(const LJThread *th)
 {

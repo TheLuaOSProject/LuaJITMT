@@ -21357,6 +21357,29 @@ static void gc2_traverse_clib_cache(global_State *g, CLibrary *cl)
 }
 #endif
 
+static void gc2_mark_thread_values(global_State *g, TValue *values, uint32_t n,
+                                   int external)
+{
+  GC2MarkScope scope;
+  uint32_t i;
+  if (!values || n > LUAI_MAXSTACK) return;
+  if (external && gc2_markmem_registered_scoped_status(g, values, &scope) ==
+                  GC2_MARK_DEAD)
+    return;
+  for (i = 0; i < n; i++) {
+    TValue tv;
+    lj_tv_load_acq(&tv, values+i);
+    /* A captured handle or coroutine can point back to this very handle.
+    ** Use ordinary discovery as for channel values. Forcing a fresh scan
+    ** would continually requeue the handle and its already scanned stack. */
+    if (tvisudata(&tv) || tvisthread(&tv))
+      gc2_mark_tv_worker(g, &tv);
+    else
+      gc2_mark_upval_payload_tv_worker(g, &tv);
+  }
+  if (external) gc2_mark_scope_leave(&scope);
+}
+
 static void gc2_traverse_udata(global_State *g, GCudata *ud)
 {
   GCSize payload_size;
@@ -21406,23 +21429,12 @@ static void gc2_traverse_udata(global_State *g, GCudata *ud)
   if (udtype == UDTYPE_THREAD) {
     LJThread *th = (LJThread *)uddata(ud);
     TValue *roots = lj_thread_start_roots_acq(th);
-    uint32_t i, n = lj_thread_start_root_count_acq(th);
+    TValue *results = lj_thread_results_acq(th);
     lua_State *child = lj_thread_state_load_acq(th);
-    GC2MarkScope rootscope;
-    int rootstatus = roots && n <= LUAI_MAXSTACK ?
-      gc2_markmem_registered_scoped_status(g, roots, &rootscope) :
-      GC2_MARK_DEAD;
-    if (rootstatus != GC2_MARK_DEAD) {
-	for (i = 0; i < n; i++) {
-	  TValue tv;
-	  lj_tv_load_acq(&tv, &roots[i]);
-	  /* Captured channel/threading roots are userdata payload edges, not a
-	  ** mutable lua_State stack snapshot. Use the private payload path so an
-	  ** exact self-channel cycle consumes its current-cycle visit stamp. */
-	  gc2_mark_upval_payload_tv_worker(g, &tv);
-	}
-      gc2_mark_scope_leave(&rootscope);
-    }
+    gc2_mark_thread_values(g, roots, lj_thread_start_root_count_acq(th), 1);
+    if (results)
+      gc2_mark_thread_values(g, results, th->nresults,
+                             results != th->inline_results);
     if (child)
       gc2_markobj_worker(g, obj2gco(child));  /* 09 section 9.2. */
   }

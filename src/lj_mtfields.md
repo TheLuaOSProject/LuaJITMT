@@ -57,6 +57,7 @@ introducing a shared field or changing its ownership or memory ordering.
 | GCtrace.exittab / GCtrace.exitstub | per-trace ARM64 exit routing owner | token-private heap table and immutable executable gate base publish with the trace body; root entry acquire-loads both in two equal metadata views and requires heap ownership; final body destruction release-clears both before freeing the exact `nsnap + (root != 0)` ARM64 slot vector |
 | GCtrace.exittab[i] | authenticated retarget word | ARM64 ordinary targets store rel and gates load with `LDAR`; ARM64e stores preserve an IA-function pointer signed with the owning `global_State *`, and immutable gates execute `BRAA target,x22`; PAC is stripped only for identity/lifetime range checks. Reset and side unlink publish the shared `exitstub-4` fallback before child reclamation; no ARM64 retarget mutates published MAP_JIT instructions |
 | L->thr_owner | claim word | CAS acq_rel |
+| LJThread.results / nresults | immutable join results owned by the thread userdata | the worker initializes the count and values before releasing the pointer, then publishes DONE. GC acquires the pointer before reading the count. Joiners acquire DONE before copying. Up to two results fit inside the handle. Larger arrays use the same lifetime rules as startup roots. |
 | g->str.tabh | RCU pointer | acq / rel |
 | cts->tabh / cts->top | RCU vector + ticket | see `lj_ctype.h` |
 

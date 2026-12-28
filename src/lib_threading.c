@@ -420,23 +420,31 @@ static void threading_spawn_gc_handoff(lua_State *L, GCudata *ud)
 
 static void threading_result_gc_handoff(lua_State *L, LJThread *th)
 {
+  global_State *g = G(L);
+  uint32_t i, n = th->nresults;
   GCudata *ud;
-  if (!L || !th)
-    return;
   ud = lj_thread_udata_acq(th);
-  if (!ud)
-    return;
-  /*
-  ** Completing a worker mutates the child stack after the thread userdata may
-  ** already have been marked through the live-thread list. Requeue the userdata
-  ** for GC2 traversal, mark the stack dirty for owner-scan freshness, and
-  ** preserve both GC2 roots so join-visible result graphs are scanned from the
-  ** completed child stack instead of relying on a stale thread mark. The legacy
-  ** color collector is deliberately not part of this handoff.
-  */
+  lj_assertL(ud && !lj_thread_results_acq(th), "invalid worker result handoff");
+  if (n) {
+    /* Large tuples are allocated inside the protected worker call. A
+    ** resulting error always fits inline, including on the unwind path. */
+    int external = n > sizeof(th->inline_results) / sizeof(TValue);
+    TValue *values = external ? lj_mem_newvec(L, n, TValue) :
+                                th->inline_results;
+    for (i = 0; i < n; i++) {
+      copyTVrel(L, values+i, L->base+i);
+      lj_gc_pubobjtv(L, ud, values+i);
+    }
+    if (external) (void)lj_gc2_markmem_registered_publish_try(g, values);
+    lj_thread_results_rel(th, values);
+    if (external) (void)lj_gc2_markmem_registered_publish_try(g, values);
+    lj_udata_rescan(L, ud);
+  }
+  /* A collector can already have visited both the live handle and the
+  ** child. Publish the new payload and the final stack before DONE. */
   (void)lj_tg_stack_dirty_epoch_add_rlx(L2TG(L), 1);
-  lj_gc2_preserve_root(G(L), obj2gco(ud));
-  lj_gc2_preserve_root(G(L), obj2gco(L));
+  lj_gc2_preserve_root(g, obj2gco(ud));
+  lj_gc2_preserve_root(g, obj2gco(L));
 }
 
 static int64_t threading_timeout_ns(lua_State *L, int narg, int has_default,
@@ -991,8 +999,8 @@ static TValue *threading_worker_cp(lua_State *L, lua_CFunction dummy,
     th->status = (uint32_t)status;
     th->nresults = (uint32_t)(L->top - L->base);
     /*
-    ** Results become join-visible after DONE. Mirror freshly produced stack
-    ** refs into GC2 before releasing ownership to the joiner.
+    ** A joiner reads the immutable tuple after DONE, even if a collector
+    ** or an embedder subsequently owns the completed child's stack.
     */
     lj_state_stack_pubrange(L, L);
     threading_result_gc_handoff(L, th);
@@ -1273,22 +1281,6 @@ static void threading_attach_cleanup(lua_State *L, ThreadingAttachCtx *ctx,
   }
 }
 
-static uint32_t threading_join_claim_results(lua_State *L, lua_State *child,
-					     uint32_t tid)
-{
-  uint32_t actions = 0;
-  while (!lj_state_claim(child, tid)) {
-    uint32_t owner = lj_state_owner_acq(child);
-    int had_stopreq = lj_safepoint_had_stopreq(L);
-    if (owner != 0)
-      actions |= lj_state_owner_wait(L, child, owner, 1000000);
-    else
-      actions |= lj_thr_retry_yield(L);
-    lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
-  }
-  return actions;
-}
-
 static int threading_join_core(lua_State *L, LJThread *th, int has_timeout,
 			       int64_t ns)
 {
@@ -1345,9 +1337,16 @@ static int threading_join_core(lua_State *L, LJThread *th, int has_timeout,
     }
   }
 
+  /* Stack growth can throw. Do it before taking responsibility for the
+  ** native join and removing the live root. */
+  lj_state_checkstack(L, th->nresults + 1u);
   if (la_load32_acq(&th->joined) == 0) {
     uint32_t expect = 0;
     if (la_cas32(&th->joined, &expect, 1, LA_ACQ_REL, LA_ACQ)) {
+      /* DONE publishes Lua results before the worker returns from its OS
+      ** entry point. Exactly one caller must reap the native thread and
+      ** keep its handle alive through that return. Other joiners can read
+      ** the published tuple immediately. */
       join_had_stopreq = lj_safepoint_had_stopreq(L);
       lj_native_enter(L2TG(L));
       (void)lj_thr_join(&th->thr, NULL);
@@ -1356,22 +1355,19 @@ static int threading_join_core(lua_State *L, LJThread *th, int has_timeout,
     }
   }
 
-  lj_state_checkstack(L, th->nresults + 1u);
   setboolV(L->top++, th->status == LUA_OK);
   {
-    uint32_t tid = lj_thr_current_id(G(L));
     uint32_t i;
-    lua_State *child = lj_thread_state_load_acq(th);
-    join_actions |= threading_join_claim_results(L, child, tid);
+    const TValue *values = lj_thread_results_acq(th);
+    lj_assertL(!th->nresults || values, "missing completed worker results");
     for (i = 0; i < th->nresults; i++) {
-      copyTV(L, L->top, child->base + i);
+      copyTV(L, L->top, values+i);
       lj_state_stack_pubtv(L, L, L->top);
       L->top++;
     }
-    lj_state_release(child, tid);
   }
-  threading_start_roots_clear(L, th);
   if (remove_live) {
+    threading_start_roots_clear(L, th);
     threading_live_remove(G(L), th);
     (void)lj_tg_reclaim_dead(G(L));
   }
