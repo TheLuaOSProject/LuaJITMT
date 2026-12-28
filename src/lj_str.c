@@ -719,33 +719,33 @@ static void strtab_copy_routes(lua_State *L, StrTabHdr *source,
   }
 }
 
-/* Consumes the caller's registry reader while copying under the exact
-** source pin. A return of zero means caller must drop all cached headers. */
-static int strtab_help_expand(lua_State *L, StrTabHdr *source,
-                              StrTabHdr *target)
+/* Transfer the publishing caller's registry read to exact directory pins
+** before doing any copy work. The same pins cover the final handoff CAS. */
+static void strtab_help_expand(lua_State *L, StrTabHdr *source,
+                               StrTabHdr *target, int published)
 {
   global_State *g = G(L);
   TGState *tg = L2TG(L);
-  int registry = 1;
-  if (la_load32_acq(&target->copy_cursor) == 0)
-    goto finish;
   strtab_active_enter(tg, source);
+  lj_tg_strtab_forward_hdr_rel(tg, target);
   la_fence_seq();
-  if (lj_str_tabh_acq(g) == source &&
-      la_load32_acq(&target->copy_cursor) != 0) {
-    /* The ready-handoff fence observes this pin or we observe completion.
-    ** While the pin prevents handoff the current source roots the target,
-    ** and its topology claim excludes any destructive string sweep. */
-    lj_gc2_smr_read_leave(g);
+  lj_gc2_smr_read_leave(g);
+#ifdef LJ_STR_TEST_HELPERS
+  if (published)
+    str_test_canon(L, NULL, NULL, LJ_STR_TEST_CANON_EXPAND_PUBLISHED);
+#else
+  UNUSED(published);
+#endif
+  if (lj_str_tabh_acq(g) == source) {
     strtab_copy_routes(L, source, target, 0, 1);
-    registry = lj_gc2_smr_read_try(g);
+    (void)strtab_finish_ready_copy(g, source, target, tg);
+#ifdef LJ_STR_TEST_HELPERS
+    if (published && lj_str_tabh_acq(g) == target)
+      str_test_canon(L, NULL, NULL, LJ_STR_TEST_CANON_EXPAND_HANDOFF);
+#endif
   }
+  lj_tg_strtab_forward_hdr_rel(tg, NULL);
   strtab_active_leave(tg, source);
-
-finish:
-  if (registry)
-    (void)strtab_finish_ready_copy(g, source, target, NULL);
-  return registry;
 }
 
 /* Terminal shutdown joins mutators and collector workers before dropping
@@ -760,8 +760,7 @@ void lj_str_expand_terminal(lua_State *L)
     return;
   if (!lj_gc2_smr_read_try(g))
     abort();
-  if (strtab_help_expand(L, source, target))
-    lj_gc2_smr_read_leave(g);
+  strtab_help_expand(L, source, target, 0);
   if (lj_str_tabh_acq(g) == source)
     abort();
 }
@@ -914,12 +913,8 @@ restart:
     if (lj_str_tabh_acq(g) == oldhdr &&
         la_casuptr(&oldhdr->topology, &expect,
                    (uintptr_t)newhdr | LJ_STRTAB_TOPO_EXPAND, LA_ACQ_REL, LA_ACQ)) {
-#ifdef LJ_STR_TEST_HELPERS
-      str_test_canon(L, NULL, NULL, LJ_STR_TEST_CANON_EXPAND_PUBLISHED);
-#endif
       lj_gc2_markmem(g, newhdr);
-      if (strtab_help_expand(L, oldhdr, newhdr))
-        lj_gc2_smr_read_leave(g);
+      strtab_help_expand(L, oldhdr, newhdr, 1);
       return;
     }
     goto discard;

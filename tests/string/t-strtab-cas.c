@@ -337,7 +337,8 @@ static void pause_moved_string(lua_State *L, GCstr *s, StrCanonRec *rec,
   assert(owner == TEST_STRTAB_RESIZE);
   if (stage == LJ_STR_TEST_CANON_EXPAND_BUCKET_DONE ||
       stage == LJ_STR_TEST_CANON_EXPAND_FROZEN ||
-      stage == LJ_STR_TEST_CANON_EXPAND_PUBLISHED) {
+      stage == LJ_STR_TEST_CANON_EXPAND_PUBLISHED ||
+      stage == LJ_STR_TEST_CANON_EXPAND_HANDOFF) {
     StrTabHdr *target = lj_str_expand_to_acq(p->hdr);
     assert(s == NULL && target != NULL);
     p->destination = p->hdr->mask < target->mask ? p->hdr->mask :
@@ -539,6 +540,7 @@ static void check_paused_topology(lua_State *L, PausedTopology *p,
     StrTabHdr *target = lj_str_expand_to_acq(p->hdr);
     MSize hash;
     assert(target && lj_str_tabh_acq(g) == p->hdr);
+    assert(gc2_smr_readers_acq(g) == 0);
     if (p->stage != LJ_STR_TEST_CANON_EXPAND_BUCKET_DONE) {
       uintptr_t oldhead = lj_str_link_load_acq(&p->hdr->bucket[p->destination]);
       assert(la_load32_acq(&target->copy_cursor) == p->destination + 1u);
@@ -728,14 +730,14 @@ static void exercise_paused_allocation_pressure(void)
   assert(lj_str_tabh_acq(g) == pause.hdr && !la_load32_acq(&pause.done));
   assert(pause.allocations == 0);
 
-  /* Model a metadata reader refusal at the old helper's final handoff.
-  ** It must drop the source pin and return without dereferencing raw state. */
+  /* The publisher can commit its ready target while generic metadata
+  ** admission remains closed. */
   assert(gc2_smr_reclaiming_cas(g, &mode, LJ_GC2_SMR_META_EXCLUSIVE));
   la_store32_rel(&pause.release, 1);
   for (waits = 0; waits < 50000u && !la_load32_acq(&pause.returned); waits++)
     test_sleep_without_tg(100000);
   assert(la_load32_acq(&pause.returned));
-  assert(lj_str_tabh_acq(g) == pause.hdr && gc2_smr_readers_acq(g) == 0);
+  assert(lj_str_tabh_acq(g) == target && gc2_smr_readers_acq(g) == 0);
   gc2_smr_reclaiming_rel(g, LJ_GC2_SMR_OPEN);
   assert(lj_thr_join(&peer, NULL) == 0);
   lua_pushlstring(L, bytes, strlen(bytes));
@@ -758,6 +760,45 @@ static void exercise_paused_allocation_pressure(void)
     assert(lua_tolstring(L, -1, NULL) == identity);
     lua_pop(L, 2);
   }
+  lua_close(L);
+}
+
+static void exercise_pinned_retired_directory(void)
+{
+  lua_State *L = luaL_newstate();
+  global_State *g;
+  PausedTopology pause = {0};
+  LJThr peer;
+  uint64_t completed;
+  unsigned waits;
+  assert(L != NULL);
+  g = G(L);
+  (void)lua_gc(L, LUA_GCSTOP, 0);
+  pause.peer = lua_newthread(L);
+  pause.hdr = lj_str_tabh_acq(g);
+  pause.target_mask = (pause.hdr->mask << 1) + 1u;
+  pause.stage = LJ_STR_TEST_CANON_EXPAND_HANDOFF;
+  paused_topology = &pause;
+  lj_str_test_set_canon_hook(pause_moved_string);
+  assert(lj_thr_create(&peer, move_string_worker, &pause) == 0);
+  for (waits = 0; waits < 50000u && !la_load32_acq(&pause.stopped); waits++)
+    test_sleep_without_tg(100000);
+  assert(la_load32_acq(&pause.stopped) && !la_load32_acq(&pause.done));
+  assert(lj_str_tabh_acq(g) == lj_str_expand_to_acq(pause.hdr));
+  assert(lj_str_retired_head_acq(g) == pause.hdr && gc2_smr_readers_acq(g) == 0);
+  completed = lj_str_retire_epoch_acq(pause.hdr) + 1u;
+
+  /* The header is retired, but the publisher still holds its exact pin
+  ** across handoff and can be stopped while generic retirement scans it. */
+  (void)lj_gc2_reclaim_retired(g, completed);
+  assert(lj_str_retired_head_acq(g) == pause.hdr);
+  assert(lj_gc2_mem_registered_known(g, pause.hdr));
+  la_store32_rel(&pause.release, 1);
+  assert(lj_thr_join(&peer, NULL) == 0);
+  assert(lj_gc2_reclaim_retired(g, completed) != 0);
+  assert(!lj_gc2_mem_registered_known(g, pause.hdr));
+  lj_str_test_set_canon_hook(NULL);
+  paused_topology = NULL;
   lua_close(L);
 }
 
@@ -1669,6 +1710,7 @@ int main(void)
   exercise_growth_during_sweep();
   exercise_paused_topology_hits();
   exercise_paused_allocation_pressure();
+  exercise_pinned_retired_directory();
   exercise_stale_growth(1);
   exercise_stale_growth(2);
 #if LJ_GC2_INTERNAL_ALLOCATOR_ONLY
