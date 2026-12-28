@@ -1,5 +1,7 @@
 /* Concurrent public-API regression for the lock-free lightuserdata map. */
-#define _POSIX_C_SOURCE 200809L
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE  /* syscall() in lj_atomic.h */
+#endif
 #include <assert.h>
 #include <sched.h>
 #include <stdint.h>

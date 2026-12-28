@@ -39,9 +39,16 @@ end
 -- incoming runner. These build-mutating signal suites therefore reset to the
 -- repository's canonical profile: the assert/no-JIT bootstrap on native Apple
 -- ARM64 and the default profile elsewhere.
-local function with_signal_canonical_reset(t, fn)
+local function with_signal_build(t, fn)
   assert_signal_runner_target(t)
-  local ok, err = xpcall(fn, debug.traceback)
+  local ok, err = xpcall(function()
+    -- Inspect both sets of objects and exercise the real shared library,
+    -- even when the caller normally requests a static build.
+    local flags = signal_build_cflags(t)
+    t:build({ clean = true, quiet = true, xcflags = flags,
+              env = { BUILDMODE = "mixed" } })
+    fn(flags)
+  end, debug.traceback)
   local restore_ok, restore_err = xpcall(function()
     t:build({ clean = true, quiet = true,
               xcflags = signal_canonical_reset_cflags(t) })
@@ -133,30 +140,19 @@ return function(add)
     name = "m4_posix_signal_artifacts",
     description = "POSIX signal getter disassembly and relocation contract",
     run = function(t)
+      local script
       if jit and jit.os == "Linux" and t.target_arch == "x64" then
-        with_signal_canonical_reset(t, function()
-          t:build({
-            clean = true,
-            xcflags = signal_build_cflags(t)
-          })
-          t:run({ "sh", t:path("tools", "ci",
-                               "m4_posix_signal_artifacts.sh") }, {
-            timeout = "20s"
-          })
-        end)
+        script = "m4_posix_signal_artifacts.sh"
       elseif jit and jit.os == "OSX" and
              (t.target_arch == "x64" or t.target_arch == "arm64") then
-        with_signal_canonical_reset(t, function()
-          t:build({
-            clean = true,
-            xcflags = signal_build_cflags(t)
-          })
-          t:run({ "sh", t:path("tools", "ci",
-                               "m4_posix_signal_macho_artifacts.sh") }, {
-            timeout = "20s"
-          })
-        end)
+        script = "m4_posix_signal_macho_artifacts.sh"
+      else
+        print("m4_posix_signal_artifacts SKIP: unsupported platform")
+        return
       end
+      with_signal_build(t, function()
+        t:run({ "sh", t:path("tools", "ci", script) }, { timeout = "20s" })
+      end)
       print("M4 POSIX signal getter artifact contract passed")
     end
   })
@@ -325,9 +321,7 @@ return function(add)
     name = "m4_posix_signal_safety",
     description = "exact POSIX TG signal cache and SIGPROF lifecycle fixture",
     run = function(t)
-      with_signal_canonical_reset(t, function()
-        local flags = signal_build_cflags(t)
-        t:build({ clean = true, quiet = true, xcflags = flags })
+      with_signal_build(t, function(flags)
         run_signal_safety_fixture(t, flags)
         if jit and jit.os == "Linux" and t.target_arch == "x64" then
           build.compile_and_run_c(t, t:tmp("lj_t-profile-independent-states"),
@@ -375,11 +369,12 @@ return function(add)
                   (jit.os == "OSX" and
                    (t.target_arch == "x64" or
                     t.target_arch == "arm64"))) then
-        with_signal_canonical_reset(t, function()
-          local flags = signal_build_cflags(t)
-          t:build({ clean = true, xcflags = flags })
+        with_signal_build(t, function()
           run_signal_dso_modes(t)
         end)
+      else
+        print("m4_posix_signal_dso_lifetime SKIP: unsupported platform")
+        return
       end
       print("M4 POSIX signal containing-image lifetime tests passed")
     end
@@ -394,9 +389,7 @@ return function(add)
         print("m4_posix_signal_arm64_gate SKIP: requires native macOS arm64")
         return
       end
-      with_signal_canonical_reset(t, function()
-        local flags = signal_build_cflags(t)
-        t:build({ clean = true, quiet = true, xcflags = flags })
+      with_signal_build(t, function(flags)
         t:run({ "sh", t:path("tools", "ci",
                              "m4_posix_signal_macho_artifacts.sh") }, {
           timeout = "20s"
