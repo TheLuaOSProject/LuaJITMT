@@ -39,16 +39,16 @@ typedef struct RendezvousCtx {
   int rc;
 } RendezvousCtx;
 
-static uint32_t receiver_held;
-static _Thread_local TValue *watched_result;
+static uint32_t publisher_held;
+static _Thread_local TValue *watched_root;
 
 void __real_lj_gc_pubroot(lua_State *L, cTValue *tv);
 void __wrap_lj_gc_pubroot(lua_State *L, cTValue *tv)
 {
   __real_lj_gc_pubroot(L, tv);
-  if (tv == watched_result) {
-    la_store32_rel(&receiver_held, 1);
-    while (la_load32_acq(&receiver_held) != 2) la_cpu_pause();
+  if (tv == watched_root && la_load32_acq(&publisher_held) == 0) {
+    la_store32_rel(&publisher_held, 1);
+    while (la_load32_acq(&publisher_held) != 2) la_cpu_pause();
   }
 }
 
@@ -151,20 +151,23 @@ static void test_capacity_one(void)
   free(ch);
 }
 
-static void *send_while_receiver_held(void *arg)
+static void *reuse_while_receiver_held(void *arg)
 {
   LJChan *ch = (LJChan *)arg;
   TValue tv;
-  while (!la_load32_acq(&receiver_held)) la_cpu_pause();
+  while (!la_load32_acq(&publisher_held)) la_cpu_pause();
   setintV(&tv, 32);
-  assert(lj_chan_try_send(ch, &tv) == LJ_CHAN_FULL);
-  assert(lj_chan_peek_gc(NULL, ch, &tv) == LJ_CHAN_EMPTY);
+  /* The receiver is stopped after publishing its native root. Its lease
+  ** protects the old value while the ring can already make another lap. */
+  assert(lj_chan_try_send(ch, &tv) == LJ_CHAN_OK);
+  assert(lj_chan_peek_gc(NULL, ch, &tv) == LJ_CHAN_OK && tv_to_int(&tv) == 32);
+  assert(lj_chan_try_recv(ch, &tv) == LJ_CHAN_OK && tv_to_int(&tv) == 32);
   assert(lj_chan_try_recv(ch, &tv) == LJ_CHAN_EMPTY);
-  la_store32_rel(&receiver_held, 2);
+  la_store32_rel(&publisher_held, 2);
   return NULL;
 }
 
-static void test_claimed_slot(lua_State *L, uint32_t capacity)
+static void test_receiver_progress(lua_State *L, uint32_t capacity)
 {
   LJChan *ch = (LJChan *)malloc(lj_chan_memsize(capacity));
   pthread_t peer;
@@ -174,12 +177,12 @@ static void test_claimed_slot(lua_State *L, uint32_t capacity)
   lua_pushliteral(L, "claimed channel value");
   copyTV(L, &in, L->top-1);
   assert(lj_chan_try_send(ch, &in) == LJ_CHAN_OK);
-  watched_result = &out;
-  la_store32_rel(&receiver_held, 0);
-  assert(pthread_create(&peer, NULL, send_while_receiver_held, ch) == 0);
+  watched_root = &out;
+  la_store32_rel(&publisher_held, 0);
+  assert(pthread_create(&peer, NULL, reuse_while_receiver_held, ch) == 0);
   assert(lj_chan_try_recv_gc(L, ch, &out) == LJ_CHAN_OK);
   assert(pthread_join(peer, NULL) == 0);
-  watched_result = NULL;
+  watched_root = NULL;
   assert(tvisstr(&out) && strV(&out) == strV(&in));
   lua_pop(L, 1);
   setintV(&in, 32);
@@ -187,6 +190,73 @@ static void test_claimed_slot(lua_State *L, uint32_t capacity)
   assert(lj_chan_peek_gc(L, ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 32);
   assert(lj_chan_try_recv_gc(L, ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 32);
   free(ch);
+}
+
+static void *reuse_while_sender_held(void *arg)
+{
+  LJChan *ch = (LJChan *)arg;
+  TValue tv;
+  while (!la_load32_acq(&publisher_held)) la_cpu_pause();
+  setintV(&tv, 41);
+  assert(lj_chan_try_send(ch, &tv) == LJ_CHAN_OK);
+  assert(lj_chan_try_recv(ch, &tv) == LJ_CHAN_OK && tv_to_int(&tv) == 41);
+  if (ch->cap == 2) lj_chan_close(ch);
+  la_store32_rel(&publisher_held, 2);
+  return NULL;
+}
+
+static void test_sender_progress(lua_State *L, uint32_t capacity)
+{
+  LJChan *ch = (LJChan *)malloc(lj_chan_memsize(capacity));
+  pthread_t peer;
+  TValue in, out;
+  int rc;
+  assert(ch);
+  lj_chan_init(ch, capacity);
+  lua_pushliteral(L, "pending channel value");
+  copyTV(L, &in, L->top-1);
+  watched_root = &in;
+  la_store32_rel(&publisher_held, 0);
+  assert(pthread_create(&peer, NULL, reuse_while_sender_held, ch) == 0);
+  rc = lj_chan_send(L, ch, &in);
+  assert(pthread_join(peer, NULL) == 0);
+  watched_root = NULL;
+  if (capacity == 2) {
+    assert(rc == LJ_CHAN_CLOSED);
+    assert(lj_chan_try_recv(ch, &out) == LJ_CHAN_CLOSED);
+  } else {
+    assert(rc == LJ_CHAN_OK);
+    assert(lj_chan_try_recv(ch, &out) == LJ_CHAN_OK);
+    assert(tvisstr(&out) && strV(&out) == strV(&in));
+  }
+  lua_pop(L, 1);
+  free(ch);
+}
+
+/* Recreate a stop immediately after a successful pair CAS and before the
+** matching cursor CAS. Exercise both cursors across ticket wraparound. */
+static void test_lagging_cursors(void)
+{
+  LJChan ch;
+  TValue value, out;
+  lj_chan_init(&ch, 1);
+  ch.enq = ch.deq = UINT64_MAX;
+  ch.slot[0].seq = UINT64_MAX - 1u;
+  setintV(&value, 11);
+  assert(lj_chan_try_send(&ch, &value) == LJ_CHAN_OK);
+  ch.enq = UINT64_MAX;
+  assert(lj_chan_try_recv(&ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 11);
+  ch.deq = UINT64_MAX;
+  setintV(&value, 12);
+  assert(lj_chan_try_send(&ch, &value) == LJ_CHAN_OK);
+  assert(lj_chan_peek_gc(NULL, &ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 12);
+  assert(lj_chan_try_recv(&ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 12);
+  setnilV(&value);
+  assert(lj_chan_try_send(&ch, &value) == LJ_CHAN_OK);
+  ch.enq--;
+  lj_chan_close(&ch);
+  assert(lj_chan_try_recv(&ch, &out) == LJ_CHAN_OK && tvisnil(&out));
+  assert(lj_chan_try_recv(&ch, &out) == LJ_CHAN_CLOSED);
 }
 
 static void test_rendezvous(uint64_t ticket)
@@ -282,8 +352,11 @@ int main(void)
   assert(L);
   test_basic();
   test_capacity_one();
-  test_claimed_slot(L, 0);
-  test_claimed_slot(L, 1);
+  test_lagging_cursors();
+  test_sender_progress(L, 1);
+  test_sender_progress(L, 2);
+  test_receiver_progress(L, 0);
+  test_receiver_progress(L, 1);
   test_rendezvous(0);
   test_rendezvous(UINT64_MAX);
   test_rendezvous_close_send();

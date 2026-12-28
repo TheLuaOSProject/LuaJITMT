@@ -14,9 +14,12 @@
 #define LJ_CHAN_EMPTY		3
 #define LJ_CHAN_TIMEOUT		4
 
-typedef struct LJChanSlot {
-  LJ_ALIGN(16) uint64_t seq;
-  TValue tv;
+typedef union LJChanSlot {
+  la_u128 pair;
+  struct {
+    uint64_t seq;
+    TValue tv;
+  };
 } LJChanSlot;
 
 typedef struct LJChan {
@@ -30,6 +33,11 @@ typedef struct LJChan {
   uint32_t pad;
   LJChanSlot slot[1];
 } LJChan;
+
+LJ_STATIC_ASSERT(sizeof(LJChanSlot) == 16);
+LJ_STATIC_ASSERT(offsetof(LJChanSlot, tv) == 8);
+LJ_STATIC_ASSERT(offsetof(LJChan, slot) % 16 == 0);
+LJ_STATIC_ASSERT(sizeof(GCudata) % 16 == 0);
 
 LJ_FUNC uint32_t lj_chan_round_capacity(uint32_t capacity);
 LJ_FUNC MSize lj_chan_memsize(uint32_t capacity);

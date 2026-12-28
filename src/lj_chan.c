@@ -24,8 +24,10 @@ enum {
   LJ_CHAN_SPINS = 64  /* 09 section 9.5: short handoff spin before park. */
 };
 
-/* The receiver claims deq before reading the value. Its slot stays readable
-** until it finishes, even when the next producer has the same slot (cap 1). */
+/* A ticket has exactly two states. Each transition atomically replaces both
+** words, so no stopped sender can leave a gap at the head and no stopped
+** receiver owns storage needed by the next producer. The two cursors are
+** hints. A peer seeing a later sequence can advance a lagging cursor. */
 static LJ_AINLINE uint64_t chan_free_seq(uint64_t ticket)
 {
   return ticket * 2u;
@@ -36,19 +38,10 @@ static LJ_AINLINE uint64_t chan_ready_seq(uint64_t ticket)
   return chan_free_seq(ticket) + 1u;
 }
 
-static LJ_AINLINE void chan_storetv_rel(LJChanSlot *slot, cTValue *tv)
+static LJ_AINLINE uint64_t chan_advance(uint64_t *cursor, uint64_t pos)
 {
-  tv_rawstore_rel(&slot->tv, tv_rawload(tv));
-}
-
-static LJ_AINLINE void chan_loadtv_acq(TValue *out, LJChanSlot *slot)
-{
-  tv_rawstore_rel(out, tv_rawload_acq(&slot->tv));
-}
-
-static LJ_AINLINE void chan_cleartv_rel(LJChanSlot *slot)
-{
-  tv_rawstore_rel(&slot->tv, ~(uint64_t)0);
+  uint64_t next = pos + 1u;
+  return la_cas64(cursor, &pos, next, LA_ACQ_REL, LA_ACQ) ? next : pos;
 }
 
 uint32_t lj_chan_round_capacity(uint32_t capacity)
@@ -84,7 +77,7 @@ void lj_chan_init(LJChan *ch, uint32_t capacity)
   ch->pad = 0;
   for (i = 0; i < cap; i++) {
     ch->slot[i].seq = chan_free_seq(i);
-    chan_cleartv_rel(&ch->slot[i]);
+    setnilV(&ch->slot[i].tv);
   }
 }
 
@@ -172,34 +165,64 @@ static void chan_wait(lua_State *L, LJChan *ch)
   (void)chan_wait_timeout(L, ch, INT64_MAX);
 }
 
+enum { CHAN_OPEN, CHAN_CLOSING, CHAN_SEALED };
+
+/* A sender can stop after reading OPEN. Seal the first free tail slot by
+** replacing its nil payload with a non-GC word, without changing its free
+** sequence. This competes with the sender on exactly the same pair. A full
+** tail needs no seal: a sender must observe FREE before checking OPEN. Any
+** observer can finish a close, even if the initiating thread never resumes. */
+static void chan_finish_close(LJChan *ch)
+{
+  uint64_t pos = la_load64_acq(&ch->enq);
+  uint32_t closing = CHAN_CLOSING;
+  for (;;) {
+    LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
+    la_u128 expect = { chan_free_seq(pos), ~(uint64_t)0 };
+    la_u128 seal = { expect.lo, 0 };
+    if (la_cas128(&slot->pair, &expect, seal) ||
+	(int64_t)(expect.lo - seal.lo) <= 0)
+      break;  /* Sealed by us, already sealed, or full. */
+    pos = chan_advance(&ch->enq, pos);
+  }
+  if (la_cas32(&ch->closed, &closing, CHAN_SEALED, LA_ACQ_REL, LA_ACQ))
+    chan_wake_all(ch);
+}
+
+static LJ_AINLINE int chan_is_closed(LJChan *ch)
+{
+  uint32_t state = la_load32_acq(&ch->closed);
+  if (LJ_UNLIKELY(state == CHAN_CLOSING))
+    chan_finish_close(ch);
+  return state != CHAN_OPEN;
+}
+
 static int chan_try_send_pos(lua_State *L, LJChan *ch, cTValue *tv,
 			     uint64_t *ppos)
 {
   uint64_t pos;
   if (!ch || !tv)
     return LJ_CHAN_CLOSED;
-  if (la_load32_acq(&ch->closed))
-    return LJ_CHAN_CLOSED;
   pos = la_load64_acq(&ch->enq);
   for (;;) {
     LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
     uint64_t seq = la_load64_acq(&slot->seq);
     int64_t dif = (int64_t)(seq - chan_free_seq(pos));
-    if (dif == 0) {
-      uint64_t expect = pos;
-      if (la_load32_acq(&ch->closed))
-	return LJ_CHAN_CLOSED;
-      if (la_cas64(&ch->enq, &expect, pos + 1u,
-		   LA_ACQ_REL, LA_ACQ)) {  /* 09 section 9.5 enqueue ticket. */
-	chan_storetv_rel(slot, tv);
-	/*
-	** Channel slots are raw native storage, not a Lua stack/table field.
-	** Publish the value before the sequence release exposes the slot to
-	** receivers or GC traversal.
-	*/
-	if (L)
-	  lj_gc_pubroot(L, tv);
-	la_store64_rel(&slot->seq, chan_ready_seq(pos));
+    if (chan_is_closed(ch))
+      return LJ_CHAN_CLOSED;
+    if (dif < 0)
+      return LJ_CHAN_FULL;
+    if (dif > 0) {
+      pos = chan_advance(&ch->enq, pos);
+    } else {
+      la_u128 expect = { seq, ~(uint64_t)0 };
+      la_u128 ready = { chan_ready_seq(pos), tv_rawload(tv) };
+      /* Keep the sender's source live across the barrier. Neither the ticket
+      ** nor a partially initialized value is visible during publication. */
+      if (L && tvisgcv(tv))
+	lj_gc_pubroot(L, tv);
+      if (la_cas128(&slot->pair, &expect, ready)) {
+	(void)chan_advance(&ch->enq, pos);
 	if (ppos)
 	  *ppos = pos;
 	if (ch->rendezvous)
@@ -208,10 +231,6 @@ static int chan_try_send_pos(lua_State *L, LJChan *ch, cTValue *tv,
 	  chan_wake_one(ch);
 	return LJ_CHAN_OK;
       }
-      pos = expect;
-    } else if (dif < 0) {
-      return LJ_CHAN_FULL;
-    } else {
       pos = la_load64_acq(&ch->enq);
     }
   }
@@ -223,24 +242,34 @@ static int chan_tv_on_stack(lua_State *L, cTValue *tv)
          (uintptr_t)tv < (uintptr_t)tvref(L->maxstack);
 }
 
+/* A receiver and a timed-out rendezvous sender race on the exact same
+** ready incarnation. Only the successful CAS can retire this ticket. */
+static LJ_AINLINE int chan_take(LJChan *ch, LJChanSlot *slot,
+				 uint64_t pos, uint64_t bits)
+{
+  la_u128 expect = { chan_ready_seq(pos), bits };
+  la_u128 empty = { chan_free_seq(pos + ch->cap), ~(uint64_t)0 };
+  if (!la_cas128(&slot->pair, &expect, empty))
+    return 0;
+  (void)chan_advance(&ch->deq, pos);
+  if (ch->rendezvous)
+    chan_wake_all(ch);
+  else
+    chan_wake_one(ch);
+  return 1;
+}
+
 static int chan_cancel_rendezvous_send(LJChan *ch, uint64_t pos)
 {
-  uint64_t expect = pos;
-  if (la_cas64(&ch->deq, &expect, pos + 1u, LA_ACQ_REL, LA_ACQ)) {
-    LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
-    chan_cleartv_rel(slot);
-    la_store64_rel(&slot->seq, chan_free_seq(pos + ch->cap));
-    chan_wake_all(ch);
-    return 1;
-  }
-  return 0;
+  LJChanSlot *slot = &ch->slot[0];
+  return chan_take(ch, slot, pos, tv_rawload_acq(&slot->tv));
 }
 
 static int chan_rendezvous_send_status(LJChan *ch, uint64_t pos)
 {
-  if (la_load64_acq(&ch->deq) != pos)
+  if (la_load64_acq(&ch->slot[0].seq) != chan_ready_seq(pos))
     return LJ_CHAN_OK;
-  if (la_load32_acq(&ch->closed))
+  if (chan_is_closed(ch))
     return chan_cancel_rendezvous_send(ch, pos) ? LJ_CHAN_CLOSED :
 						  LJ_CHAN_OK;
   return LJ_CHAN_FULL;
@@ -274,21 +303,15 @@ int lj_chan_try_send(LJChan *ch, cTValue *tv)
   return chan_try_send_pos(NULL, ch, tv, NULL);
 }
 
-/* A stack destination is already enumerated. Publish its new edge before
-** releasing the receiver's slot or the peeker's observation lease. */
-static LJ_AINLINE void chan_publish_result(lua_State *L, TValue *out)
-{
-  if (L && tvisgcv(out)) {
-    if (chan_tv_on_stack(L, out))
-      lj_gc2_publish_read_root(L, out, 1);
-    else
-      lj_gc_pubroot(L, out);
-  }
-}
-
-static int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
+/* Peek and receive retain the same exact observation. GC can traverse a
+** channel concurrently. Publish a deletion barrier before a receive removes
+** the slot, then keep the lease until the destination is an enumerated root.
+** The owner does not cross a safepoint between those two publications. */
+static int chan_try_read(lua_State *L, LJChan *ch, TValue *out, int take)
 {
   uint64_t pos;
+  int stack = chan_tv_on_stack(L, out);
+  ptrdiff_t ofs = stack ? savestack(L, out) : 0;
   if (!ch || !out)
     return LJ_CHAN_CLOSED;
   pos = la_load64_acq(&ch->deq);
@@ -296,29 +319,63 @@ static int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
     LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
     uint64_t seq = la_load64_acq(&slot->seq);
     int64_t dif = (int64_t)(seq - chan_ready_seq(pos));
-    if (dif == 0) {
-      uint64_t expect = pos;
-      if (la_cas64(&ch->deq, &expect, pos + 1u,
-		   LA_ACQ_REL, LA_ACQ)) {  /* 09 section 9.5 dequeue ticket. */
-	chan_loadtv_acq(out, slot);
-	chan_publish_result(L, out);
-	chan_cleartv_rel(slot);
-	la_store64_rel(&slot->seq, chan_free_seq(pos + ch->cap));
-	if (ch->rendezvous)
-	  chan_wake_all(ch);
-	else
-	  chan_wake_one(ch);
-	return LJ_CHAN_OK;
-      }
-      pos = expect;
+    if (dif > 0) {
+      pos = chan_advance(&ch->deq, pos);
     } else if (dif < 0) {
-      if (la_load32_acq(&ch->closed) && la_load64_acq(&ch->enq) == pos)
+      if (!chan_is_closed(ch))
+	return LJ_CHAN_EMPTY;
+      /* Closing may have helped a sender after our first sequence load. */
+      if (la_load64_acq(&slot->seq) == seq)
 	return LJ_CHAN_CLOSED;
-      return LJ_CHAN_EMPTY;
+      pos = la_load64_acq(&ch->deq);
     } else {
+      TValue snap;
+      LJGC2Lease lease;
+      int leased;
+      lj_tv_load_acq(&snap, &slot->tv);
+      leased = L && tvisgcv(&snap);
+      if (leased && lj_gc2_tv_lease_acquire(G(L), &snap, &lease) !=
+		    LJ_GC2_TV_EDGE_VALID) {
+	/* No source or body authority survives an admission retry. */
+	if (la_load64_acq(&slot->seq) == seq) {
+	  int had_stopreq = lj_safepoint_had_stopreq(L);
+	  uint32_t actions = lj_thr_retry_yield(L);
+	  lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
+	}
+	pos = la_load64_acq(&ch->deq);
+	continue;
+      }
+      /* A successful pair CAS validates both reads for a scalar receive.
+      ** Validate before the barrier for collectable values, and before
+      ** exposing a snapshot for peek. Tickets cannot move backwards. */
+      if ((leased || !take) && la_load64_acq(&slot->seq) != seq)
+	goto retry;
+      if (leased && take)
+	lj_gc_pubroot(L, &snap);
+      if (take && !chan_take(ch, slot, pos, tv_rawload(&snap)))
+	goto retry;
+      {
+	TValue *dst = stack ? restorestack(L, ofs) : out;
+	tv_rawstore_rel(dst, tv_rawload(&snap));
+	if (leased) {
+	  if (stack)
+	    lj_gc2_publish_read_root(L, dst, 1);
+	  else
+	    lj_gc_pubroot(L, dst);
+	  lj_gc2_lease_release(&lease);
+	}
+      }
+      return LJ_CHAN_OK;
+retry:
+      if (leased) lj_gc2_lease_release(&lease);
       pos = la_load64_acq(&ch->deq);
     }
   }
+}
+
+static LJ_AINLINE int chan_try_recv_pub(lua_State *L, LJChan *ch, TValue *out)
+{
+  return chan_try_read(L, ch, out, 1);
 }
 
 int lj_chan_try_recv(LJChan *ch, TValue *out)
@@ -457,66 +514,18 @@ int lj_chan_recv_timeout_gc(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
 
 int lj_chan_peek_gc(lua_State *L, LJChan *ch, TValue *out)
 {
-  uint64_t pos;
-  int stack = chan_tv_on_stack(L, out);
-  ptrdiff_t ofs = stack ? savestack(L, out) : 0;
-  if (!ch || !out)
-    return LJ_CHAN_CLOSED;
-  pos = la_load64_acq(&ch->deq);
-  for (;;) {
-    LJChanSlot *slot = &ch->slot[(MSize)(pos & ch->mask)];
-    uint64_t seq = la_load64_acq(&slot->seq);
-    int64_t dif = (int64_t)(seq - chan_ready_seq(pos));
-    if (dif == 0) {
-      TValue snap;
-      LJGC2Lease lease;
-      int leased = 0;
-      chan_loadtv_acq(&snap, slot);
-      if (L && tvisgcv(&snap)) {
-        if (lj_gc2_tv_lease_acquire(G(L), &snap, &lease) !=
-            LJ_GC2_TV_EDGE_VALID) {
-          /* No source or body authority survives a wait. A receiver may have
-          ** removed the object in between the ticket and payload loads. */
-          if (la_load64_acq(&ch->deq) == pos) {
-            int had_stopreq = lj_safepoint_had_stopreq(L);
-            uint32_t actions = lj_thr_retry_yield(L);
-            lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
-          }
-          pos = la_load64_acq(&ch->deq);
-          continue;
-        }
-        leased = 1;
-      }
-      if (la_load64_acq(&ch->deq) == pos &&
-          la_load64_acq(&slot->seq) == seq &&
-          tv_rawload_acq(&slot->tv) == tv_rawload(&snap)) {
-        TValue *dst = stack ? restorestack(L, ofs) : out;
-        tv_rawstore_rel(dst, tv_rawload(&snap));
-        chan_publish_result(L, dst);
-        if (leased) lj_gc2_lease_release(&lease);
-        return LJ_CHAN_OK;
-      }
-      if (leased) lj_gc2_lease_release(&lease);
-      pos = la_load64_acq(&ch->deq);
-    } else if (dif < 0) {
-      if (la_load32_acq(&ch->closed) && la_load64_acq(&ch->enq) == pos)
-	return LJ_CHAN_CLOSED;
-      return LJ_CHAN_EMPTY;
-    } else {
-      pos = la_load64_acq(&ch->deq);
-    }
-  }
+  return chan_try_read(L, ch, out, 0);
 }
 
 void lj_chan_close(LJChan *ch)
 {
-  if (ch) {
-    la_store32_rel(&ch->closed, 1);
-    chan_wake_all(ch);
-  }
+  uint32_t state = CHAN_OPEN;
+  if (ch && (la_cas32(&ch->closed, &state, CHAN_CLOSING, LA_ACQ_REL, LA_ACQ) ||
+	     state == CHAN_CLOSING))
+    chan_finish_close(ch);
 }
 
 int lj_chan_closed(LJChan *ch)
 {
-  return !ch || la_load32_acq(&ch->closed);
+  return !ch || chan_is_closed(ch);
 }

@@ -1,6 +1,7 @@
 /* GC publication and relocation at channel read handoffs. */
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "lauxlib.h"
 #include "lualib.h"
 #include "lj_chan.h"
@@ -13,6 +14,7 @@ static enum Phase phase;
 static LJChan *channel;
 static lua_State *actor;
 static TValue value;
+static int transfers;
 static int changed, stack_roots, rejected_barriers, moved, collected;
 
 static int candidate(cTValue *tv)
@@ -65,6 +67,13 @@ void __wrap_lj_gc_pubroot(lua_State *L, cTValue *tv)
     rejected_barriers++;
     return;
   }
+  if (phase != IDLE && candidate(tv) &&
+      ((uintptr_t)tv < (uintptr_t)tvref(L->stack) ||
+       (uintptr_t)tv >= (uintptr_t)tvref(L->maxstack))) {
+    /* The collectable source is still present at the deletion barrier. */
+    assert(tv_rawload_acq(&channel->slot[0].tv) == tv_rawload(tv));
+    transfers++;
+  }
   __real_lj_gc_pubroot(L, tv);
 }
 
@@ -75,8 +84,10 @@ void __wrap_lj_gc2_publish_read_root(lua_State *L, cTValue *tv, int stack)
     assert(phase != REPLACE);
     assert(stack && (uintptr_t)tv >= (uintptr_t)L->base &&
            (uintptr_t)tv < (uintptr_t)L->top);
-    /* For receive this checks the root was published before slot release. */
-    assert(tv_rawload_acq(&channel->slot[0].tv) == tv_rawload(tv));
+    if (transfers)
+      assert(lj_tv_isnil_acq(&channel->slot[0].tv));
+    else
+      assert(tv_rawload_acq(&channel->slot[0].tv) == tv_rawload(tv));
     stack_roots++;
   }
   __real_lj_gc2_publish_read_root(L, tv, stack);
@@ -106,7 +117,7 @@ static void check(enum Phase test, const char *operation)
   actor = L;
   channel = (LJChan *)uddata(udataV(L->base));
   value = L->base[1];
-  changed = stack_roots = rejected_barriers = moved = collected = 0;
+  transfers = changed = stack_roots = rejected_barriers = moved = collected = 0;
   if (test != MOVE_RECV)
     assert(lj_chan_try_send(channel, &value) == LJ_CHAN_OK);
   if (test == REPLACE) {
@@ -123,6 +134,7 @@ static void check(enum Phase test, const char *operation)
     assert(lua_tointeger(L, -2) == 73 && stack_roots == 0);
   } else {
     assert(lua_rawequal(L, 2, -2) && stack_roots == 1);
+    assert(transfers == (strcmp(operation, "peek") != 0));
     if (test == MOVE_PEEK || test == MOVE_RECV) assert(moved == 1);
   }
   lua_close(L);
@@ -131,6 +143,7 @@ static void check(enum Phase test, const char *operation)
 int main(void)
 {
   check(REPLACE, "peek");
+  check(REPLACE, "recv");
   check(ROOT, "recv");
   check(ROOT, "peek");
   check(MOVE_PEEK, "peek");
