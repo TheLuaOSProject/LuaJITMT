@@ -173,6 +173,12 @@ static uint32_t str_test_num_refills;
 static LJStrTestMatchHook str_test_match_hook;
 static LJStrTestCanonHook str_test_canon_hook;
 static LJStrTestReclaimHook str_test_reclaim_hook;
+static LJStrTestPublishHook str_test_publish_hook;
+
+void lj_str_test_set_publish_hook(LJStrTestPublishHook hook)
+{
+  str_test_publish_hook = hook;
+}
 
 void lj_str_test_set_match_hook(LJStrTestMatchHook hook)
 {
@@ -1505,6 +1511,9 @@ lookup:
 	goto retry_lookup;
       la_storeptr_rel((void **)strtab_resize_hit_slot(g, qhash), news);
       strnum_publish_success(g, L2TG(L));
+#ifdef LJ_STR_TEST_HELPERS
+      if (str_test_publish_hook) str_test_publish_hook(L, news);
+#endif
       strtab_leave(L, hdr);
       return news;  /* Return newly interned string. */
     }

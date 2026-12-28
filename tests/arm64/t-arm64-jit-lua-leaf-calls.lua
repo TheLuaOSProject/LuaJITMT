@@ -34,9 +34,12 @@ local peer = assert(threading.spawn(function(r, s)
 end, ready, stop))
 assert(select(2, ready:recv(5)), "MT peer did not become ready")
 
-local function compile_pair(label, leaf_body, run_body, leaf_prefix)
+local function compile_pair(label, leaf_body, run_body, leaf_prefix, zero_formal)
+  local leaf_source = zero_formal and
+    "local leaf=function() " .. leaf_body .. " end\n" or
+    "local leaf=function(x) " .. leaf_body .. " end\n"
   local src = (leaf_prefix or "") ..
-    "local leaf=function(x) " .. leaf_body .. " end\n" ..
+    leaf_source ..
     "local run=function(fn,n) " .. run_body .. " end\n" ..
     "return leaf,run"
   local chunk, err = loadstring(src, "@lua-leaf-" .. label)
@@ -50,12 +53,27 @@ local positives = {
   {"addvn", "return x+0.25"},
   {"subvn", "return x-0.25"},
   {"mulvn", "return x*0.5"},
+  {"multiple-results", "return x,0.25",
+    "local sum=.5; for i=1,n do local a,b=fn(i+.5); sum=sum+a+b end; return sum"},
+  {"open-result-callm-one", "return x",
+    "local add=function(a) return a+1 end; " ..
+    "local sum=.5; for i=1,n do sum=sum+add(fn(i+.5)) end; return sum"},
+  {"open-result-callm-two", "return x,0.25",
+    "local add=function(a,b) return a+b end; " ..
+    "local sum=.5; for i=1,n do sum=sum+add(fn(i+.5)) end; return sum"},
+  {"open-result-callm-three", "return x,0.25,0.5",
+    "local add3=function(a,b,c) return a+b+c end; " ..
+    "local sum=.5; for i=1,n do sum=sum+add3(fn(i+.5)) end; return sum"},
+  {"open-result-callm-three-zero-formal", "return 1.25,0.25,0.5",
+    "local add3=function(a,b,c) return a+b+c end; " ..
+    "local sum=.5; for i=1,n do sum=sum+add3(fn()) end; return sum", nil, true},
   {"divvn", "return x/2"},
   {"addnv", "return 0.25+x"},
   {"subnv", "return 0.25-x"},
   {"mulnv", "return 0.5*x"},
   {"divnv", "return 0.5/x"},
   {"addvv-local-number", "local bias=0.25; return x+bias"},
+  {"early-return-branch", "if x>0 then return x+0.25 else return x-0.25 end"},
   {"child-argument-write", "x=x+3; return x*2",
     "local sum=0; for i=1,n do sum=sum+fn(i) end; return sum"},
   {"extra-call-argument", "return x+0.25",
@@ -64,18 +82,16 @@ local positives = {
 
 local negatives = {
   {"upvalue", "return x+bias", simple_run, "local bias=0.25;\n"},
-  {"branch", "if x>0 then return x+0.25 else return x-0.25 end", simple_run},
   {"nested-call", "return inner(x)", simple_run,
     "local inner=function(y) return y+0.25 end\n"},
   {"vararg-callee", "return ...", simple_run, nil, true},
-  {"multiple-results", "return x,x+0.5",
-    "local sum=.5; for i=1,n do local a,b=fn(i+.5); sum=sum+a+b end; return sum"},
 }
 
-local function run_positive(label, body, runner)
+local function run_positive(label, body, runner, zero_formal)
   runner = runner or simple_run
-  local leaf, run = compile_pair(label, body, runner)
-  local oracle_leaf, oracle_run = compile_pair("oracle-"..label, body, runner)
+  local leaf, run = compile_pair(label, body, runner, nil, zero_formal)
+  local oracle_leaf, oracle_run = compile_pair("oracle-"..label, body, runner,
+                                               nil, zero_formal)
   assert(leaf ~= oracle_leaf and run ~= oracle_run)
   jit.off(oracle_leaf, true); jit.off(oracle_run, true)
   local n=48
@@ -152,7 +168,7 @@ end
 jit.off(run_negative, true)
 
 local function main()
-  for _,c in ipairs(positives) do run_positive(c[1],c[2],c[3]) end
+  for _,c in ipairs(positives) do run_positive(c[1],c[2],c[3],c[5]) end
   for _,c in ipairs(negatives) do run_negative(c) end
 end
 jit.off(compile_pair, true)

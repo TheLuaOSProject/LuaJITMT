@@ -10,6 +10,10 @@ assert(os.execute("mkdir -p " .. utils.shell_quote(src)) == 0)
 assert(os.execute("git -C " .. utils.shell_quote(root) .. " init -q") == 0)
 
 local t = ljtest.new(root)
+local work = utils.getenv("LJ_TEST_TMPDIR")
+if work then
+  assert(t:tmp("arm64/probe") == work .. "/arm64-probe")
+end
 local builds, cleans = 0, 0
 local run_command, run_options, make_options
 
@@ -94,6 +98,17 @@ t:cc("/tmp/ljtest-profile-fixture", {"/tmp/fixture.cpp"}, {
 assert(run_command:find("clang%+%+ %-pipe"))
 assert(run_command:find("%-DPROFILE_ONE"))
 assert(run_command:find("%-arch arm64"))
+
+-- Keep fixture arguments separate even when paths contain spaces.
+local args = { t:tmp("script with spaces.lua"), "assert" }
+local probe = t:tmp("arm64/probe")
+build.compile_and_run_c(t, probe, "fixture.c", {
+  args = args, env = { TEST_ARCH = "arm64" }, timeout = "60s"
+})
+assert(#run_command == 3 and run_command[1] == probe)
+assert(run_command[2] == args[1] and run_command[3] == args[2])
+assert(#args == 2 and run_options.env.TEST_ARCH == "arm64")
+assert(run_options.timeout == "60s")
 
 local archive = utils.read_file(src .. "/libluajit.a")
 local runtime = utils.read_file(src .. "/luajit")

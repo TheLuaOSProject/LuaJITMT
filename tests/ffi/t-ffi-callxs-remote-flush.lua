@@ -3,6 +3,9 @@ local threading = require("threading")
 
 local scalar_only = jit.arch == "arm64" and jit.os == "OSX" and
                     os.getenv("LJ_M7_FFI_CALLXS_ARM64_SCALAR") == "1"
+local metacall_race_x64 = jit.arch == "x64" and
+  os.getenv("LJ_M7_FFI_CALLXS_METACALL_RACE") == "1"
+local race_only = scalar_only or metacall_race_x64
 if jit.arch ~= "x64" and not scalar_only then
   print("t-ffi-callxs-remote-flush SKIP: unsupported lowering")
   return
@@ -27,7 +30,7 @@ _Bool lj_callxs_flush_bool_maybe_block(int32_t, int32_t);
 local so = assert(os.getenv("LJ_M7_FFI_CALLXS_FLUSH_SO"))
 local lib = ffi.load(so)
 local scalar_fn_mt, scalar_fn_mm, scalar_fn_replacement
-if scalar_only then
+if race_only then
   scalar_fn_mt = debug.getmetatable(
     lib.lj_callxs_flush_identity_maybe_block)
   scalar_fn_mm = rawget(scalar_fn_mt, "__call")
@@ -46,6 +49,9 @@ local worker = threading.spawn(function(ready_ch, start_ch, so_path)
   local vmdef = require("jit.vmdef")
   local scalar_only = jit.arch == "arm64" and jit.os == "OSX" and
                       os.getenv("LJ_M7_FFI_CALLXS_ARM64_SCALAR") == "1"
+  local metacall_race_x64 = jit.arch == "x64" and
+    os.getenv("LJ_M7_FFI_CALLXS_METACALL_RACE") == "1"
+  local race_only = scalar_only or metacall_race_x64
 
   ffi.cdef [[
   void lj_callxs_flush_configure(int32_t, int32_t);
@@ -68,7 +74,7 @@ int32_t lj_callxs_flush_generated_count(void);
     lj_callxs_flush_aggregate_maybe_block(double, int32_t);
   ]]
   local worker_lib = ffi.load(so_path)
-  local scalar_fn = scalar_only and
+  local scalar_fn = race_only and
     worker_lib.lj_callxs_flush_identity_maybe_block or
     worker_lib.lj_callxs_flush_maybe_block
   local pointer_fn, bool_fn, aggregate_fn
@@ -106,6 +112,45 @@ int32_t lj_callxs_flush_generated_count(void);
     end
     return true
   end
+
+  local function run_scalar_metacall_race(fn, n)
+    for i = 1, n do
+      if fn(i) ~= i then return false end
+    end
+    return true
+  end
+  local function run_scalar_metacall_reverse_race(fn, n)
+    for i = 1, n do
+      if fn(i) ~= i + 0x100000 then return false end
+    end
+    return true
+  end
+  local function run_scalar_metacall_nonfunction(fn)
+    return pcall(function()
+      local sum = 0
+      for i = 1, 8 do sum = sum + fn(i) end
+      return sum
+    end)
+  end
+  local function run_until_cdata_capture(run, expected)
+    call_race_test.arm()
+    local attempts = 0
+    for attempt = 1, 8 do
+      attempts = attempt
+      jit.flush()
+      jit.opt.start("hotloop=1", "hotexit=1")
+      local result, extra = run(scalar_fn, 64)
+      local state = call_race_test.state()
+      if not state.recorder_armed or state.recorder_consumed > 0 then
+        return result, attempts, state, extra
+      end
+      if result ~= expected then
+        return result, attempts, state, extra
+      end
+    end
+    return nil, attempts, call_race_test.state()
+  end
+  jit.off(run_until_cdata_capture, true)
   local function publish_trace_ranges()
     worker_lib.lj_callxs_flush_clear_traces()
     local count = 0
@@ -163,19 +208,24 @@ int32_t lj_callxs_flush_generated_count(void);
   end
   jit.off(assert_aggregate, true)
 
-  if scalar_only then jit.on() end
+  if race_only then jit.on() end
   jit.flush()
   jit.opt.start("hotloop=1", "hotexit=1")
-  if scalar_only then
+  if race_only then
     worker_lib.lj_callxs_flush_configure(-2147483647 - 1, 0)
     for _ = 1, 80 do
       assert(run_scalar_arm64(scalar_fn, 8))
     end
     local scalar_xsave = trace_op_count("XSAVE ")
     local scalar_callxs = trace_op_count("CALLXS")
-    assert(scalar_xsave == 2 and scalar_callxs == 2,
-           ("wrong ARM64 scalar CALLXS lifecycle: %d/%d"):format(
-             scalar_xsave, scalar_callxs))
+    if scalar_only then
+      assert(scalar_xsave == 2 and scalar_callxs == 2,
+             ("wrong ARM64 scalar CALLXS lifecycle: %d/%d"):format(
+               scalar_xsave, scalar_callxs))
+    else
+      assert(scalar_xsave > 0 and scalar_callxs > 0,
+             "x64 cdata __call did not publish scalar CALLXS")
+    end
     assert(ready_ch:send({
       phase = "scalar_ready",
       scalar_xsave = scalar_xsave,
@@ -195,15 +245,108 @@ int32_t lj_callxs_flush_generated_count(void);
     assert(ok == true and command == "race_metacall")
     assert(ready_ch:send({ phase = "metacall_race_started" }, 10) == true)
     local alternate_results = 0
-    for _ = 1, 20000 do
-      if not run_scalar_arm64(scalar_fn, 8) then
-        alternate_results = alternate_results + 1
+    local capture_state, capture_attempts
+    if type(call_race_test) == "table" then
+      local result
+      result, capture_attempts, capture_state =
+        run_until_cdata_capture(run_scalar_metacall_race, true)
+      alternate_results = result and 0 or 1
+    else
+      for _ = 1, 20000 do
+        if not run_scalar_arm64(scalar_fn, 8) then
+          alternate_results = alternate_results + 1
+        end
       end
     end
     assert(ready_ch:send({
       phase = "metacall_race_done",
       alternate_results = alternate_results,
+      capture_attempts = capture_attempts,
+      capture_state = capture_state,
     }, 10) == true)
+
+    if type(call_race_test) == "table" then
+      command, ok = start_ch:recv(10)
+      if ok == true and command == "abort_race" then
+        assert(ready_ch:send({ phase = "metacall_race_aborted" }, 10) == true)
+        return { scalar = false }
+      end
+      assert(ok == true and command == "race_metacall_reverse")
+      assert(ready_ch:send({ phase = "metacall_reverse_race_started" }, 10) == true)
+      local result
+      result, capture_attempts, capture_state =
+        run_until_cdata_capture(run_scalar_metacall_reverse_race, true)
+      alternate_results = result and 0 or 1
+      assert(ready_ch:send({
+        phase = "metacall_reverse_race_done",
+        alternate_results = alternate_results,
+        capture_attempts = capture_attempts,
+        capture_state = capture_state,
+      }, 10) == true)
+
+      command, ok = start_ch:recv(10)
+      if ok == true and command == "abort_race" then
+        assert(ready_ch:send({ phase = "metacall_race_aborted" }, 10) == true)
+        return { scalar = false }
+      end
+      assert(ok == true and command == "race_metacall_nonfunction")
+      assert(ready_ch:send({ phase = "metacall_nonfunction_started" }, 10) == true)
+      local nonfunction_run = function(fn)
+        return run_scalar_metacall_nonfunction(fn)
+      end
+      jit.off(nonfunction_run, true)
+      local error_ok, call_error
+      error_ok, capture_attempts, capture_state, call_error =
+        run_until_cdata_capture(nonfunction_run, true)
+      assert(ready_ch:send({
+        phase = "metacall_nonfunction_done",
+        error_ok = error_ok,
+        call_error = tostring(call_error),
+        capture_attempts = capture_attempts,
+        capture_state = capture_state,
+      }, 10) == true)
+
+      command, ok = start_ch:recv(10)
+      if ok == true and command == "abort_race" then
+        assert(ready_ch:send({ phase = "metacall_race_aborted" }, 10) == true)
+        return { scalar = false }
+      end
+      assert(ok == true and command == "rearm_scalar_after_race")
+      local rerecorded_callxs, rerecorded_xsave = 0, 0
+      local function rerecord_trace(what, tr)
+        if what ~= "stop" then return end
+        local info = util.traceinfo(tr)
+        if not info then return end
+        local has_callxs, has_xsave = false, false
+        for ref = 1, info.nins do
+          local _, ot = util.traceir(tr, ref)
+          if ot then
+            local opidx = bit.rshift(ot, 8)
+            local op = vmdef.irnames:sub(opidx * 6 + 1, opidx * 6 + 6)
+            if op == "CALLXS" then has_callxs = true end
+            if op == "XSAVE " then has_xsave = true end
+          end
+        end
+        if has_callxs then
+          local code, addr = util.tracemc(tr)
+          if code and worker_lib.lj_callxs_flush_add_trace(addr, #code) == 1 then
+            rerecorded_callxs = rerecorded_callxs + 1
+            if has_xsave then rerecorded_xsave = rerecorded_xsave + 1 end
+          end
+        end
+      end
+      jit.off(rerecord_trace, true)
+      jit.attach(rerecord_trace, "trace")
+      for _ = 1, 80 do assert(run_scalar_arm64(scalar_fn, 8)) end
+      jit.attach(rerecord_trace)
+      assert(rerecorded_callxs > 0 and rerecorded_xsave > 0,
+             "stable cdata __call did not publish fresh native CALLXS after races")
+      assert(ready_ch:send({
+        phase = "scalar_rerecorded",
+        callxs_traces = rerecorded_callxs,
+        xsave_traces = rerecorded_xsave,
+      }, 10) == true)
+    end
 
     command, ok = start_ch:recv(10)
     assert(ok == true and command == "block_scalar")
@@ -325,7 +468,7 @@ int32_t lj_callxs_flush_generated_count(void);
   }
 end, ready, start, so)
 
-if scalar_only then
+if race_only then
   local scalar_ready, scalar_ready_ok = ready:recv(10)
   if scalar_ready_ok ~= true or type(scalar_ready) ~= "table" then
     local joined, worker_error = worker:join(1)
@@ -333,10 +476,63 @@ if scalar_only then
       tostring(joined), tostring(worker_error)))
   end
   assert(scalar_ready.phase == "scalar_ready")
-  assert(scalar_ready.scalar_xsave == 2 and scalar_ready.scalar_callxs == 2)
+  if scalar_only then
+    assert(scalar_ready.scalar_xsave == 2 and scalar_ready.scalar_callxs == 2)
+  else
+    assert(scalar_ready.scalar_xsave > 0 and scalar_ready.scalar_callxs > 0)
+  end
 
   assert(type(scalar_fn_mt) == "table" and
          type(scalar_fn_mm) == "function")
+  local function capture_state_text(state, attempts)
+    if type(state) ~= "table" then return "no recorder state" end
+    return ("attempts=%s recorder=%s/%s/%s armed=%s vm=%s/%s/%s"):format(
+      tostring(attempts), tostring(state.recorder_entries),
+      tostring(state.recorder_samples), tostring(state.recorder_consumed),
+      tostring(state.recorder_armed), tostring(state.vm_capture_calls),
+      tostring(state.vm_capture_matches), tostring(state.vm_capture_pauses))
+  end
+  local function await_capture_seam(done_phase, label)
+    local pause_deadline = threading.now() + 10
+    local early_done
+    while not call_race_test.paused() and threading.now() < pause_deadline do
+      early_done = ready:recv(0.001)
+      if type(early_done) == "table" and early_done.phase == done_phase then
+        break
+      end
+    end
+    if call_race_test.paused() then return end
+    call_race_test.abort()
+    local done, done_ok
+    if type(early_done) == "table" and early_done.phase == done_phase then
+      done, done_ok = early_done, true
+    else
+      done, done_ok = ready:recv(10)
+    end
+    if type(done) == "table" and done.phase == done_phase then
+      call_race_test.abort()
+      assert(start:send("abort_race", 10) == true)
+      local aborted, aborted_ok = ready:recv(10)
+      assert(aborted_ok == true and type(aborted) == "table" and
+             aborted.phase == "metacall_race_aborted",
+             "worker failed to acknowledge race abort")
+      error(("VM did not reach %s after %s; %s"):format(
+        label, done_phase, capture_state_text(done.capture_state,
+                                              done.capture_attempts)))
+    end
+    error(("VM did not reach %s within 10s (worker completion=%s): %s"):format(
+      label, tostring(done_ok), capture_state_text(call_race_test.state(),
+                                                    "timeout")))
+  end
+  local function assert_capture_witness(done, label)
+    local state = done.capture_state
+    assert(type(state) == "table" and state.recorder_consumed == 1 and
+           state.vm_capture_matches == 1 and state.vm_capture_pauses == 1,
+           ("%s missed its exact recorder-to-VM seam: %s"):format(
+             label, capture_state_text(state, done.capture_attempts)))
+    print(("cdata __call capture %s: %s"):format(
+      label, capture_state_text(state, done.capture_attempts)))
+  end
   rawset(scalar_fn_mt, "__call", scalar_fn_replacement)
   assert(start:send("guard_metacall", 10) == true)
   local guarded, guarded_ok = ready:recv(10)
@@ -344,19 +540,98 @@ if scalar_only then
   assert(guarded.result == false,
          "cdata __call identity guard ignored a stable replacement")
 
+  if type(call_race_test) == "table" then
+    rawset(scalar_fn_mt, "__call", scalar_fn_mm)
+  end
   assert(start:send("race_metacall", 10) == true)
   local race_started, race_started_ok = ready:recv(10)
+  if race_started_ok ~= true or type(race_started) ~= "table" then
+    local joined, worker_error = worker:join(1)
+    error(("worker failed before deterministic metacall seam " ..
+           "(joined=%s): %s"):format(tostring(joined),
+                                     tostring(worker_error)))
+  end
   assert(race_started_ok == true and
          race_started.phase == "metacall_race_started")
-  for i = 1, 20000 do
-    rawset(scalar_fn_mt, "__call",
-           i % 2 == 0 and scalar_fn_replacement or scalar_fn_mm)
+  if type(call_race_test) == "table" then
+    await_capture_seam("metacall_race_done",
+                       "post-recorder cdata __call capture seam")
+    rawset(scalar_fn_mt, "__call", scalar_fn_replacement)
+    call_race_test.release()
+  else
+    for i = 1, 20000 do
+      rawset(scalar_fn_mt, "__call",
+             i % 2 == 0 and scalar_fn_replacement or scalar_fn_mm)
+    end
+    rawset(scalar_fn_mt, "__call", scalar_fn_mm)
   end
-  rawset(scalar_fn_mt, "__call", scalar_fn_mm)
   local race_done, race_done_ok = ready:recv(10)
   assert(race_done_ok == true and race_done.phase == "metacall_race_done")
+  if type(call_race_test) == "table" then
+    assert_capture_witness(race_done, "forward cdata __call capture")
+  end
   assert(race_done.alternate_results > 0,
-         "cdata __call race never observed the replacement")
+         "VM did not execute the peer-installed cdata __call replacement")
+  rawset(scalar_fn_mt, "__call", scalar_fn_mm)
+
+  if type(call_race_test) == "table" then
+    rawset(scalar_fn_mt, "__call", scalar_fn_replacement)
+    assert(start:send("race_metacall_reverse", 10) == true)
+    local reverse_started, reverse_started_ok = ready:recv(10)
+    if reverse_started_ok ~= true or type(reverse_started) ~= "table" then
+      local joined, worker_error = worker:join(1)
+      error(("worker failed before reverse deterministic seam " ..
+             "(joined=%s): %s"):format(tostring(joined),
+                                       tostring(worker_error)))
+    end
+    assert(reverse_started.phase == "metacall_reverse_race_started")
+    await_capture_seam("metacall_reverse_race_done",
+                       "reverse post-recorder cdata __call capture seam")
+    rawset(scalar_fn_mt, "__call", scalar_fn_mm)
+    call_race_test.release()
+    local reverse_done, reverse_done_ok = ready:recv(10)
+    assert(reverse_done_ok == true and
+           reverse_done.phase == "metacall_reverse_race_done")
+    assert_capture_witness(reverse_done, "reverse cdata __call capture")
+    assert(reverse_done.alternate_results > 0,
+           "VM did not execute peer-installed C __call after Lua sample")
+    rawset(scalar_fn_mt, "__call", scalar_fn_mm)
+
+    assert(start:send("race_metacall_nonfunction", 10) == true)
+    local error_started, error_started_ok = ready:recv(10)
+    if error_started_ok ~= true or type(error_started) ~= "table" then
+      local joined, worker_error = worker:join(1)
+      error(("worker failed before nonfunction deterministic seam " ..
+             "(joined=%s): %s"):format(tostring(joined),
+                                       tostring(worker_error)))
+    end
+    assert(error_started.phase == "metacall_nonfunction_started")
+    await_capture_seam("metacall_nonfunction_done",
+                       "nonfunction post-recorder capture seam")
+    rawset(scalar_fn_mt, "__call", 17)
+    call_race_test.release()
+    local error_done, error_done_ok = ready:recv(10)
+    assert(error_done_ok == true and
+           error_done.phase == "metacall_nonfunction_done")
+    assert_capture_witness(error_done, "nonfunction cdata __call capture")
+    assert(error_done.error_ok == false and
+           error_done.call_error:find("call", 1, true),
+           "mismatched nonfunction __call did not raise the normal call error")
+    rawset(scalar_fn_mt, "__call", scalar_fn_mm)
+
+    -- A second native blocker call must use code published after both aborts.
+    jit.flush()
+    assert(start:send("rearm_scalar_after_race", 10) == true)
+    local rerecorded, rerecorded_ok = ready:recv(10)
+    if rerecorded_ok ~= true or type(rerecorded) ~= "table" then
+      local joined, worker_error = worker:join(1)
+      error(("worker failed while re-recording after metacall races " ..
+             "(joined=%s): %s"):format(tostring(joined),
+                                       tostring(worker_error)))
+    end
+    assert(rerecorded.phase == "scalar_rerecorded" and
+           rerecorded.callxs_traces > 0 and rerecorded.xsave_traces > 0)
+  end
 
   -- Block the eighth call after the already-recorded loop backedge. Its result
   -- needs no GC root, isolating the remote native-frame handshake.
@@ -372,6 +647,10 @@ if scalar_only then
          "generated scalar CALLXS did not enter the blocker")
   assert(lib.lj_callxs_flush_entry_count() == 1,
          "blocking scalar call was entered more than once")
+  if type(call_race_test) == "table" then
+    assert(lib.lj_callxs_flush_generated_count() == 1,
+           "post-race scalar blocker did not run from newly published mcode")
+  end
   assert(lib.lj_callxs_flush_effect_count() == 0,
          "blocking scalar call completed before remote pressure")
 

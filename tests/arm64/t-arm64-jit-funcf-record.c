@@ -24,6 +24,7 @@
 #include "lj_asm.h"
 #include "lj_bc.h"
 #include "lj_buf.h"
+#include "lj_dispatch.h"
 #include "lj_func.h"
 #include "lj_gc2.h"
 #include "lj_ir.h"
@@ -416,6 +417,7 @@ static void test_funcf_entry_view_preflight(GCtrace *T, GCproto *pt)
   view.snap = trace_snap_acq(T);
   view.snapmap = trace_snapmap_acq(T);
   view.proto_bc = proto_bc(pt);
+  view.proto = pt;
   view.nins = trace_nins_acq(T);
   view.nk = trace_nk_acq(T);
   view.nsnap = trace_nsnap_acq(T);
@@ -429,11 +431,13 @@ static void test_funcf_entry_view_preflight(GCtrace *T, GCproto *pt)
   assert(!lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
 }
 
-static LJTraceRootEntry invoke_funcf_entry_helper(lua_State *L, GCfunc *fn,
-	GCtrace *T)
+static LJTraceRootEntry invoke_funcf_entry_helper_top(lua_State *L,
+	GCfunc *fn, GCtrace *T, int stale_top, int bad_frame_top)
 {
   TGState *tg = L2TG(L);
   TValue saved_func;
+  TValue *saved_top = L->top;
+  TValue *frame_top = L->base + funcproto(fn)->framesize;
   int32_t saved_vmstate = lj_tg_vmstate_load_acq(tg);
   lua_State *saved_tmpbuf_L = sbufL(&tg->tmpbuf);
   const BCIns *pc = trace_startpc_acq(T);
@@ -443,9 +447,13 @@ static LJTraceRootEntry invoke_funcf_entry_helper(lua_State *L, GCfunc *fn,
   copyTV(L, &saved_func, L->base-2);
   setfuncV(L, L->base-2, fn);
   assert(curr_func(L) == fn);
+  if (stale_top)
+    L->top = L->base - 1;
+  if (bad_frame_top)
+    frame_top--;
   lj_tg_vmstate_store_rel(tg, (int32_t)~LJ_VMST_INTERP);
   entry = lj_trace_enter_root(L2J(L), pc, trace_traceno_acq(T),
-	L, L->base, live);
+	L, L->base, live, frame_top, 0);
   if (entry.trace != NULL) {
     assert(entry.trace == T && entry.target != NULL);
     assert((uintptr_t)lj_ptr_strip(entry.target) ==
@@ -456,8 +464,32 @@ static LJTraceRootEntry invoke_funcf_entry_helper(lua_State *L, GCfunc *fn,
   assert(lj_tg_load_jit_base(tg) == NULL);
   setsbufL(&tg->tmpbuf, saved_tmpbuf_L);
   lj_tg_vmstate_store_rel(tg, saved_vmstate);
+  L->top = saved_top;
   copyTV(L, L->base-2, &saved_func);
   return entry;
+}
+
+static LJTraceRootEntry invoke_funcf_entry_helper(lua_State *L, GCfunc *fn,
+	GCtrace *T)
+{
+  return invoke_funcf_entry_helper_top(L, fn, T, 0, 0);
+}
+
+static void test_funcf_stale_top_geometry(lua_State *L, GCfunc *fn,
+	GCtrace *T)
+{
+  LJTraceRootEntry entry;
+  lj_trace_test_root_entry_reset();
+  entry = invoke_funcf_entry_helper_top(L, fn, T, 1, 0);
+  assert(entry.trace == T && entry.target != NULL);
+  assert(lj_trace_test_root_entry_publishes() == 1);
+  assert(lj_trace_test_root_entry_cleanups() == 0);
+
+  lj_trace_test_root_entry_reset();
+  entry = invoke_funcf_entry_helper_top(L, fn, T, 1, 1);
+  assert(entry.trace == NULL && entry.target == NULL);
+  assert(lj_trace_test_root_entry_publishes() == 0);
+  assert(lj_trace_test_root_entry_cleanups() == 0);
 }
 
 static void expect_funcf_entry_reject(lua_State *L, GCfunc *fn, GCtrace *T)
@@ -797,6 +829,7 @@ static void run_positive(void)
   assert(T == expect_published_true(L, pt, startins));
   test_funcf_entry_view_preflight(T, pt);
   expect_native_jfuncf_calls(L, "__arm64_funcf_true");
+  test_funcf_stale_top_geometry(L, fn, T);
   test_funcf_metadata_certificate(L, fn, T);
   test_funcf_body_certificate(L, fn, T);
   test_funcf_generation_race(L, fn, T, (BCIns *)&proto_bc(pt)[0],
@@ -826,6 +859,70 @@ static void run_positive(void)
   assert(trace_startpc_acq(T) == startpc);
   assert(T == expect_published_true(L, pt, startins));
   expect_native_jfuncf_calls(L, "__arm64_funcf_true");
+  lua_close(L);
+}
+
+/* A disabled unsupported FUNCF still enters through its hot opcode once.
+** Force that exact hashed bucket to underflow, then verify the lazy NOJIT
+** patch prevents every later call from generating another hot event. */
+static void test_disabled_unsupported_funcf_hotpatch(void)
+{
+  const char *name = "__arm64_disabled_unsupported";
+  lua_State *L = luaL_newstate();
+  jit_State *J;
+  GCproto *pt;
+  const BCIns *bc;
+  uint32_t bucket;
+  HotCount after_patch;
+  unsigned i;
+  assert(L != NULL);
+  luaL_openlibs(L);
+  run_lua(L,
+    "collectgarbage('collect'); collectgarbage('stop'); "
+    "jit.flush(); jit.on(); jit.opt.start('hotloop=1')\n"
+    "function __arm64_disabled_unsupported(a,b) return a==b end\n"
+    "jit.off(__arm64_disabled_unsupported,true)\n");
+  J = L2J(L);
+  pt = global_proto(L, name);
+  bc = proto_bc(pt);
+  assert(bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[0])) == BC_FUNCF);
+  assert((pt->flags & PROTO_NOJIT) != 0);
+  bucket = (u32ptr(bc+1) >> 2) & (HOTCOUNT_SIZE-1u);
+  assert(hotcount_setl(G(L), L, bc+1, 1));
+
+  lua_getglobal(L, name);
+  lua_pushinteger(L, 7);
+  lua_pushinteger(L, 7);
+  assert(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  assert(lua_toboolean(L, -1));
+  lua_pop(L, 1);
+  assert(bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[0])) == BC_FUNCF);
+  assert(L2TG(L)->hotcount[bucket] == 0);
+  lua_getglobal(L, name);
+  lua_pushinteger(L, 7);
+  lua_pushinteger(L, 7);
+  assert(lua_pcall(L, 2, 1, 0) == LUA_OK);
+  assert(lua_toboolean(L, -1));
+  lua_pop(L, 1);
+  if (bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[0])) != BC_IFUNCF)
+    fprintf(stderr, "NOJIT TEST op=%u flags=%x slot=%u counter=%u phase=%u state=%u token=%u\n",
+            (unsigned)bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[0])),
+            (unsigned)pt->flags, bucket, (unsigned)L2TG(L)->hotcount[bucket],
+            (unsigned)gc2_phase_acq(G(L)),
+            (unsigned)lj_trace_state_load(J), (unsigned)jit_token_acq(G(L)));
+  assert(bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[0])) == BC_IFUNCF);
+  assert((pt->flags & PROTO_ILOOP) != 0);
+  after_patch = L2TG(L)->hotcount[bucket];
+  for (i = 0; i < 8; i++) {
+    lua_getglobal(L, name);
+    lua_pushinteger(L, (lua_Integer)i);
+    lua_pushinteger(L, (lua_Integer)i);
+    assert(lua_pcall(L, 2, 1, 0) == LUA_OK);
+    assert(lua_toboolean(L, -1));
+    lua_pop(L, 1);
+  }
+  assert(L2TG(L)->hotcount[bucket] == after_patch);
+  assert(!trace_runnable_acq(traceref_safe(J, 1), 1));
   lua_close(L);
 }
 
@@ -997,6 +1094,16 @@ static void call_scalar_number(lua_State *L, const char *name,
   lua_pop(L, 1);
 }
 
+static void call_scalar_type_exit(lua_State *L, const char *name)
+{
+  int status;
+  lua_getglobal(L, name);
+  lua_pushstring(L, "not-a-number");
+  status = lua_pcall(L, 1, 1, 0);
+  assert(status != LUA_OK);
+  lua_pop(L, 1);
+}
+
 static void run_scalar_native(const char *name, const char *definition,
 	 lua_Number a, lua_Number b, int nargs, lua_Number want)
 {
@@ -1010,6 +1117,15 @@ static void run_scalar_native(const char *name, const char *definition,
   run_lua(L,
     "collectgarbage('stop'); jit.flush(); jit.on()\n"
     "jit.opt.start('hotloop=1','hotexit=1','maxtrace=4')\n");
+  run_lua(L,
+	"local threading=require('threading'); "
+	"_G.__funcf_ready=threading.channel(1); "
+	"_G.__funcf_stop=threading.channel(1); "
+	"_G.__funcf_peer=assert(threading.spawn(function(ready,stop) "
+	"assert(ready:send(true,5)); "
+	"assert(select(2,stop:recv(60))); return true end,"
+	"__funcf_ready,__funcf_stop)); "
+	"assert(select(2,__funcf_ready:recv(5)))\n");
   run_lua(L, definition);
   J = L2J(L);
   pt = global_proto(L, name);
@@ -1021,7 +1137,7 @@ static void run_scalar_native(const char *name, const char *definition,
     }
   }
   if (T == NULL || trace_startins_acq(T) == 0)
-    fprintf(stderr, "FUNCF scalar did not publish: %s\n", name);
+	fprintf(stderr, "FUNCF scalar did not publish: %s\n", name);
   assert(T != NULL && trace_startins_acq(T) != 0);
   assert(bc_op(trace_startins_acq(T)) == BC_FUNCF);
   assert(bc_op((BCIns)la_load32_acq(
@@ -1039,6 +1155,7 @@ static void run_scalar_native(const char *name, const char *definition,
     view.snap = trace_snap_acq(T);
     view.snapmap = trace_snapmap_acq(T);
     view.proto_bc = proto_bc(pt);
+    view.proto = pt;
     view.nins = trace_nins_acq(T);
     view.nk = trace_nk_acq(T);
     view.nsnap = trace_nsnap_acq(T);
@@ -1161,12 +1278,107 @@ static void run_scalar_native(const char *name, const char *definition,
 	ir[mul].r = saved_reg;
 	assert(lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
     }
+    if (strcmp(name, "__arm64_funcf_immediate") == 0) {
+	LJArm64IRReject reject;
+	GCtrace semantic = *T;
+	jit_State proofJ = *J;
+	IRRef semantic_nins, kref, literalop = 0, literalref = 0;
+	IRRef operand, saved_operand;
+	uint64_t saved_bits;
+	BCIns liveins;
+	assert(lj_asm_arm64_postra_funcf_entry_admit(
+	  &view, live, &semantic_nins));
+	assert(view.nk > 0);
+	semantic.ir = ir;
+	semantic.nins = semantic_nins;
+	proofJ.parent = 0;
+	proofJ.exitno = 0;
+	proofJ.loopref = 0;
+	proofJ.pt = pt;
+	proofJ.startpc = trace_startpc_acq(T);
+	proofJ.baseslot = 1u+LJ_FR2;
+	proofJ.framedepth = 0;
+	proofJ.retdepth = 0;
+	liveins = (BCIns)la_load32_acq((const uint32_t *)proto_bc(pt));
+	la_store32_rel((uint32_t *)(void *)proto_bc(pt), trace_startins_acq(T));
+	assert(lj_asm_arm64_ir_admit(&proofJ, &semantic, &reject));
+	for (kref = view.nk; kref < REF_TRUE; kref++)
+	  if (ir_load_acq(&ir[kref]).o == IR_KNUM) break;
+	assert(kref+1u < REF_TRUE);
+	for (ref = REF_FIRST; ref < semantic_nins; ref++) {
+	  IRIns ins = ir_load_acq(&ir[ref]);
+	  if (ins.op1 == kref || ins.op2 == kref) {
+	    literalop = ref;
+	    literalref = ins.op1 == kref ? ins.op1 : ins.op2;
+	    operand = ins.op1 == kref ? 1u : 2u;
+	    break;
+	  }
+	}
+	assert(literalop != 0 && literalref == kref);
+	saved_bits = ir_knum(&ir[kref])->u64;
+	ir_knum(&ir[kref])->u64 ^= 1u;
+	assert(!lj_asm_arm64_ir_admit(&proofJ, &semantic, &reject));
+	ir_knum(&ir[kref])->u64 = saved_bits;
+	saved_operand = operand == 1u ? ir[ literalop ].op1 : ir[literalop].op2;
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)(kref+1u);
+	else ir[literalop].op2 = (IRRef1)(kref+1u);
+	assert(!lj_asm_arm64_ir_admit(&proofJ, &semantic, &reject));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)REF_BASE;
+	else ir[literalop].op2 = (IRRef1)REF_BASE;
+	assert(!lj_asm_arm64_ir_admit(&proofJ, &semantic, &reject));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)(view.nk-1u);
+	else ir[literalop].op2 = (IRRef1)(view.nk-1u);
+	assert(!lj_asm_arm64_ir_admit(&proofJ, &semantic, &reject));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)REF_TRUE;
+	else ir[literalop].op2 = (IRRef1)REF_TRUE;
+	assert(!lj_asm_arm64_ir_admit(&proofJ, &semantic, &reject));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)saved_operand;
+	else ir[literalop].op2 = (IRRef1)saved_operand;
+	la_store32_rel((uint32_t *)(void *)proto_bc(pt),
+		trace_startins_acq(T));
+	assert(lj_asm_arm64_ir_admit(&proofJ, &semantic, &reject));
+	la_store32_rel((uint32_t *)(void *)proto_bc(pt), liveins);
+	ir_knum(&ir[kref])->u64 ^= 1u;
+	assert(!lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
+	ir_knum(&ir[kref])->u64 = saved_bits;
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)(kref+1u);
+	else ir[literalop].op2 = (IRRef1)(kref+1u);
+	assert(!lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)REF_BASE;
+	else ir[literalop].op2 = (IRRef1)REF_BASE;
+	assert(!lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)(view.nk-1u);
+	else ir[literalop].op2 = (IRRef1)(view.nk-1u);
+	assert(!lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)REF_TRUE;
+	else ir[literalop].op2 = (IRRef1)REF_TRUE;
+	assert(!lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
+	if (operand == 1u) ir[literalop].op1 = (IRRef1)saved_operand;
+	else ir[literalop].op2 = (IRRef1)saved_operand;
+	assert(lj_asm_arm64_postra_funcf_entry_admit(&view, live, NULL));
+    }
   }
+  lj_trace_test_reset_exit_stats();
   lj_trace_test_root_entry_reset();
   call_scalar_number(L, name, a, b, nargs, want);
   assert(lj_trace_test_root_entry_publishes() == 1);
   assert(lj_trace_test_root_entry_cleanups() == 0);
   assert(lj_trace_test_exit_calls() == 0);
+  if (strcmp(name, "__arm64_funcf_immediate") == 0) {
+	lua_gc(L, LUA_GCCOLLECT, 0);
+	assert(trace_runnable_acq(traceref_safe(J, 1), 1));
+	lj_trace_test_root_entry_reset();
+	call_scalar_number(L, name, a, b, nargs, want);
+	assert(lj_trace_test_root_entry_publishes() == 1);
+	lj_trace_test_reset_exit_stats();
+	call_scalar_type_exit(L, name);
+	assert(lj_trace_test_exit_calls() >= 1);
+  }
+
+  run_lua(L,
+	"assert(__funcf_stop:send(true,5)); "
+	"local joined,result=__funcf_peer:join(5); "
+	"assert(joined and result)\n");
   lua_close(L);
 }
 
@@ -1262,6 +1474,30 @@ static void run_scalar_positives(void)
   run_scalar_native("__arm64_funcf_live_interference",
 	"function __arm64_funcf_live_interference(a,b) local x=a+b; local y=x*a; return x+y end\n",
 	3, 2, 2, 20);
+  run_scalar_native("__arm64_funcf_immediate",
+	"function __arm64_funcf_immediate(x) return x*.5+1.25 end\n",
+	11.5, 0, 1, 7.0);
+  run_scalar_native("__arm64_funcf_integer_knum",
+	"function __arm64_funcf_integer_knum(x) return x*.5+1 end\n",
+	11.5, 0, 1, 6.75);
+  run_scalar_native("__arm64_funcf_addvn",
+	"function __arm64_funcf_addvn(x) return x+1.25 end\n",
+	11.5, 0, 1, 12.75);
+  run_scalar_native("__arm64_funcf_subvn",
+	"function __arm64_funcf_subvn(x) return x-1.25 end\n",
+	11.5, 0, 1, 10.25);
+  run_scalar_native("__arm64_funcf_subnv",
+	"function __arm64_funcf_subnv(x) return 1.25-x end\n",
+	11.5, 0, 1, -10.25);
+  run_scalar_native("__arm64_funcf_divvn",
+	"function __arm64_funcf_divvn(x) return x/1.25 end\n",
+	11.5, 0, 1, 9.2);
+  run_scalar_native("__arm64_funcf_divnv",
+	"function __arm64_funcf_divnv(x) return 1.25/x end\n",
+	11.5, 0, 1, 1.25/11.5);
+  run_scalar_native("__arm64_funcf_addnv",
+	"function __arm64_funcf_addnv(x) return 1.25+x end\n",
+	11.5, 0, 1, 12.75);
   run_integer_addov_native();
 }
 
@@ -1270,6 +1506,7 @@ int main(int argc, char **argv)
   assert(argc == 2);
   assert(strcmp(argv[1], "default") == 0 ||
 	 strcmp(argv[1], "randomized") == 0);
+  test_disabled_unsupported_funcf_hotpatch();
   run_positive();
   run_scalar_positives();
   run_rejections();

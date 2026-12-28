@@ -25,10 +25,18 @@ LJ_FUNC_NORET void lj_trace_err_info(jit_State *J, TraceError e);
 
 /* Trace management. */
 #if LJ_TARGET_ARM64
+/* Fixed scalar result vectors shared by recorder, runtime frame checks and
+** independent ARM64 IR admission. Wider/open result shapes remain closed. */
+#define LJ_TRACE_ARM64_LUA_LEAF_MAX_RESULTS 3u
+
 /* Bounded, fixed-arity Lua leaf with no shared state or control-flow effects.
 ** The caller keeps the closure/prototype resident under the recorder token or
 ** the published trace's GC2 lease. Snapshot admission remains separate. */
 LJ_FUNC int lj_trace_arm64_lua_leaf(const GCfunc *fn);
+LJ_FUNC MSize lj_trace_arm64_lua_leaf_nresults(const GCfunc *fn);
+LJ_FUNC int lj_trace_arm64_lua_leaf_forward_call(const GCfunc *forward,
+                                                  const GCfunc *target,
+                                                  MSize nargs);
 
 /* AAPCS64 returns this 16-byte non-HFA aggregate in x0/x1. The ARM64 VM keeps
 ** x0 as the exact trace identity (and PAUTH modifier) and branches through x1
@@ -43,7 +51,8 @@ LJ_STATIC_ASSERT(offsetof(LJTraceRootEntry, target) == 8);
 
 LJ_FUNCA LJTraceRootEntry LJ_FASTCALL
 lj_trace_enter_root(jit_State *J, const BCIns *pc, TraceNo traceno,
-		    lua_State *L, TValue *base, BCIns sourceins);
+		    lua_State *L, TValue *base, BCIns sourceins,
+		    TValue *frame_top, uint32_t entry_mode);
 
 /* Read-only first-level ARM64 side-recording checkpoint. The caller must keep
 ** trace metadata resident with either a GC2 SMR reader or the recorder token.
@@ -81,6 +90,17 @@ LJ_FUNC int lj_trace_arm64_side_parent_snapshot(jit_State *J,
 	struct LJArm64SideParentSnapshot *snapshot);
 LJ_FUNC LJTraceArm64SideParentResult
 lj_trace_arm64_side_parent_revalidate(jit_State *J);
+#if defined(LJ_TRACE_TEST_HELPERS) && LJ_TARGET_ARM64 && \
+    LJ_ARM64_JIT_EXIT_TARGET_SLOTS
+/* Verify retirement rejects a valid side allocation detached from its root's
+** otherwise well-formed sibling chain; restores the live topology afterward. */
+LJ_FUNC int lj_trace_test_arm64_retire_absent_sibling(
+	jit_State *J, TraceNo parent, TraceNo child);
+/* Check strict/scoped pending retirement acceptance and fail-closed behavior
+** after certificate-generation or authenticated-edge corruption. */
+LJ_FUNC uint32_t lj_trace_test_arm64_scoped_retire_proof(
+	jit_State *J, TraceNo root, TraceNo child);
+#endif
 #if defined(LJ_TRACE_TEST_HELPERS) && \
     defined(LJ_ARM64_FIRST_SIDE_PUBLISH_TEST)
 enum {
@@ -193,8 +213,11 @@ LJ_FUNC TGState *lj_jit_owner_tg_l(lua_State *L, jit_State *J);
 #define LJ_TRACE_ROOT_ENTRY_PAUSE_POSTPUBLISH 2u
 #define LJ_TRACE_ROOT_ENTRY_PAUSE_POSTMETADATA 3u
 #define LJ_TRACE_ROOT_ENTRY_PAUSE_POSTADMISSION 4u
+#define LJ_TRACE_ROOT_ENTRY_PAUSE_SIDE_PUBLISH 5u
 LJ_FUNC void lj_trace_test_root_entry_reset(void);
 LJ_FUNC void lj_trace_test_root_entry_pause(uint32_t stage);
+/* Optional trace selection for root pauses; zero retains any-entry behavior. */
+LJ_FUNC void lj_trace_test_root_entry_pause_trace(uint32_t stage, TraceNo traceno);
 LJ_FUNC uint32_t lj_trace_test_root_entry_paused(void);
 LJ_FUNC void lj_trace_test_root_entry_release(void);
 LJ_FUNC int lj_trace_test_arm64_root_certify(jit_State *J, GCtrace *T);
@@ -205,6 +228,10 @@ LJ_FUNC void lj_trace_test_root_entry_retry_restore(BCIns *pc, BCIns ins);
 LJ_FUNC uint32_t lj_trace_test_root_entry_startins_calls(void);
 LJ_FUNC uint32_t lj_trace_test_arm64_side_scalar_copy_contract(
   jit_State *J, TraceNo childno);
+LJ_FUNC uint32_t lj_trace_test_arm64_side_graph_summary(
+  jit_State *J, TraceNo rootno);
+LJ_FUNC uint32_t lj_trace_test_arm64_nested_cell_snapshot_contract(
+  jit_State *J, TraceNo parentno);
 #endif
 
 typedef struct LJJitEventFrozenViewSpec {
@@ -446,6 +473,21 @@ LJ_FUNC MSize lj_trace_test_exittab_last_free_slots(void);
 LJ_FUNC uint32_t lj_trace_test_mcode_retries(void);
 LJ_FUNC uint32_t lj_trace_test_abort_count(void);
 LJ_FUNC TraceError lj_trace_test_last_abort_error(void);
+#if LJ_TARGET_ARM64
+#if defined(LJ_TRACE_TEST_HELPERS)
+LJ_FUNC int lj_trace_test_arm64_first_side_constant_head(const IRIns *ir,
+  IRRef nins, IRRef nk, IRRef target, IROp expected);
+LJ_FUNC int lj_trace_test_arm64_first_side_frame_marker(const IRIns *ir,
+  IRRef nins, IRRef nk, IRRef ref, BCReg markerslot, BCReg frameslot,
+  uint64_t framebits);
+#endif
+LJ_FUNC void lj_trace_test_arm64_child_return_reset(void);
+LJ_FUNC void lj_trace_test_arm64_child_return_note(
+  const LJArm64ChildReturnCert *cert);
+LJ_FUNC uint32_t lj_trace_test_arm64_child_return_count(void);
+LJ_FUNC int lj_trace_test_arm64_child_return_read(
+  LJArm64ChildReturnCert *cert);
+#endif
 #else
 #define lj_trace_test_note_exittab_alloc(nslots) ((void)(nslots))
 #define lj_trace_test_note_exittab_free(nslots) ((void)(nslots))

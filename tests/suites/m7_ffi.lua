@@ -185,6 +185,7 @@ return function(add)
       local int_args_so = shared_library("ffi-int-args", ".dylib")
       local cdata32_args_so = shared_library("ffi-cdata32-args", ".dylib")
       local callxs_funcptr_so = shared_library("callxs-funcptr", ".dylib")
+      local integer_aggregate_so = shared_library("callxs-integer-aggregate", ".dylib")
       local callxs_cpp_so = build_shared_cpp_library(t,
         t:tmp("lj_t-arm64-jit-cpp-callxs-unwind.dylib"),
         "arm64/t-arm64-jit-cpp-callxs-unwind-lib.cpp", {
@@ -277,6 +278,13 @@ return function(add)
           env = { LJ_M7_FFI_CALLXS_FUNCPTR_SO = callxs_funcptr_so },
           timeout = "60s"
         })
+        build_and_run_c(t, t:tmp("lj_t-arm64-jit-callxs-integer-aggregate"),
+                        "arm64/t-arm64-jit-callxs-integer-aggregate.c", {
+          cflags = flags,
+          args = { t:path("tests", "arm64/t-arm64-jit-callxs-integer-aggregate.lua") },
+          env = { LJ_ARM64_INT_AGGREGATE_SO = integer_aggregate_so },
+          timeout = "60s"
+        })
         build_and_run_cpp(t,
                           t:tmp("lj_t-arm64-jit-cpp-callxs-unwind"),
                           "arm64/t-arm64-jit-cpp-callxs-unwind.cpp", {
@@ -307,6 +315,16 @@ return function(add)
           timeout = "30s"
         })
         run_luajit_script(t, "ffi/t-ffi-callxs-remote-flush.lua", nil, {
+          env = {
+            LJ_M7_FFI_CALLXS_ARM64_SCALAR = "1",
+            LJ_M7_FFI_CALLXS_FLUSH_SO = callxs_flush_so
+          },
+          timeout = "30s"
+        })
+        build_and_run_c(t, t:tmp("lj_t-jit-cdata-call-race"),
+                        "jit/t-jit-cdata-call-race.c", {
+          build = false,
+          cflags = flags,
           env = {
             LJ_M7_FFI_CALLXS_ARM64_SCALAR = "1",
             LJ_M7_FFI_CALLXS_FLUSH_SO = callxs_flush_so
@@ -370,7 +388,10 @@ return function(add)
     run = function(t)
       local flags = table.concat({
         "-DLUA_USE_ASSERT",
-        "-DLJ_XSAVE_TEST_HELPERS"
+        "-DLJ_XSAVE_TEST_HELPERS",
+        "-DLJ_TRACE_TEST_HELPERS",
+        "-DLJ_GC2_TEST_HELPERS",
+        "-DLJ_TAB_TEST_HELPERS"
       }, " ")
       local callxs_so = build_shared_library(t,
         t:tmp("lj_t-ffi-callxs-authentic.so"),
@@ -386,6 +407,16 @@ return function(add)
         })
         run_luajit_script(t, "ffi/t-ffi-callxs-remote-flush.lua", nil, {
           env = { LJ_M7_FFI_CALLXS_FLUSH_SO = callxs_flush_so },
+          timeout = "30s"
+        })
+        build_and_run_c(t, t:tmp("lj_t-ffi-callxs-metacall-race"),
+                        "jit/t-jit-cdata-call-race.c", {
+          build = false,
+          cflags = flags,
+          env = {
+            LJ_M7_FFI_CALLXS_METACALL_RACE = "1",
+            LJ_M7_FFI_CALLXS_FLUSH_SO = callxs_flush_so
+          },
           timeout = "30s"
         })
         build_and_run_c(t, t:tmp("lj_t-ffi-callxs-postcall"),

@@ -299,7 +299,7 @@ static MCode *landing_raw(void)
 {
 #if LJ_ABI_PAUTH
   ASMFunction fn = ptrauth_nop_cast(ASMFunction,
-				     lj_test_arm64_exittab_trap);
+				     &lj_test_arm64_exittab_trap);
   return ptrauth_nop_cast(MCode *,
 	 ptrauth_strip(fn, ptrauth_key_function_pointer));
 #else

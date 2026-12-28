@@ -18,7 +18,8 @@ cleanup() {
 
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-export TMPDIR="$work"
+# Isolate fixture outputs without changing TMPDIR for child runtimes (Wine).
+export LJ_TEST_TMPDIR="$work"
 
 acquire_lock() {
   if [ "${LJ_TEST_DISABLE_RUN_LOCK:-}" = 1 ] ||

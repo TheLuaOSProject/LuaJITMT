@@ -735,6 +735,12 @@ $(HOST_O): %.o: %.c
 
 include Makefile.dep
 
+# The checked-in dependency list is generated on x64. These target-only
+# classifiers are shared by the ARM64 recorder and assembler.
+ifeq (arm64,$(TARGET_LJARCH))
+lj_asm.o lj_crecord.o ljamalg.o: lj_ccall_arm64.h
+endif
+
 ##############################################################################
 # Target file rules.
 ##############################################################################

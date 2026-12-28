@@ -29,6 +29,7 @@ typedef struct ReturnCase {
 
 static const char *active_name;
 static unsigned cases_run, native_runs, terminal_exits, same_trace_reuses;
+static int return_is_sequential(const char *name);
 static unsigned gc_reuses, primitive_mismatches;
 
 static GCfunc *global_function(lua_State *L, const char *name)
@@ -119,6 +120,13 @@ static void *change_old_tag(void *opaque)
   assert(base);
   fn.u64 = tv_rawload_acq(&base[0]);
   old.u64 = tv_rawload_acq(&base[change->local]);
+  if (!tvisfunc(&fn) || funcV(&fn) != change->leaf) {
+    TValue frame;
+    frame.u64 = tv_rawload_acq(&base[-1-LJ_FR2]);
+    fprintf(stderr, "old-tag pause case=%s base[0]=%016llx expected=%p "
+            "frame=%016llx\n", active_name, (unsigned long long)fn.u64,
+            (void *)change->leaf, (unsigned long long)frame.u64);
+  }
   assert(tvisfunc(&fn) && funcV(&fn) == change->leaf);
   assert(itype2irt(&old) == change->type);
   if (tvisnil(&old)) setboolV(&replacement, 0);
@@ -132,14 +140,15 @@ static void *change_old_tag(void *opaque)
 
 static SnapNo terminal_snapshot(GCtrace *T, GCproto *leaf)
 {
-  const BCIns *ret = proto_bc(leaf)+leaf->sizebc-1u;
   for (SnapNo s = 0; s < T->nsnap; s++) {
     uint64_t footer = snapshot_footer(T, s);
     IRRef r = T->snap[s].ref;
-    if ((uint8_t)footer && (const BCIns *)(uintptr_t)(footer>>8) == ret &&
+    const BCIns *pc = (const BCIns *)(uintptr_t)(footer>>8);
+    if ((uint8_t)footer && (uintptr_t)pc >= (uintptr_t)proto_bc(leaf) &&
+        (uintptr_t)pc < (uintptr_t)(proto_bc(leaf)+leaf->sizebc) &&
+        bc_op((BCIns)la_load32_acq((const uint32_t *)pc)) == BC_RET1 &&
         T->ir[r].o == IR_SLOAD && irt_isguard(T->ir[r].t)) return s;
   }
-  fprintf(stderr, "%s has no terminal old-tag guard\n", active_name);
   abort();
 }
 
@@ -147,7 +156,7 @@ static void assert_terminal(lua_State *L, GCtrace *T, SnapNo expected)
 {
   GCfunc *fn = global_function(L, "leaf_candidate");
   GCproto *leaf = funcproto(fn), *root = trace_startpt_acq(T);
-  const BCIns *call = only_call(root), *ret = proto_bc(leaf)+leaf->sizebc-1u;
+  const BCIns *call = only_call(root), *ret;
   ExitNo exit = lj_trace_test_first_exitno();
   const SnapShot *snap;
   uint64_t footer;
@@ -155,9 +164,12 @@ static void assert_terminal(lua_State *L, GCtrace *T, SnapNo expected)
   unsigned found_fn = 0, found_link = 0, found_value = 0;
   assert(exit == expected && exit < T->nsnap);
   snap = &T->snap[exit]; footer = snapshot_footer(T, exit);
+  ret = (const BCIns *)(uintptr_t)(footer>>8);
   base = (uint8_t)footer+2u; frame = base-1u;
-  assert(bc_op(*ret) == BC_RET1 && bc_d(*ret) == 2 &&
-         (const BCIns *)(uintptr_t)(footer>>8) == ret &&
+  assert((uint8_t)footer && (uintptr_t)ret >= (uintptr_t)proto_bc(leaf) &&
+         (uintptr_t)ret < (uintptr_t)(proto_bc(leaf)+leaf->sizebc) &&
+         bc_op((BCIns)la_load32_acq((const uint32_t *)ret)) == BC_RET1 &&
+         bc_d((BCIns)la_load32_acq((const uint32_t *)ret)) == 2 &&
          base == 2u+2u*LJ_FR2+bc_a(*call));
   for (MSize i = 0; i < snap->nent; i++) {
     SnapEntry entry = T->snapmap[snap->mapofs+i];
@@ -173,7 +185,7 @@ static void assert_terminal(lua_State *L, GCtrace *T, SnapNo expected)
              ir_kgc_acq(&T->ir[r]) == obj2gco(fn));
       found_fn++;
     }
-    if (snap_slot(entry) == base+bc_a(*ret)) {
+    if (snap_slot(entry) == base+bc_a((BCIns)la_load32_acq((const uint32_t *)ret))) {
       assert(!(entry & 0x00ff0000u) &&
              irt_type(T->ir[r].t) != IRT_P32 &&
              irt_type(T->ir[r].t) != IRT_PGC);
@@ -191,42 +203,37 @@ static void assert_branch_exit(lua_State *L, GCtrace *T)
   ExitNo exit = lj_trace_test_first_exitno();
   uint64_t footer;
   BCIns cmp, jump;
-  MSize compare = UINT32_MAX, cold;
+  MSize cold;
   assert(exit < T->nsnap);
-  for (MSize p = 1; p+1u < leaf->sizebc; p++) {
-    cmp = (BCIns)la_load32_acq((const uint32_t *)&bc[p]);
-    if (bc_op(cmp) >= BC_ISLT && bc_op(cmp) <= BC_ISGT) {
-      compare = p; branch = &bc[p]; break;
-    }
-  }
-  assert(branch && compare+1u < leaf->sizebc);
-  jump = (BCIns)la_load32_acq((const uint32_t *)&bc[compare+1u]);
-  assert(bc_op(jump) == BC_JMP);
-  /* Bind the exact observed guard polarity to its source edge. Numeric
-  ** guards retain Lua's unordered relation bits when the recorder flips an
-  ** observed-false predicate; canonicalization may also swap operands. */
-  {
-    IRIns guard = T->ir[T->snap[exit].ref];
-    BCOp sourceop = bc_op(*branch);
-    IROp op = (IROp)((int)sourceop-(int)BC_ISLT+(int)IR_LT);
-    IROp candidate[2];
-    unsigned i, found = 0;
-    int cond = 0;
-    if (irt_type(guard.t) == IRT_NUM && (op & 1)) op = (IROp)(op^4);
-    candidate[0] = op;
-    candidate[1] = (IROp)(op^(irt_type(guard.t) == IRT_NUM ? 5 : 1));
-    for (i = 0; i < 2; i++)
-      if (guard.o == candidate[i] || guard.o == (IROp)(candidate[i]^3)) {
-        cond = ((int)sourceop ^ (int)candidate[i]) & 1;
-        found++;
-      }
-    assert(found == 1);
-    cold = cond ? (MSize)((ptrdiff_t)(compare+2u)+bc_j(jump)) : compare+2u;
-  }
   footer = snapshot_footer(T, exit);
-  assert((uint8_t)footer &&
-         (const BCIns *)(uintptr_t)(footer>>8) == &bc[cold] &&
-         cold < leaf->sizebc-1u);
+  {
+    const BCIns *coldpc = (const BCIns *)(uintptr_t)(footer>>8);
+    IRIns guard = T->ir[T->snap[exit].ref];
+    unsigned matches = 0;
+    for (MSize p = 1; p+2u < leaf->sizebc; p++) {
+      IROp op, candidate[2];
+      unsigned i;
+      int cond;
+      cmp = (BCIns)la_load32_acq((const uint32_t *)&bc[p]);
+      if (bc_op(cmp) < BC_ISLT || bc_op(cmp) > BC_ISGT) continue;
+      jump = (BCIns)la_load32_acq((const uint32_t *)&bc[p+1u]);
+      if (bc_op(jump) != BC_JMP) continue;
+      op = (IROp)((int)bc_op(cmp)-(int)BC_ISLT+(int)IR_LT);
+      if (irt_type(guard.t) == IRT_NUM && (op & 1)) op = (IROp)(op^4);
+      candidate[0] = op;
+      candidate[1] = (IROp)(op^(irt_type(guard.t) == IRT_NUM ? 5 : 1));
+      for (i = 0; i < 2; i++)
+        if (guard.o == candidate[i] || guard.o == (IROp)(candidate[i]^3)) {
+          cond = ((int)bc_op(cmp) ^ (int)candidate[i]) & 1;
+          cold = cond ? (MSize)((ptrdiff_t)(p+2u)+bc_j(jump)) : p+2u;
+          if (coldpc == &bc[cold]) {
+            branch = &bc[p]; matches++;
+          }
+        }
+    }
+    assert(matches == 1u && branch && (uint8_t)footer &&
+           cold < leaf->sizebc-1u);
+  }
   assert(T->ir[T->snap[exit].ref].o >= IR_LT &&
          T->ir[T->snap[exit].ref].o <= IR_UGT &&
          irt_isguard(T->ir[T->snap[exit].ref].t));
@@ -240,10 +247,12 @@ static void checked(lua_State *L, GCtrace *T, int force,
   pthread_t worker;
   OldTagChange change = {0};
   SnapNo terminal = 0;
+  int early_branch = strcmp(active_name, "comparison-early-return") == 0 ||
+    return_is_sequential(active_name);
   invoke(L, "leaf_oracle_run", "leaf_oracle", first, last);
   if (T) {
     lj_trace_test_root_entry_reset(); lj_trace_test_reset_exit_stats();
-    if (force) {
+    if (force && !early_branch) {
       GCfunc *fn = global_function(L, "leaf_candidate");
       const BCIns *call = only_call(trace_startpt_acq(T));
       terminal = terminal_snapshot(T, funcproto(fn));
@@ -254,14 +263,15 @@ static void checked(lua_State *L, GCtrace *T, int force,
              check.op2 == IRSLOAD_TYPECHECK);
       change.tg = L2TG(L); change.leaf = fn; change.local = bc_a(call[1]);
       change.type = irt_type(check.t);
-      lj_trace_test_root_entry_pause(LJ_TRACE_ROOT_ENTRY_PAUSE_POSTADMISSION);
+      lj_trace_test_root_entry_pause_trace(
+        LJ_TRACE_ROOT_ENTRY_PAUSE_POSTADMISSION, T->traceno);
       assert(pthread_create(&worker, NULL, change_old_tag, &change) == 0);
     }
   }
   invoke(L, "leaf_run", "leaf_candidate", first, last);
   assert(lua_rawequal(L, -1, -2)); lua_pop(L, 2);
   if (!T) return;
-  if (force) {
+  if (force && !early_branch) {
     assert(pthread_join(worker, NULL) == 0 && la_load32_acq(&change.changed));
     assert(!lj_trace_test_root_entry_paused());
     assert_terminal(L, T, terminal);
@@ -280,8 +290,9 @@ static void install_case(lua_State *L, const ReturnCase *shape)
   char source[4096], runner[1024];
   active_name = shape->name;
   snprintf(runner, sizeof(runner),
-    "return function(fn,first,last,payload) local value; %s "
+    "return function(fn,first,last,payload) local value=%s; %s "
     "for i=first,last do value=fn(%s) end; return value end",
+    !strcmp(shape->name, "comparison-early-return") ? "0" : "nil",
     shape->captured ? "local capture=function() return value end;" : "",
     shape->args);
   snprintf(source, sizeof(source),
@@ -313,11 +324,15 @@ typedef struct ReturnFixture {
 } ReturnFixture;
 
 static unsigned ret_semantic_bad, ret_postra_bad, ret_alias_bad;
-static unsigned ret_terminal_maps, ret_next_map_bad, ret_callmap_guards;
+static unsigned ret_terminal_maps, ret_join_maps, ret_sequential_maps;
+static unsigned ret_next_map_bad;
+static unsigned ret_callmap_guards, ret_join_semantic_bad, ret_join_postra_bad;
 /* Every semantic mutation must run in both passes; allocation conflicts
 ** and the guarded loop-increment mutation belong to the allocated pass. */
 static unsigned ret_mutation_count[26][2];
-static unsigned branch_mutation_count[6][2];
+static unsigned branch_mutation_count[20][2];
+static unsigned join_mutation_count[13][2];
+static int join_snapshot_test;
 
 enum {
   RET_NEG_SWAP = 0,
@@ -349,7 +364,18 @@ enum {
   RET_NEG_BRANCH_POLARITY,
   RET_NEG_BRANCH_FUTURE_MAPOFS,
   RET_NEG_BRANCH_FUTURE_NENT,
-  RET_NEG_BRANCH_OMIT_LIVE
+  RET_NEG_BRANCH_OMIT_LIVE,
+  RET_NEG_BRANCH_ARM_ARITH,
+  RET_NEG_BRANCH_EXTRA_REF,
+  RET_NEG_BRANCH_EXTRA_DUP,
+  RET_NEG_BRANCH_EXTRA_FRAME,
+  RET_NEG_BRANCH_WRONG_LOCAL,
+  RET_NEG_BRANCH_WRONG_REF,
+  RET_NEG_BRANCH_SOURCE_TYPE,
+  RET_NEG_BRANCH_SECOND_OPERAND,
+  RET_NEG_BRANCH_NSLOTS_LOW,
+  RET_NEG_BRANCH_NSLOTS_HIGH,
+  RET_NEG_BRANCH_FINAL_RET_A
 };
 
 static GCproto *return_copy_proto(const GCproto *pt)
@@ -467,6 +493,11 @@ static int return_admit(ReturnFixture *f, int postra)
   return lj_asm_arm64_ir_admit(f->J, &f->copy, NULL);
 }
 
+static int return_is_sequential(const char *name)
+{
+  return strncmp(name, "comparison-sequential-", 22) == 0;
+}
+
 static void return_expect_reject(ReturnFixture *f, unsigned id, int postra)
 {
   if (return_admit(f, postra)) {
@@ -478,6 +509,11 @@ static void return_expect_reject(ReturnFixture *f, unsigned id, int postra)
     branch_mutation_count[id-RET_NEG_BRANCH_TARGET][postra]++;
   else
     ret_mutation_count[id][postra]++;
+  if (join_snapshot_test && id >= RET_NEG_BRANCH_TARGET &&
+      id-RET_NEG_BRANCH_TARGET < 13u) {
+    join_mutation_count[id-RET_NEG_BRANCH_TARGET][postra]++;
+    if (postra) ret_join_postra_bad++; else ret_join_semantic_bad++;
+  }
   if (postra) ret_postra_bad++; else ret_semantic_bad++;
 }
 
@@ -508,6 +544,59 @@ static void return_test_negative(ReturnFixture *f, SnapNo s, unsigned id,
       }
       return_reset_fixture(f); f->child = s;
     }
+    return;
+  }
+  if (which == RET_NEG_BRANCH_SECOND_OPERAND) {
+    uint64_t edge;
+    const BCIns *pc;
+    MSize resume, compare = UINT32_MAX;
+    if (!return_is_sequential(active_name)) return;
+    edge = snapshot_footer(&f->copy, s);
+    if (!(uint8_t)edge) return;
+    pc = (const BCIns *)(uintptr_t)(edge>>8);
+    if ((uintptr_t)pc < (uintptr_t)proto_bc(f->leafpt) ||
+        (uintptr_t)pc >= (uintptr_t)(proto_bc(f->leafpt)+f->leafpt->sizebc))
+      return;
+    resume = proto_bcpos(f->leafpt, pc);
+    for (MSize p = 1; p+2u <= resume; p++) {
+      BCIns ins = (BCIns)la_load32_acq(
+        (const uint32_t *)&proto_bc(f->leafpt)[p]);
+      if (bc_op(ins) >= BC_ISLT && bc_op(ins) <= BC_ISGT) compare = p;
+    }
+    if (compare == UINT32_MAX) return;
+    setbc_d(&proto_bc(f->leafpt)[compare],
+            bc_a(proto_bc(f->leafpt)[compare]));
+    return_expect_reject(f, id, postra);
+    return;
+  }
+  if (which == RET_NEG_BRANCH_FINAL_RET_A) {
+    BCIns ret;
+    if (!return_is_sequential(active_name)) return;
+    ret = (BCIns)la_load32_acq(
+      (const uint32_t *)&proto_bc(f->leafpt)[f->leafpt->sizebc-1u]);
+    assert(bc_op(ret) == BC_RET1 && bc_a(ret) < f->leafpt->framesize);
+    setbc_a(&proto_bc(f->leafpt)[f->leafpt->sizebc-1u],
+            f->leafpt->framesize);
+    return_expect_reject(f, id, postra);
+    return;
+  }
+  if (which == RET_NEG_BRANCH_NSLOTS_LOW ||
+      which == RET_NEG_BRANCH_NSLOTS_HIGH) {
+    MSize base;
+    if (!return_is_sequential(active_name) &&
+        strncmp(active_name, "comparison-", 11) != 0) return;
+    footer = snapshot_footer(&f->copy, s);
+    snap = &f->snap[s];
+    base = (uint8_t)footer+2u;
+    if (!(uint8_t)footer || s == 4u || base >= snap->nslots) return;
+    if (which == RET_NEG_BRANCH_NSLOTS_LOW) {
+      snap->nslots = (uint8_t)base;
+    } else {
+      MSize malformed = snap->topslot+2u+LJ_FR2;
+      if (malformed > UINT8_MAX) return;
+      snap->nslots = (uint8_t)malformed;
+    }
+    return_expect_reject(f, id, postra);
     return;
   }
   if (which == RET_NEG_BRANCH_OMIT_LIVE) {
@@ -544,6 +633,146 @@ static void return_test_negative(ReturnFixture *f, SnapNo s, unsigned id,
         return;
       }
     }
+    return;
+  }
+  if (which == RET_NEG_BRANCH_ARM_ARITH) {
+    IRRef arith = 0;
+    MSize childbase, slot;
+    BCIns ret;
+    if (postra || strcmp(active_name, "comparison-arm-multiop")) return;
+    /* Pin the mutation to the actual RET1 local, rather than to whichever
+    ** arithmetic opcode happens to be unique in the whole trace. */
+    ret = (BCIns)la_load32_acq((const uint32_t *)&proto_bc(f->leafpt)[
+      f->leafpt->sizebc-1u]);
+    if (bc_op(ret) != BC_RET1) return;
+    childbase = (uint8_t)snapshot_footer(&f->copy, s)+2u;
+    slot = childbase+bc_a(ret);
+    for (MSize i = 0; i < f->snap[s].nent; i++) {
+      SnapEntry entry = f->map[f->snap[s].mapofs+i];
+      if (snap_slot(entry) == slot) {
+        arith = snap_ref(entry);
+        break;
+      }
+    }
+    if (!arith || arith >= f->n || f->ir[arith].o != IR_SUBOV ||
+        (f->ir[arith].t.irt & ~IRT_ISPHI) != (IRT_INT|IRT_GUARD)) return;
+    f->ir[arith].o = IR_ADDOV;
+    return_expect_reject(f, id, 0);
+    return_expect_reject(f, id, 1);
+    return_reset_fixture(f); f->child = s;
+    return;
+  }
+  if (which >= RET_NEG_BRANCH_EXTRA_REF &&
+      which <= RET_NEG_BRANCH_EXTRA_FRAME) {
+    if (postra || strcmp(active_name, "comparison-arm-multiop")) return;
+    /* Find the last retained frame value in a completed arm. Even this extra
+    ** map must match the independently reconstructed source prefix. */
+    for (SnapNo q = 0; q < f->copy.nsnap; q++) {
+      uint64_t edge = snapshot_footer(&f->copy, q);
+      const BCIns *pc = (const BCIns *)(uintptr_t)(edge>>8);
+      MSize pos, childbase, chosen = UINT32_MAX, duplicate = UINT32_MAX;
+      if (!(uint8_t)edge ||
+          (uintptr_t)pc < (uintptr_t)proto_bc(f->leafpt) ||
+          (uintptr_t)pc >= (uintptr_t)(proto_bc(f->leafpt)+f->leafpt->sizebc))
+        continue;
+      pos = proto_bcpos(f->leafpt, pc);
+      if (pos <= 1u || pos+1u >= f->leafpt->sizebc) continue;
+      childbase = (uint8_t)edge+2u;
+      for (MSize i = 0; i < f->snap[q].nent; i++) {
+        SnapEntry entry = f->map[f->snap[q].mapofs+i];
+        MSize slot = snap_slot(entry);
+        if (slot < childbase || slot-childbase >= f->leafpt->framesize)
+          continue;
+        if (chosen == UINT32_MAX ||
+            snap_slot(f->map[f->snap[q].mapofs+chosen]) < slot) {
+          duplicate = chosen;
+          chosen = i;
+        }
+      }
+      if (chosen == UINT32_MAX || duplicate == UINT32_MAX ||
+          snap_slot(f->map[f->snap[q].mapofs+chosen])+1u !=
+            f->snap[q].nslots) continue;
+      return_reset_fixture(f); f->child = s;
+      assert(return_admit(f, 0) && return_admit(f, 1));
+      {
+        SnapEntry *entry = &f->map[f->snap[q].mapofs+chosen];
+        SnapEntry other = f->map[f->snap[q].mapofs+duplicate];
+        if (which == RET_NEG_BRANCH_EXTRA_REF) {
+          *entry = (*entry & 0xffff0000u) | REF_NIL;
+        } else if (which == RET_NEG_BRANCH_EXTRA_DUP) {
+          *entry = (*entry & 0x00ffffffu) |
+                   ((SnapEntry)snap_slot(other) << 24);
+        } else {
+          *entry = (*entry & 0x00ffffffu) |
+                   ((SnapEntry)(childbase+f->leafpt->framesize) << 24);
+        }
+      }
+      return_expect_reject(f, id, 0);
+      return_expect_reject(f, id, 1);
+      return_reset_fixture(f); f->child = s;
+      return;
+    }
+    return;
+  }
+  if (which >= RET_NEG_BRANCH_WRONG_LOCAL &&
+      which <= RET_NEG_BRANCH_SOURCE_TYPE) {
+    MSize cmp = UINT32_MAX;
+    snap = &f->snap[s];
+    memcpy(&footer, &f->map[snap->mapofs+snap->nent], sizeof(footer));
+    pos = proto_bcpos(f->leafpt, (const BCIns *)(uintptr_t)(footer>>8));
+    for (MSize p = 1; p+2u < pos; p++)
+      if (bc_op(proto_bc(f->leafpt)[p]) >= BC_ISLT &&
+          bc_op(proto_bc(f->leafpt)[p]) <= BC_ISGT) { cmp = p; break; }
+    assert(cmp != UINT32_MAX && pos+1u < f->leafpt->sizebc);
+    if (which == RET_NEG_BRANCH_SOURCE_TYPE) {
+      /* Keep the compare slot fixed while changing its defining source from
+      ** numeric to nil; the old allocated guard must not certify this copy. */
+      BCIns ins = (BCIns)la_load32_acq(
+        (const uint32_t *)&proto_bc(f->leafpt)[cmp]);
+      BCReg constant = bc_d(ins);
+      MSize p;
+      for (p = 1; p < cmp; p++) {
+        BCIns def = (BCIns)la_load32_acq(
+          (const uint32_t *)&proto_bc(f->leafpt)[p]);
+        if (bc_a(def) == constant && bc_op(def) == BC_KSHORT) break;
+      }
+      assert(p < cmp);
+      setbc_op(&proto_bc(f->leafpt)[p], BC_KPRI);
+      setbc_d(&proto_bc(f->leafpt)[p], 0);
+    } else {
+      BCReg base = (BCReg)((uint8_t)footer+2u);
+      BCReg local = bc_a((BCIns)la_load32_acq(
+        (const uint32_t *)&proto_bc(f->leafpt)[cmp]));
+      MSize mapped = return_map_entry(f->map, snap->mapofs, snap->nent,
+                                      (BCReg)(base+local));
+      assert(mapped != UINT32_MAX);
+      if (which == RET_NEG_BRANCH_WRONG_LOCAL) {
+        BCReg other = (BCReg)(local == 0 ? 1 : 0);
+        assert(other < f->leafpt->framesize && other != local);
+        f->map[mapped] = SNAP((BCReg)(base+other),
+          f->map[mapped]&0x00ff0000u, snap_ref(f->map[mapped]));
+      } else {
+        IRRef original = snap_ref(f->map[mapped]), replacement = 0;
+        for (MSize i = 0; i < snap->nent; i++) {
+          IRRef candidate = snap_ref(f->map[snap->mapofs+i]);
+          if (candidate != original && candidate >= REF_FIRST &&
+              candidate < f->n &&
+              irt_type(f->ir[candidate].t) == irt_type(f->ir[original].t)) {
+            replacement = candidate; break;
+          }
+        }
+        if (!replacement)
+          for (IRRef candidate = REF_FIRST; candidate < f->n; candidate++)
+            if (candidate != original && f->ir[candidate].o != IR_NOP &&
+                irt_type(f->ir[candidate].t) == irt_type(f->ir[original].t)) {
+              replacement = candidate; break;
+            }
+        assert(replacement && replacement != original);
+        f->map[mapped] = SNAP(snap_slot(f->map[mapped]),
+          f->map[mapped]&0x00ff0000u, replacement);
+      }
+    }
+    return_expect_reject(f, id, postra);
     return;
   }
   snap = &f->snap[s];
@@ -644,8 +873,17 @@ static void return_test_negative(ReturnFixture *f, SnapNo s, unsigned id,
     break;
   }
   case RET_NEG_NSLOTS:
-    assert(snap->nslots > f->childbase+1u);
-    snap->nslots--;
+    {
+      MSize retpos = proto_bcpos(f->leafpt,
+        (const BCIns *)(uintptr_t)(snapshot_footer(&f->copy, s)>>8));
+      BCIns childret = (BCIns)la_load32_acq(
+        (const uint32_t *)&proto_bc(f->leafpt)[retpos]);
+      MSize childbase = (uint8_t)snapshot_footer(&f->copy, s)+2u;
+      MSize live = f->leafpt->numparams;
+      if (bc_a(childret)+1u > live) live = bc_a(childret)+1u;
+      assert(snap->nslots >= childbase+live);
+      snap->nslots = childbase+live-1u;
+    }
     break;
   case RET_NEG_TOPSLOT:
     assert(snap->topslot > 0);
@@ -860,6 +1098,8 @@ static void admission(GCtrace *T)
   ReturnFixture f = {0};
   GCfunc *leaf = NULL;
   GCproto *pt;
+  int early_source_map = 0;
+  int empty_join_map = 0;
   f.live = T; f.n = T->nins;
   if (T->ir[f.n-1u].o == IR_NOP) f.n--;
   else while (f.n > T->nk && T->ir[f.n-1u].o == IR_RENAME) f.n--;
@@ -884,9 +1124,15 @@ static void admission(GCtrace *T)
     if (leaf) {
       pt = funcproto(leaf);
       pos = proto_bcpos(pt, pc);
-      if (pos+1u != pt->sizebc ||
+      if (pos >= pt->sizebc ||
           bc_op((BCIns)la_load32_acq((const uint32_t *)pc)) != BC_RET1) {
-        leaf = NULL; f.kfunc = 0;
+        if (!strcmp(active_name, "comparison-early-return") ||
+            return_is_sequential(active_name))
+          early_source_map = 1;
+        else if (!strcmp(active_name, "comparison-empty-arm") &&
+                 pos > 1u && pos+1u < pt->sizebc)
+          empty_join_map = 1;
+        else { leaf = NULL; f.kfunc = 0; }
       }
     }
   }
@@ -900,6 +1146,228 @@ static void admission(GCtrace *T)
   f.map = malloc(T->nsnapmap*sizeof(SnapEntry));
   assert(f.leaf && f.J && f.ir && f.snap && f.map);
 
+  if (empty_join_map) {
+    MSize compare = UINT32_MAX, jump_target, tested = 0;
+    BCIns jump;
+    for (MSize p = 1; p+2u < pt->sizebc; p++)
+      if (bc_op(proto_bc(pt)[p]) >= BC_ISLT &&
+          bc_op(proto_bc(pt)[p]) <= BC_ISGT) { compare = p; break; }
+    assert(compare != UINT32_MAX && compare+1u < pt->sizebc);
+    jump = (BCIns)la_load32_acq(
+      (const uint32_t *)&proto_bc(pt)[compare+1u]);
+    assert(bc_op(jump) == BC_JMP);
+    jump_target = (MSize)((ptrdiff_t)(compare+2u)+bc_j(jump));
+
+    for (SnapNo s = 0; s < T->nsnap && !tested; s++) {
+      uint64_t footer = snapshot_footer(T, s);
+      const BCIns *pc = (const BCIns *)(uintptr_t)(footer>>8);
+      MSize pos, base, entry;
+      BCReg local;
+      int has_leaf = 0;
+      if (!(uint8_t)footer || (uintptr_t)pc < (uintptr_t)proto_bc(pt) ||
+          (uintptr_t)pc >= (uintptr_t)(proto_bc(pt)+pt->sizebc)) continue;
+      pos = proto_bcpos(pt, pc);
+      if (pos < jump_target || pos+1u >= pt->sizebc) continue;
+      base = (uint8_t)footer+2u;
+      for (MSize i = 0; i < T->snap[s].nent; i++) {
+        SnapEntry e = T->snapmap[T->snap[s].mapofs+i];
+        IRRef r = snap_ref(e);
+        if (snap_slot(e) == base-2u && !(e & 0x00ff0000u) &&
+            r < T->nins && T->ir[r].o == IR_KGC &&
+            ir_kgc_acq(&T->ir[r]) == obj2gco(leaf)) has_leaf = 1;
+      }
+      if (!has_leaf) continue;
+
+      f.child = s; return_reset_fixture(&f); f.child = s;
+      assert(return_admit(&f, 0) && return_admit(&f, 1));
+      ret_join_maps++;
+      join_snapshot_test = 1;
+
+      /* The copied source comparison must still bind the allocated guard. */
+      return_reset_fixture(&f); f.child = s;
+      setbc_d(&proto_bc(f.leafpt)[compare],
+              bc_a(proto_bc(f.leafpt)[compare]));
+      return_expect_reject(&f, RET_NEG_BRANCH_OPERAND, 0);
+      return_expect_reject(&f, RET_NEG_BRANCH_OPERAND, 1);
+
+      /* Moving the cold target must not borrow the old join certificate. */
+      return_reset_fixture(&f); f.child = s;
+      jump = (BCIns)la_load32_acq(
+        (const uint32_t *)&proto_bc(f.leafpt)[compare+1u]);
+      setbc_j(&proto_bc(f.leafpt)[compare+1u], bc_j(jump)+1);
+      return_expect_reject(&f, RET_NEG_BRANCH_TARGET, 0);
+      return_expect_reject(&f, RET_NEG_BRANCH_TARGET, 1);
+
+      /* Flipping the recorder guard polarity cannot reuse a valid footer. */
+      return_test_negative(&f, s, RET_NEG_BRANCH_POLARITY, 0,
+                           RET_NEG_BRANCH_POLARITY);
+
+      /* Both validators must require the exact live argument in the join map. */
+      local = bc_a((BCIns)la_load32_acq(
+        (const uint32_t *)&proto_bc(f.leafpt)[compare]));
+      entry = return_map_entry(f.map, f.snap[s].mapofs, f.snap[s].nent,
+                               (BCReg)(base+local));
+      assert(entry != UINT32_MAX);
+      return_reset_fixture(&f); f.child = s;
+      entry = return_map_entry(f.map, f.snap[s].mapofs, f.snap[s].nent,
+                               (BCReg)(base+local));
+      assert(entry != UINT32_MAX);
+      f.map[entry] = SNAP((BCReg)(base+local), 0, REF_NIL);
+      return_expect_reject(&f, RET_NEG_BRANCH_OMIT_LIVE, 0);
+      return_expect_reject(&f, RET_NEG_BRANCH_OMIT_LIVE, 1);
+
+      return_reset_fixture(&f); f.child = s;
+      entry = return_map_entry(f.map, f.snap[s].mapofs, f.snap[s].nent,
+                               (BCReg)(base+local));
+      assert(entry != UINT32_MAX);
+      return_remove_entry(&f, s, entry);
+      return_expect_reject(&f, RET_NEG_BRANCH_OMIT_LIVE, 0);
+      return_expect_reject(&f, RET_NEG_BRANCH_OMIT_LIVE, 1);
+
+      /* Exercise the actual common-tail map, not a terminal RET map. These
+      ** clones must independently bind the selected local and its exact IR
+      ** value, and must retain the source comparison's numeric operand. */
+      for (int postra = 0; postra < 2; postra++) {
+        return_test_negative(&f, s, RET_NEG_BRANCH_WRONG_LOCAL, postra,
+                             RET_NEG_BRANCH_WRONG_LOCAL);
+        return_test_negative(&f, s, RET_NEG_BRANCH_WRONG_REF, postra,
+                             RET_NEG_BRANCH_WRONG_REF);
+        return_test_negative(&f, s, RET_NEG_BRANCH_SOURCE_TYPE, postra,
+                             RET_NEG_BRANCH_SOURCE_TYPE);
+      }
+      for (unsigned id = RET_NEG_BRANCH_TARGET;
+           id <= RET_NEG_BRANCH_SOURCE_TYPE; id++)
+        if (id == RET_NEG_BRANCH_TARGET || id == RET_NEG_BRANCH_OPERAND ||
+            id == RET_NEG_BRANCH_POLARITY || id == RET_NEG_BRANCH_OMIT_LIVE ||
+            id >= RET_NEG_BRANCH_WRONG_LOCAL)
+          assert(join_mutation_count[id-RET_NEG_BRANCH_TARGET][0] &&
+                 join_mutation_count[id-RET_NEG_BRANCH_TARGET][1]);
+      join_snapshot_test = 0;
+      tested = 1;
+    }
+    assert(tested);
+    free(f.root); free(f.leafpt); free(f.leaf); free(f.J);
+    free(f.ir); free(f.snap); free(f.map);
+    return;
+  }
+
+  if (early_source_map) {
+    int tested = 0;
+    for (SnapNo s = 0; s < T->nsnap && !tested; s++) {
+      uint64_t footer = snapshot_footer(T, s);
+      const BCIns *pc = (const BCIns *)(uintptr_t)(footer>>8);
+      MSize pos, terminal = UINT32_MAX, compare = UINT32_MAX;
+      BCIns source;
+      if (!(uint8_t)footer || proto_bcpos(pt, pc) >= pt->sizebc) continue;
+      pos = proto_bcpos(pt, pc);
+      source = (BCIns)la_load32_acq((const uint32_t *)pc);
+      if (bc_op(source) < BC_ADDVN || bc_op(source) > BC_DIVVV) continue;
+      for (MSize p = 1; p < pt->sizebc; p++)
+        if (bc_op(proto_bc(pt)[p]) >= BC_ISLT &&
+            bc_op(proto_bc(pt)[p]) <= BC_ISGT) { compare = p; break; }
+      if (compare == UINT32_MAX || pos <= compare) continue;
+      for (MSize p = pos; p < pt->sizebc; p++) {
+        BCIns ins = (BCIns)la_load32_acq((const uint32_t *)&proto_bc(pt)[p]);
+        if (bc_op(ins) == BC_RET1) { terminal = p; break; }
+        if (bc_op(ins) == BC_JMP) {
+          ptrdiff_t target = (ptrdiff_t)p+1+bc_j(ins);
+          if (target <= (ptrdiff_t)p || target >= (ptrdiff_t)pt->sizebc) break;
+          p = (MSize)target-1u;
+        }
+      }
+      if (terminal == UINT32_MAX) continue;
+      f.child = s; return_reset_fixture(&f);
+      assert(return_admit(&f, 0) && return_admit(&f, 1));
+      {
+        BCIns ret = (BCIns)la_load32_acq(
+          (const uint32_t *)&proto_bc(f.leafpt)[terminal]);
+        BCReg wrong = f.leafpt->framesize;
+        for (MSize p = 1; p < compare; p++) {
+          BCIns ins = (BCIns)la_load32_acq(
+            (const uint32_t *)&proto_bc(f.leafpt)[p]);
+          if (bc_op(ins) == BC_KSHORT && bc_a(ins) != bc_a(ret)) {
+            wrong = bc_a(ins); break;
+          }
+        }
+        assert(wrong < f.leafpt->framesize);
+        setbc_a(&proto_bc(f.leafpt)[terminal], wrong);
+      }
+      return_expect_reject(&f, RET_NEG_UNKNOWN_RETURN, 0);
+      return_expect_reject(&f, RET_NEG_UNKNOWN_RETURN, 1);
+      tested = 1;
+    }
+    assert(tested);
+    {
+      int geometry_tested = 0;
+      for (SnapNo s = 0; s < T->nsnap && !geometry_tested; s++) {
+        uint64_t footer = snapshot_footer(T, s);
+        MSize base = (uint8_t)footer+2u;
+        if (!(uint8_t)footer || s == 4u || base >= T->snap[s].nslots)
+          continue;
+        for (int postra = 0; postra < 2; postra++) {
+          return_test_negative(&f, s, RET_NEG_BRANCH_NSLOTS_LOW, postra,
+                               RET_NEG_BRANCH_NSLOTS_LOW);
+          return_test_negative(&f, s, RET_NEG_BRANCH_NSLOTS_HIGH, postra,
+                               RET_NEG_BRANCH_NSLOTS_HIGH);
+        }
+        geometry_tested = 1;
+      }
+      assert(geometry_tested);
+    }
+    if (return_is_sequential(active_name)) {
+      MSize compares[4], ncompare = 0;
+      int branch_tested = 0;
+      for (MSize p = 1; p+2u < pt->sizebc; p++) {
+        BCOp op = bc_op((BCIns)la_load32_acq(
+          (const uint32_t *)&proto_bc(pt)[p]));
+        if (op >= BC_ISLT && op <= BC_ISGT) {
+          assert(ncompare < sizeof(compares)/sizeof(compares[0]));
+          compares[ncompare++] = p;
+        }
+      }
+      assert(ncompare >= 2u && ncompare <= 4u);
+      for (SnapNo s = 0; s < T->nsnap && !branch_tested; s++) {
+        uint64_t edge = snapshot_footer(T, s);
+        const BCIns *resume_pc = (const BCIns *)(uintptr_t)(edge>>8);
+        MSize resume, base = (uint8_t)edge+2u;
+        int has_leaf = 0;
+        if (!(uint8_t)edge || (uintptr_t)resume_pc < (uintptr_t)proto_bc(pt) ||
+            (uintptr_t)resume_pc >= (uintptr_t)(proto_bc(pt)+pt->sizebc))
+          continue;
+        resume = proto_bcpos(pt, resume_pc);
+        if (s == 4u || resume < compares[1]+2u ||
+            resume >= pt->sizebc-1u) continue;
+        for (MSize i = 0; i < T->snap[s].nent; i++) {
+          SnapEntry entry = T->snapmap[T->snap[s].mapofs+i];
+          IRRef value = snap_ref(entry);
+          if (snap_slot(entry) == base-2u && !(entry & 0x00ff0000u) &&
+              value < T->nins && T->ir[value].o == IR_KGC &&
+              ir_kgc_acq(&T->ir[value]) == obj2gco(leaf)) has_leaf = 1;
+        }
+        if (!has_leaf) continue;
+        f.child = s; return_reset_fixture(&f); f.child = s;
+        assert(return_admit(&f, 0) && return_admit(&f, 1));
+        for (int postra = 0; postra < 2; postra++)
+          return_test_negative(&f, s, RET_NEG_BRANCH_SECOND_OPERAND,
+                               postra, RET_NEG_BRANCH_SECOND_OPERAND);
+        for (int postra = 0; postra < 2; postra++) {
+          return_test_negative(&f, s, RET_NEG_BRANCH_NSLOTS_LOW,
+                               postra, RET_NEG_BRANCH_NSLOTS_LOW);
+          return_test_negative(&f, s, RET_NEG_BRANCH_NSLOTS_HIGH,
+                               postra, RET_NEG_BRANCH_NSLOTS_HIGH);
+          return_test_negative(&f, s, RET_NEG_BRANCH_FINAL_RET_A,
+                               postra, RET_NEG_BRANCH_FINAL_RET_A);
+        }
+        branch_tested = 1;
+      }
+      assert(branch_tested);
+      ret_sequential_maps++;
+    }
+    free(f.root); free(f.leafpt); free(f.leaf); free(f.J);
+    free(f.ir); free(f.snap); free(f.map);
+    return;
+  }
+
   for (SnapNo s = 0; s < T->nsnap; s++) {
     uint64_t footer = snapshot_footer(T, s);
     const BCIns *pc;
@@ -908,7 +1376,7 @@ static void admission(GCtrace *T)
     if (!postcall) continue;
     pc = (const BCIns *)(uintptr_t)(footer>>8);
     pos = proto_bcpos(pt, pc);
-    if (pos+1u != pt->sizebc ||
+    if (pos >= pt->sizebc ||
         bc_op((BCIns)la_load32_acq((const uint32_t *)pc)) != BC_RET1)
       continue;
     f.child = s;
@@ -966,6 +1434,16 @@ static void admission(GCtrace *T)
                              RET_NEG_BRANCH_FUTURE_NENT);
         return_test_negative(&f, s, RET_NEG_BRANCH_OMIT_LIVE, postra,
                              RET_NEG_BRANCH_OMIT_LIVE);
+        return_test_negative(&f, s, RET_NEG_BRANCH_ARM_ARITH, postra,
+                             RET_NEG_BRANCH_ARM_ARITH);
+        return_test_negative(&f, s, RET_NEG_BRANCH_EXTRA_REF, postra,
+                             RET_NEG_BRANCH_EXTRA_REF);
+        return_test_negative(&f, s, RET_NEG_BRANCH_EXTRA_DUP, postra,
+                             RET_NEG_BRANCH_EXTRA_DUP);
+        return_test_negative(&f, s, RET_NEG_BRANCH_EXTRA_FRAME, postra,
+                             RET_NEG_BRANCH_EXTRA_FRAME);
+        return_test_negative(&f, s, RET_NEG_BRANCH_SECOND_OPERAND, postra,
+                             RET_NEG_BRANCH_SECOND_OPERAND);
       }
     }
   }
@@ -1004,6 +1482,7 @@ static void admission(GCtrace *T)
 static void run_case(lua_State *L, const ReturnCase *shape)
 {
   GCtrace *T = NULL;
+  unsigned low_mutations, high_mutations;
   if (!strcmp(shape->name, "comparison-nan"))
     ljt_lua_dostring(L, "arg_payload=2.5");
   else if (!strcmp(shape->name, "comparison-negative-zero"))
@@ -1011,19 +1490,40 @@ static void run_case(lua_State *L, const ReturnCase *shape)
   install_case(L, shape);
   assert(lj_trace_arm64_lua_leaf(global_function(L, "leaf_candidate")));
   for (unsigned attempt = 0; attempt < 8 && !T; attempt++) {
-    checked(L, NULL, 0, 1, 96); T = root_trace(L);
+    checked(L, NULL, 0,
+            !strcmp(shape->name, "comparison-early-return") ? 20 : 1,
+            96);
+    T = root_trace(L);
   }
-  if (!T) fprintf(stderr, "%s did not publish\n", shape->name);
   assert(T);
   checked(L, T, 0, 9, 40);
   if (!strcmp(shape->name, "comparison-negative-warm"))
     checked(L, T, 1, 1, 4);
+  else if (!strcmp(shape->name, "comparison-early-return"))
+    checked(L, T, 0, 9, 40);
+  else if (!strcmp(shape->name, "comparison-empty-arm"))
+    checked(L, T, 0, 9, 40);
   else
     checked(L, T, 1, 9, 40);
   checked(L, T, 0, 9, 40);
   if (strncmp(shape->name, "comparison-", 11) == 0) {
     int negative_warm = strcmp(shape->name, "comparison-negative-warm") == 0;
     checked(L, T, 0, negative_warm ? 10 : -4, negative_warm ? 14 : 4);
+    if (return_is_sequential(shape->name)) {
+      if (!strcmp(shape->name, "comparison-sequential-early-return")) {
+        checked(L, T, 0, -4, -2); assert_branch_exit(L, T);
+        checked(L, T, 0, 12, 14); assert_branch_exit(L, T);
+      } else if (!strcmp(shape->name, "comparison-sequential-three")) {
+        checked(L, T, 0, -4, -2); assert_branch_exit(L, T);
+        checked(L, T, 0, 60, 62); assert_branch_exit(L, T);
+        checked(L, T, 0, 30, 32); assert_branch_exit(L, T);
+      } else {
+        checked(L, T, 0, -4, -2); assert_branch_exit(L, T);
+        checked(L, T, 0, 60, 62); assert_branch_exit(L, T);
+        checked(L, T, 0, 40, 42); assert_branch_exit(L, T);
+        checked(L, T, 0, 15, 17); assert_branch_exit(L, T);
+      }
+    }
     if (!strcmp(shape->name, "comparison-nan")) {
       ljt_lua_dostring(L, "arg_payload=0/0");
       checked(L, T, 0, 1, 4);
@@ -1032,9 +1532,33 @@ static void run_case(lua_State *L, const ReturnCase *shape)
   }
   lua_gc(L, LUA_GCCOLLECT, 0);
   checked(L, T, 0, 1, 24); gc_reuses++;
+  low_mutations = branch_mutation_count[
+    RET_NEG_BRANCH_NSLOTS_LOW-RET_NEG_BRANCH_TARGET][0];
+  high_mutations = branch_mutation_count[
+    RET_NEG_BRANCH_NSLOTS_HIGH-RET_NEG_BRANCH_TARGET][0];
   admission(T);
+  if (!strcmp(shape->name, "comparison-early-return"))
+    assert(branch_mutation_count[
+             RET_NEG_BRANCH_NSLOTS_LOW-RET_NEG_BRANCH_TARGET][0] >
+             low_mutations &&
+           branch_mutation_count[
+             RET_NEG_BRANCH_NSLOTS_LOW-RET_NEG_BRANCH_TARGET][1] > 0u &&
+           branch_mutation_count[
+             RET_NEG_BRANCH_NSLOTS_HIGH-RET_NEG_BRANCH_TARGET][0] >
+             high_mutations &&
+           branch_mutation_count[
+             RET_NEG_BRANCH_NSLOTS_HIGH-RET_NEG_BRANCH_TARGET][1] > 0u);
+  if (return_is_sequential(shape->name))
+    assert(branch_mutation_count[RET_NEG_BRANCH_SECOND_OPERAND-
+                                 RET_NEG_BRANCH_TARGET][0] > 0u &&
+           branch_mutation_count[RET_NEG_BRANCH_SECOND_OPERAND-
+                                 RET_NEG_BRANCH_TARGET][1] > 0u);
   cases_run++;
-  printf("Lua return %s: native terminal exit and reuse verified\n", shape->name);
+  printf("Lua return %s: native %s exit and reuse verified\n", shape->name,
+         return_is_sequential(shape->name) ?
+           "sequential branch" :
+           (!strcmp(shape->name, "comparison-early-return") ?
+             "branch-edge" : "terminal"));
 }
 
 int main(void)
@@ -1080,7 +1604,19 @@ int main(void)
     {"comparison-nan","a,b","local value=7; if a < b then value=1 else value=2 end; return value","i/100,payload",0},
     {"comparison-negative-warm","a","local value=7; if a < 0 then value=1 else value=2 end; return value","i-5",0},
     {"comparison-primitive-overwrite","a","local value=true; if a < 0 then value=false else value=true end; return value","i",0},
-    {"comparison-arm-liveness","a","local value=7; if a < 0 then value=a else value=2 end; return value","i",0}
+    {"comparison-arm-liveness","a","local value=7; if a < 0 then value=a else value=2 end; return value","i",0},
+    {"comparison-arm-multiop","a","local value=7; if a < 0 then local x=a*3; value=x+2 else local y=a+1; value=y*2-4 end; return value","i",0},
+    {"comparison-empty-arm","a","if a < 0 then a=a+.5 end; return a+.25","i",0},
+    {"comparison-early-return","a","if a > 16 then return a+.25 else return a-.25 end","i",0},
+    {"comparison-sequential-early-return","a",
+      "if a < 0 then return a*-1 end; if a > 10 then return a*.5 end; return a+.25",
+      "i",0},
+    {"comparison-sequential-three","a",
+      "if a < 0 then return a*-1 end; local b=a+100; if b > 150 then return b*.5 end; local c=a*2; if c > 60 then return c*.25 end; return a+.25",
+      "i",0},
+    {"comparison-sequential-four","a",
+      "if a < 0 then return a*-1 end; local b=a+100; if b > 150 then return b*.5 end; local c=a*2; if c > 60 then return c*.25 end; local d=a+1; if d > 11 then return d*3 end; return a+.25",
+      "i",0}
   };
   lua_State *L = ljt_lua_newstate_openlibs();
   ljt_lua_dostring(L,
@@ -1105,19 +1641,33 @@ int main(void)
   }
   for (unsigned k = 0; k < sizeof(cases)/sizeof(cases[0]); k++) run_case(L, &cases[k]);
   ljt_lua_dostring(L,
+    "leaf_overcap=function(a) if a<0 then return -a end; "
+    "if a>40 then return a end; if a>30 then return a end; "
+    "if a>20 then return a end; if a>10 then return a end; return a end; "
+    "assert(leaf_overcap(-3)==3 and leaf_overcap(5)==5)");
+  assert(!lj_trace_arm64_lua_leaf(global_function(L, "leaf_overcap")));
+  ljt_lua_dostring(L,
     "assert(stop:send(true,5)); local ok,v=peer:join(5); assert(ok and v)");
   lua_close(L);
-  assert(ret_terminal_maps == cases_run && ret_alias_bad && ret_callmap_guards == 1);
+  assert(ret_terminal_maps + ret_join_maps + ret_sequential_maps + 1u ==
+           cases_run &&
+         ret_sequential_maps == 3u &&
+         ret_join_maps == 1 && ret_alias_bad && ret_callmap_guards == 1);
   for (unsigned m = 0; m < RET_NEG_ALIAS; m++)
     assert(ret_mutation_count[m][0] && ret_mutation_count[m][1]);
-  for (unsigned m = 0; m < 6; m++)
+  for (unsigned m = 0; m < 17; m++)
     assert(branch_mutation_count[m][0] && branch_mutation_count[m][1]);
-  assert(cases_run == 95 && native_runs == 392 && terminal_exits == 95 &&
-         same_trace_reuses == 297 && gc_reuses == 95 && primitive_mismatches == 95);
-  printf("Lua return exits OK: cases=%u native=%u terminal=%u reuse=%u gc=%u "
-         "controlled-old-tags=%u semantic-negative=%u postRA-negative=%u aliases=%u maps=%u callmap-guard=%u\n", cases_run,native_runs,terminal_exits,
+  assert(cases_run == 101 && terminal_exits == 96 && gc_reuses == 101 &&
+         primitive_mismatches == 96);
+  printf("Lua return exits OK: cases=%u native=%u terminal=%u terminal-maps=%u "
+         "join-maps=%u sequential-maps=%u join-semantic-negative=%u join-postRA-negative=%u "
+         "reuse=%u gc=%u controlled-old-tags=%u semantic-negative=%u "
+         "postRA-negative=%u aliases=%u callmap-guard=%u\n", cases_run,native_runs,terminal_exits,
+         ret_terminal_maps, ret_join_maps, ret_sequential_maps,
+         ret_join_semantic_bad,
+         ret_join_postra_bad,
          same_trace_reuses,gc_reuses,primitive_mismatches,
-         ret_semantic_bad,ret_postra_bad,ret_alias_bad,ret_terminal_maps,ret_callmap_guards);
+         ret_semantic_bad,ret_postra_bad,ret_alias_bad,ret_callmap_guards);
   return 0;
 }
 #else

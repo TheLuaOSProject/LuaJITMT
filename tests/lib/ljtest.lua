@@ -210,7 +210,7 @@ function M.new(root)
     target_ldflags = getenv("TARGET_LDFLAGS", ""),
     target_shldflags = getenv("TARGET_SHLDFLAGS", ""),
     jobs = getenv("JOBS", getenv("MAKE_JOBS", utils.detect_jobs())),
-    tmpdir = getenv("TMPDIR", "/tmp")
+    tmpdir = getenv("LJ_TEST_TMPDIR", getenv("TMPDIR", "/tmp"))
   }
   return setmetatable(self, Test)
 end

@@ -13,6 +13,7 @@ root=$LJ_CI_ROOT
 archive=$LJ_CI_ARCHIVE
 vm_object=$root/src/lj_vm.o
 fixture_source=$root/tests/arm64/t-arm64-jit-funcf-record.c
+funcf_call_source=$root/tests/arm64/t-arm64-jit-funcf-calls.c
 trace_source=$root/src/lj_trace.c
 asm_source=$root/src/lj_asm.c
 admit_source=$root/src/lj_asm_arm64_admit.h
@@ -71,8 +72,17 @@ for required in \
   '__arm64_funcf_mul' \
   '__arm64_funcf_div' \
   '__arm64_funcf_multi' \
+  '__arm64_funcf_immediate' \
+  '__arm64_funcf_integer_knum' \
+  '__arm64_funcf_addvn' \
+  '__arm64_funcf_subvn' \
+  '__arm64_funcf_subnv' \
+  '__arm64_funcf_divvn' \
+  '__arm64_funcf_divnv' \
+  '__arm64_funcf_addnv' \
   '__arm64_funcf_live_interference' \
   'test_funcf_generation_race' \
+  'test_disabled_unsupported_funcf_hotpatch();' \
   'ir[load].op1++' \
   'ir[result].prev = ir[arg].prev' \
   'ir[right].prev = ir[left].prev' \
@@ -81,10 +91,30 @@ for required in \
   'TRACE_ARM64_TRUE_FUNCF_ADMITTED' \
   'LJ_TRACE_ROOT_ENTRY_PAUSE_POSTMETADATA' \
   'LJ_TRACE_ROOT_ENTRY_PAUSE_POSTADMISSION' \
+  'test_funcf_stale_top_geometry' \
+  'bad_frame_top' \
   'test_funcf_native_xpoll' \
   'test_funcf_native_stopreq'; do
   grep -F "$required" "$fixture_source" >/dev/null || {
     echo "ARM64 FUNCF executable proof lost required case: $required" >&2
+    exit 1
+  }
+done
+grep -F 'test_pair_output_liveness' "$funcf_call_source" >/dev/null || {
+  echo "ARM64 FUNCF pair-output liveness regression case missing" >&2
+  exit 1
+}
+for required in \
+  'return x+1,.25' \
+  'open_child_addov_admission' \
+  'FUNCF child accepted a changed child return PC' \
+  'FUNCF child accepted a substituted callee/root slot' \
+  'FUNCF child accepted a changed root-derived child argument' \
+  'open_addov_child_snapshot' \
+  'lj_trace_test_first_exitno()==child' \
+  'childframe_semantic_bad==3u && childframe_postra_bad==3u'; do
+  grep -F "$required" "$funcf_call_source" >/dev/null || {
+    echo "ARM64 FUNCF child-overflow proof lost required case: $required" >&2
     exit 1
   }
 done
@@ -133,6 +163,7 @@ grep -F 'lj_asm_arm64_postra_funcf_entry_admit(' "$trace_source" >/dev/null
 grep -F 'sourceins == v->startins' "$trace_source" >/dev/null
 grep -F '&& prepublication)' "$trace_source" >/dev/null
 grep -F 'sourceop == (uint32_t)BC_JFUNCF' "$trace_source" >/dev/null
+grep -F 'frame_topp != expected_top' "$trace_source" >/dev/null
 grep -F 'LJ_ARM64_JIT_JFUNCF_NATIVE_ENTRY_FAIL_CLOSED' "$vm_source" >/dev/null
 awk '/case BC_JFUNCF:/ { seen++; if (seen == 2) copy=1 }
      copy { print }
@@ -140,6 +171,7 @@ awk '/case BC_JFUNCF:/ { seen++; if (seen == 2) copy=1 }
   "$vm_source" >"$jfuncf_source"
 for required in \
   'bl extern lj_trace_enter_root' \
+  'mov CARG7, RA' \
   'sub sp, sp, #16' \
   'br_trace_auth CARG2, CRET1'; do
   grep -F "$required" "$jfuncf_source" >/dev/null || {
@@ -161,6 +193,8 @@ build_and_run() {
     "-DEXPECT_PAUTH=$pauth" "-DEXPECT_BRANCH=$branch"
   fixture=$tmpdir/t-arm64-jit-funcf-record-$tag
   lj_ci_compile_fixture "$fixture" "$fixture_source"
+  funcf_call_fixture=$tmpdir/t-arm64-jit-funcf-calls-$tag
+  lj_ci_compile_fixture "$funcf_call_fixture" "$funcf_call_source"
   if test "$tag" = arm64; then
     nm "$vm_object" | grep ' U _lj_trace_enter_root$' >/dev/null
     otool -rv "$vm_object" >"$vm_reloc"
@@ -206,6 +240,9 @@ build_and_run() {
     run=$((run+1))
   done
   LUAJIT_MCODE_TEST=R lj_ci_run_fixture 120 "$fixture" randomized
+  LUA_PATH="$root/src/?.lua;;" "$root/src/luajit" \
+    "$root/bench/jit-topology-probe.lua" >"$tmpdir/topology-$tag.tsv"
+  lj_ci_run_fixture 120 "$funcf_call_fixture" default
 }
 
 build_and_run arm64 '-arch arm64' "$xcflags" arm64 0 0

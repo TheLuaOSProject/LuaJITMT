@@ -108,7 +108,7 @@ jit.off(negative,true)
 negative('read',function(t) local i,s=0,0 while i<100 do s=s+t.value; i=i+1 end return s end,{value=2})
 negative('write',function(t) local i=0 while i<100 do t.value=i; i=i+1 end return i end,{})
 negative('allocation',function() local i,t=0,{} while i<100 do t={i,t}; i=i+1 end return t end)
-negative('math_call',function(x) local i=0 while i<100 do x=math.sin(x); i=i+1 end return x end,.25)
+negative('math_multi_result',function(x) local i=0 while i<100 do x=math.frexp(x); i=i+1 end return x end,.25)
 
 local names, source = {}, {'local i=0'}
 for i=1,36 do names[i]='x'..i; source[#source+1]='local '..names[i]..'='..i..'.125' end
@@ -209,6 +209,60 @@ run_native_special('math_sqrt_negative',-1)
 run_native_special('math_sqrt_infinity',1/0)
 run_native_special('math_sqrt_nan',0/0)
 
+local function numeric_tostr_for(n,x)
+  local out=''
+  for i=1,n do out=''..(x+i*.25) end
+  return out
+end
+run('numeric_tostr_forl',numeric_tostr_for,20,1.125)
+local function numeric_tostr_while(n,x)
+  local i,out=0,''
+  while i<n do out=''..(x+i*.25); i=i+1 end
+  return out
+end
+run('numeric_tostr_while',numeric_tostr_while,20,1.125)
+local function numeric_tostr_special(n,x)
+  local out=''
+  for i=1,n do out=''..x end
+  return out
+end
+run('numeric_tostr_negative_zero',numeric_tostr_special,12,-0.0)
+run('numeric_tostr_positive_infinity',numeric_tostr_special,12,1/0)
+run('numeric_tostr_negative_infinity',numeric_tostr_special,12,-1/0)
+run('numeric_tostr_nan',numeric_tostr_special,12,0/0)
+
+local function integer_tostr_forl(n)
+  local out=''
+  for i=1,n do out=''..i end
+  return out
+end
+run('integer_tostr_forl',integer_tostr_forl,20)
+local function integer_tostr_boundary(n,x)
+  local out=''
+  for i=1,n do out=''..x end
+  return out
+end
+run('integer_tostr_min',integer_tostr_boundary,20,-2147483648)
+run('integer_tostr_max',integer_tostr_boundary,20,2147483647)
+local char=string.char
+local function char_tostr_forl(n,x)
+  local out=''
+  for i=1,n do out=char(i+x) end
+  return out
+end
+run('char_tostr_forl',char_tostr_forl,48,64)
+local function integer_concat_overflow(n,x)
+  local out=''
+  for i=1,n do out=''..(x+i) end
+  return out
+end
+jit.off(integer_concat_overflow)
+local integer_overflow_expected=integer_concat_overflow(4,2147483646)
+jit.on(integer_concat_overflow)
+jit.flush(); jit.opt.start('hotloop=1','hotexit=1000','maxtrace=1')
+for i=1,4 do assert(integer_concat_overflow(4,2147483646)==integer_overflow_expected) end
+print('INTEGER concat overflow interpreter/JIT oracle value='..integer_overflow_expected)
+
 local abs_builtin, min_builtin, max_builtin = math.abs, math.min, math.max
 local function math_abs_guard(n,x)
   local i,s=0,0
@@ -298,6 +352,27 @@ assert(1/math_special(12,min_builtin,-0.0,0.0,1)==1/
 assert(1/math_special(12,min_builtin,0.0,-0.0,1)==1/
        min_builtin(0.0,-0.0,1))
 
+local function integer_mod_constant(n,x)
+  local i,s=0,.5
+  while i<n do s=s+(x+i)%7; i=i+1 end
+  return s
+end
+local function integer_mod_dynamic(n,x,d)
+  local i,s=0,.5
+  while i<n do s=s+(x+i)%d; i=i+1 end
+  return s
+end
+run('integer_mod_constant',integer_mod_constant,32,8)
+run('integer_mod_dynamic',integer_mod_dynamic,32,8,7)
+run('integer_mod_negative',integer_mod_dynamic,32,-80,-7)
+
+local function integer_mod_result(n,x,d)
+  local i,sum,result=0,.5,0
+  while i<n do result=(x+i)%d; sum=sum+result; i=i+1 end
+  return sum+result
+end
+run('integer_mod_result_dynamic',integer_mod_result,32,8,7)
+
 local function numeric_neg(n,x)
   local i,y=0,x
   while i<n do y=-y; i=i+1 end
@@ -332,6 +407,124 @@ end
 run_native('math_four',math_four,20)
 
 
+
+local function run_carried(name,op)
+  local function carried(n,x)
+    local i=0
+    while i<n do x=op(x); i=i+1 end
+    return x
+  end
+  jit.off(carried); local expected=carried(12,.25); jit.on(carried)
+  jit.flush(); jit.opt.start('hotloop=1','hotexit=1000','maxtrace=1','-fma')
+  assert(same_number(carried(12,.25),expected),name..' oracle mismatch')
+  probe_reset()
+  assert(same_number(carried(12,.25),expected),name..' native mismatch')
+  probe_check('math_'..name..'_carried')
+end
+jit.off(run_carried,true)
+for _,name in ipairs({'log','log10','exp','sin','cos','tan','asin','acos',
+                       'atan','sinh','cosh','tanh'}) do
+  local op=math[name]
+  run_carried(name,op)
+  local function helper_loop(n,x)
+    local s=.25
+    for i=1,n do s=s+op(x+i*.001) end
+    return s
+  end
+  run('math_'..name,helper_loop,12,.25)
+  run_native_special('math_'..name..'_nan',0/0,op)
+  run_native_special('math_'..name..'_infinity',1/0,op)
+end
+for _,name in ipairs({'atan2','pow','ldexp'}) do
+  local op=math[name]
+  local function binary_helper(n,x,y)
+    local i,s=0,.5
+    while i<n do s=s+op(x+i*.125,y); i=i+1 end
+    return s
+  end
+  run('math_'..name,binary_helper,24,.75,name=='ldexp' and 3 or 1.25)
+  probe_flush()
+  run('math_'..name..'_after_flush',binary_helper,24,.75,
+      name=='ldexp' and -2 or -.75)
+end
+local atan2_builtin,pow_builtin,ldexp_builtin=math.atan2,math.pow,math.ldexp
+local function binary_composition(n,x,y,p)
+  local i,s=0,.5
+  while i<n do
+    local a=atan2_builtin(x+i*.125,y)
+    local b=pow_builtin(a+2.5,y)
+    local c=ldexp_builtin(a,p)
+    s=s+b+c+a
+    i=i+1
+  end
+  return s
+end
+run('math_binary_helpers_composed',binary_composition,12,.75,1.25,3)
+local function binary_special(name,op,x,y)
+  local function kernel(n,a,b)
+    local i,r=0,.5
+    while i<n do r=op(a,b); i=i+1 end
+    return r
+  end
+  jit.off(kernel);local expected=kernel(8,x,y);jit.on(kernel)
+  jit.flush();jit.opt.start('hotloop=1','hotexit=1000','maxtrace=1','-fma')
+  assert(same_number(kernel(8,x,y),expected),name..' warmup')
+  probe_reset()
+  assert(same_number(kernel(8,x,y),expected),name..' native')
+  probe_check('math_'..name)
+  collectgarbage('collect');probe_reset()
+  assert(same_number(kernel(8,x,y),expected),name..' GC reentry')
+  probe_check('math_'..name)
+end
+jit.off(binary_special,true)
+binary_special('atan2_negative_zero',atan2_builtin,-0.0,1.25)
+binary_special('atan2_negative_axis',atan2_builtin,-0.0,-1.25)
+binary_special('atan2_nan',atan2_builtin,0/0,1.25)
+binary_special('pow_negative_zero',pow_builtin,-0.0,3)
+binary_special('pow_nan',pow_builtin,-1.25,.5)
+binary_special('pow_infinity',pow_builtin,1/0,1.25)
+binary_special('ldexp_negative_zero',ldexp_builtin,-0.0,3)
+binary_special('ldexp_underflow',ldexp_builtin,.75,-1074)
+binary_special('ldexp_overflow',ldexp_builtin,1.5,1024)
+local log_builtin,sin_builtin,cos_builtin=math.log,math.sin,math.cos
+local function helper_composition(n,x)
+  local i,s,t=0,.25,.75
+  while i<n do
+    local a=sin_builtin(x+i*.01)
+    local b=cos_builtin(a)
+    s=s+log_builtin(b+2,3)
+    t=t+a*b
+    i=i+1
+  end
+  return s+t
+end
+run('math_helpers_composed',helper_composition,16,.25)
+local function helper_snapshot_pair(n,x)
+  local i,sum,ret=0,.25,x
+  while i<n do
+    local y=(ret+.5)/1.25
+    sum=sum+sin_builtin(y)
+    local b=cos_builtin(y)
+    ret=y
+    i=i+1
+  end
+  return sum+ret
+end
+run('math_helpers_snapshot_pair',helper_snapshot_pair,16,.25)
+local function math_computed_result(n,x)
+  local i,r=0,.5
+  while i<n do
+    i=i+1
+    r=sin_builtin(x+i*.25)
+  end
+  return r
+end
+run_native('math_computed_result',math_computed_result,20,4.75)
+collectgarbage('collect')
+probe_reset()
+assert(same_number(math_computed_result(20,4.75),
+                   math.sin(4.75+20*.25)))
+probe_check('math_computed_result')
 
 assert(release:send(true,5))
 assert(peer:join(5))

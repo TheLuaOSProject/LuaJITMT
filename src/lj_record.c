@@ -32,6 +32,9 @@
 #endif
 #include "lj_ir.h"
 #include "lj_jit.h"
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+#include "lj_asm.h"
+#endif
 #include "lj_ircall.h"
 #include "lj_iropt.h"
 #include "lj_trace.h"
@@ -50,6 +53,8 @@
 
 /* Emit raw IR without passing through optimizations. */
 #define emitir_raw(ot, a, b)	(lj_ir_set(J, (ot), (a), (b)), lj_ir_emit(J))
+
+static GCtrace *rec_traceref_live(jit_State *J, TraceNo traceno);
 
 static LJ_AINLINE void rec_copy_runtime_tv(jit_State *J, TValue *dst,
 					   const TValue *src)
@@ -721,6 +726,17 @@ static void rec_for_loop(jit_State *J, const BCIns *fori, ScEvEntry *scev,
 		    IRSLOAD_INHERIT + tc + (J->scev.start << 16));
   if (!init)
     J->base[ra+FORL_IDX] = idx = emitir(IRT(IR_ADD, t), idx, step);
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+  /* A first-side trace can reach this update from a body continuation before
+  ** its parent FORL range guard. Re-establish the constant-step stop bound
+  ** before the update result is consumed by the loop comparison. */
+  if (!init && J->parent && t == IRT_INT && tref_isk(step) &&
+      tref_isint(step) && IR(tref_ref(step))->i != 0) {
+    GCtrace *parent = rec_traceref_live(J, J->parent);
+    if (parent && bc_op(trace_startins_acq(parent)) == BC_FORL)
+      rec_for_check(J, t, dir, stop, step, 1);
+  }
+#endif
   J->base[ra+FORL_EXT] = idx;
   scev->idx = tref_ref(idx);
   setmref(scev->pc, fori);
@@ -1268,6 +1284,47 @@ static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
   return kfunc;
 }
 
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+/* Recorder-side source check for the bounded CALL -> CALLM argument window.
+** Result identity and values remain the independent admission gates' job. */
+static int rec_arm64_leaf_callm_pair(const GCproto *pt,
+					     const BCIns *producer,
+					     MSize nresults)
+{
+	uintptr_t pc = (uintptr_t)producer, lo, hi;
+	BCIns call, next;
+	if (!pt || !producer || nresults < 1u ||
+	    nresults > LJ_TRACE_ARM64_LUA_LEAF_MAX_RESULTS) return 0;
+	lo = (uintptr_t)proto_bc(pt);
+	hi = (uintptr_t)(proto_bc(pt)+pt->sizebc);
+	if (pc < lo || pc >= hi || pc-lo >= pt->sizebc*sizeof(BCIns) ||
+	    hi-pc < 2u*sizeof(BCIns)) return 0;
+	call = (BCIns)la_load32_acq((const uint32_t *)producer);
+	next = (BCIns)la_load32_acq((const uint32_t *)(producer+1));
+	return bc_op(call) == BC_CALL && bc_b(call) == 0u && bc_c(call) > 0u &&
+	       bc_op(next) == BC_CALLM && bc_b(next) == 2u && bc_c(next) == 0u &&
+	       bc_a(call) == bc_a(next)+1u+LJ_FR2 &&
+	       (MSize)bc_a(call)+nresults <= pt->framesize+
+	         (bc_c(call) == 1u ? LJ_FR2 : 0u) &&
+	       (MSize)bc_a(next)+1u+LJ_FR2+nresults <= pt->framesize+
+	         (bc_c(call) == 1u ? LJ_FR2 : 0u) &&
+	       1u+LJ_FR2+(MSize)bc_a(call)+nresults < LJ_MAX_JSLOTS;
+}
+
+static int rec_arm64_leaf_callm_consumer(const GCproto *pt,
+					 const BCIns *consumer, MSize nresults)
+{
+	uintptr_t pc = (uintptr_t)consumer, lo, hi;
+	if (!pt || !consumer || nresults < 1u ||
+	    nresults > LJ_TRACE_ARM64_LUA_LEAF_MAX_RESULTS) return 0;
+	lo = (uintptr_t)proto_bc(pt);
+	hi = (uintptr_t)(proto_bc(pt)+pt->sizebc);
+	if (pc < lo || pc >= hi || pc-lo < sizeof(BCIns)) return 0;
+	return rec_arm64_leaf_callm_pair(pt,
+		(const BCIns *)(pc-sizeof(BCIns)), nresults);
+}
+#endif
+
 /* Record call setup. */
 static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
@@ -1275,12 +1332,19 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   TValue *functv = &J->L->base[func];
   TRef kfunc, *fbase = &J->base[func];
   ptrdiff_t i;
+#if LJ_HASJIT_FFI_CALLXS
+  int shared_cdata_call = 0;
+#endif
   (void)getslot(J, func); /* Ensure func has a reference. */
   for (i = 1; i <= nargs; i++)
     (void)getslot(J, func+LJ_FR2+i);  /* Ensure all args have a reference. */
   if (!tref_isfunc(fbase[0])) {  /* Resolve __call metamethod. */
     ix.tab = fbase[0];
     copyTV(J->L, &ix.tabv, functv);
+#if LJ_HASJIT_FFI_CALLXS
+    shared_cdata_call = tref_iscdata(ix.tab) &&
+	lj_record_mt_runtime_shared(J2G(J), J->L);
+#endif
     if (!lj_record_mm_lookup(J, &ix, MM_call) || !tref_isfunc(ix.mobj))
       lj_trace_err(J, LJ_TRERR_NOMM);
     for (i = ++nargs; i > LJ_FR2; i--)  /* Shift arguments up. */
@@ -1291,12 +1355,66 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   }
 #if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
   if (isluafunc(funcV(functv)) && lj_trace_arm64_lua_leaf(funcV(functv))) {
+    const GCproto *leaf = funcproto(funcV(functv));
+    MSize nresults = lj_trace_arm64_lua_leaf_nresults(funcV(functv));
+    int iterator = bc_op(J->cur.startins) == BC_ITERL;
+    int tail_root = bc_op(J->cur.startins) == BC_FUNCF &&
+                    J->framedepth == 0 && bc_op(*J->pc) == BC_CALLT;
+    int tail_forward = !tail_root && J->fn && isluafunc(J->fn) &&
+      J->pt == funcproto(J->fn) && bc_op(*J->pc) == BC_CALLMT &&
+      bc_b(*J->pc) == 0u && bc_c(*J->pc) == 0u &&
+      func == bc_a(*J->pc) && nargs >= 0 &&
+      lj_trace_arm64_lua_leaf_forward_call(
+        J->fn, isluafunc(funcV(functv)) ? funcV(functv) : NULL,
+        (MSize)nargs) &&
+      J->maxslot == (MSize)func+1u+LJ_FR2+(MSize)nargs;
+    int open_producer = !tail_root && bc_op(*J->pc) == BC_CALL &&
+      bc_b(*J->pc) == 0u &&
+      nresults <= LJ_TRACE_ARM64_LUA_LEAF_MAX_RESULTS &&
+      rec_arm64_leaf_callm_pair(J->pt, J->pc, nresults);
+    int open_consumer = !tail_root && bc_op(*J->pc) == BC_CALLM &&
+      bc_b(*J->pc) == 2u && bc_c(*J->pc) == 0u &&
+      rec_arm64_leaf_callm_consumer(J->pt, J->pc, (MSize)nargs);
+    LJArm64IteratorSource iter;
+    if (iterator && (J->framedepth || nargs != 2 || nresults != 1u ||
+        leaf->numparams != 2u || (leaf->flags & PROTO_VARARG) ||
+        !lj_asm_arm64_iterl_tuple(J->pt, trace_startpc_acq(&J->cur),
+                                J->cur.startins, J->cur.startins, 1, &iter) ||
+        J->pc != proto_bc(J->pt)+iter.call_pc || *J->pc != iter.callins ||
+        func != iter.base))
+      lj_trace_err(J, LJ_TRERR_NYIBC);
     /* Preserve the incoming arguments for identity guards and child exits.
     ** LOOP must copy this map with the same substitutions as the child. */
-    if (bc_op(J->cur.startins) != BC_FORL || J->framedepth != 0 ||
-        bc_op(*J->pc) != BC_CALL || bc_b(*J->pc) != 2 ||
-        !bc_c(*J->pc) || bc_c(*J->pc) != nargs+1 ||
-        (MSize)bc_a(*J->pc)+bc_c(*J->pc)+LJ_FR2 > J->pt->framesize)
+    if ((!iterator && bc_op(J->cur.startins) != BC_FORL &&
+	 (bc_op(J->cur.startins) != BC_FUNCF || J->framedepth != 0)) ||
+	J->framedepth > (tail_forward ? 2 : 1) ||
+        (!iterator && bc_op(*J->pc) != BC_CALL && !open_consumer &&
+         !tail_root && !tail_forward) || !nresults ||
+        (tail_root || tail_forward ?
+           (nresults != 1u || bc_b(*J->pc) != 0u) :
+         (open_producer ? bc_b(*J->pc) != 0u :
+          (!open_consumer && bc_b(*J->pc) != nresults+1u))) ||
+        (nresults > 1u && J->framedepth != 0) ||
+        (nresults > LJ_TRACE_ARM64_LUA_LEAF_MAX_RESULTS ||
+         (nresults > 2u && !open_producer)) ||
+        (!open_consumer && !tail_forward &&
+         (!bc_c(*J->pc) || bc_c(*J->pc) != nargs+1)) ||
+        (tail_root ? (MSize)bc_a(*J->pc)+1u+LJ_FR2 > J->pt->framesize :
+        (tail_forward ?
+         (MSize)bc_a(*J->pc)+1u+LJ_FR2+(MSize)nargs > J->maxslot :
+        (open_consumer ? (MSize)bc_a(*J->pc)+nargs+1u+LJ_FR2 :
+         (MSize)bc_a(*J->pc)+bc_c(*J->pc)+LJ_FR2) >
+          J->pt->framesize+(open_consumer && J->pc > proto_bc(J->pt) &&
+            bc_c((BCIns)la_load32_acq((const uint32_t *)(J->pc-1u))) == 1u ?
+            LJ_FR2 : 0u))) ||
+        (open_consumer && (nargs < 1 ||
+         (MSize)nargs > LJ_TRACE_ARM64_LUA_LEAF_MAX_RESULTS ||
+         nresults != 1u)) ||
+        (open_producer ? (MSize)bc_a(*J->pc)+nresults >
+         J->pt->framesize+(bc_c(*J->pc) == 1u ? LJ_FR2 : 0u) :
+         (!tail_root && !tail_forward && !open_consumer &&
+          (MSize)bc_a(*J->pc)+bc_b(*J->pc)-1u+LJ_FR2 >
+	       J->pt->framesize)))
       lj_trace_err(J, LJ_TRERR_NYIBC);
     lj_snap_add(J);
     J->mergesnap = 0;
@@ -1343,6 +1461,26 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   fbase[0] = kfunc;
   fbase[1] = TREF_FRAME;
   J->maxslot = (BCReg)nargs;
+#if LJ_HASJIT_FFI_CALLXS
+  if (shared_cdata_call) {
+    GCfunc *sampled = funcV(functv);
+    J->pending_cdata_call_pc = J->pc;
+    J->pending_cdata_call_pt = J->pt;
+    J->pending_cdata_call_func = func;
+    if (isluafunc(sampled) && !tref_isk(kfunc)) {
+      J->pending_cdata_call_target = (uintptr_t)(void *)funcproto(sampled);
+      J->pending_cdata_call_kind = JIT_CDATA_CALL_PROTO;
+    } else if (!isluafunc(sampled) &&
+               (sampled->c.ffid == FF_coroutine_wrap_aux ||
+                sampled->c.ffid == FF_string_gmatch_aux)) {
+      J->pending_cdata_call_target = sampled->c.ffid;
+      J->pending_cdata_call_kind = JIT_CDATA_CALL_FFID;
+    } else {
+      J->pending_cdata_call_target = (uintptr_t)(void *)sampled;
+      J->pending_cdata_call_kind = JIT_CDATA_CALL_EXACT;
+    }
+  }
+#endif
 }
 
 /* Record call. */
@@ -1404,14 +1542,133 @@ static int check_downrec_unroll(jit_State *J, GCproto *pt)
 
 static TRef rec_cat(jit_State *J, BCReg baseslot, BCReg topslot);
 
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+/* Capture the exact represented child-return boundary while the owner still
+** has both the child source frame and the parent CALL frame in hand. The
+** record is token-private and remains non-authoritative until source and
+** allocated-IR validators independently recheck it. */
+static void rec_arm64_child_return_capture(jit_State *J, BCReg rbase,
+    ptrdiff_t gotresults, TRef child_result, TRef caller_result)
+{
+  LJArm64ChildReturnCert c;
+  GCtrace *parent;
+  GCfunc *childfn, *callerfn;
+  GCproto *childpt, *callerpt;
+  const TValue *frame, *caller, *funcslot;
+  const BCIns *callpc, *returnpc;
+  BCIns call, ret;
+  BCReg cbase;
+  MSize child_nargs;
+
+  memset(&c, 0, sizeof(c));
+  if (J == NULL || J->parent == 0 || J->framedepth != 1 || J->retdepth != 0 ||
+      gotresults != 1 || !isluafunc(J->fn) || J->pt == NULL ||
+      !lj_trace_arm64_lua_leaf(J->fn) ||
+      lj_trace_arm64_lua_leaf_nresults(J->fn) != 1u ||
+      bc_op((BCIns)la_load32_acq((const uint32_t *)J->pc)) != BC_RET1 ||
+      bc_a((BCIns)la_load32_acq((const uint32_t *)J->pc)) != rbase ||
+      !tref_isnumber(child_result) || !tref_isnumber(caller_result) ||
+      J->cur.startins != BCINS_AD(BC_JMP, 0, 0) ||
+      trace_startptgco_acq(&J->cur) != obj2gco(J->pt) ||
+      J->pc < proto_bc(J->pt) || J->pc >= proto_bc(J->pt)+J->pt->sizebc ||
+      trace_startpc_acq(&J->cur) < proto_bc(J->pt) ||
+      trace_startpc_acq(&J->cur) >= proto_bc(J->pt)+J->pt->sizebc)
+    return;
+  parent = rec_traceref_live(J, J->parent);
+  if (parent == NULL || !trace_runnable_acq(parent, J->parent) ||
+      trace_root_acq(parent) != 0 ||
+      trace_startptgco_acq(parent) == NULL ||
+      !(callerpt = gco2pt(trace_startptgco_acq(parent))) ||
+      bc_op(trace_startins_acq(parent)) != BC_FORL ||
+      trace_root_acq(&J->cur) != J->parent)
+    return;
+  childfn = J->fn;
+  childpt = J->pt;
+  if (callerpt == childpt)
+    return;
+  ret = (BCIns)la_load32_acq((const uint32_t *)J->pc);
+  frame = J->L->base-1;
+  if (!frame_islua(frame)) return;
+  returnpc = frame_pc(frame);
+  if (returnpc <= proto_bc(callerpt) ||
+      returnpc >= proto_bc(callerpt)+callerpt->sizebc)
+    return;
+  callpc = returnpc-1u;
+  if (callpc < proto_bc(callerpt) ||
+      callpc >= proto_bc(callerpt)+callerpt->sizebc)
+    return;
+  call = (BCIns)la_load32_acq((const uint32_t *)callpc);
+  if (bc_op(call) != BC_CALL || bc_b(call) != 2u || bc_c(call) != 2u ||
+      childpt->numparams > (MSize)bc_c(call)-1u)
+    return;
+  cbase = bc_a(call);
+  caller = frame-(cbase+1u+LJ_FR2);
+  callerfn = frame_func(caller);
+  child_nargs = (MSize)bc_c(call)-1u;
+  if (!isluafunc(callerfn) || funcproto(callerfn) != callerpt ||
+      (MSize)cbase+(MSize)bc_b(call)-1u+1u+LJ_FR2 > callerpt->framesize ||
+      (MSize)cbase+1u+LJ_FR2+child_nargs > callerpt->framesize)
+    return;
+  /* CALL.A names the function in the caller's register window. `caller` is
+  ** the caller frame descriptor, so skip its one frame slot, not the extra
+  ** FR2 return-PC slot in the callee argument window. */
+  funcslot = caller+cbase+1u;
+  if (!tvisfunc(funcslot) || funcV(funcslot) != childfn)
+    return;
+  if (J->L->base != caller+1u+cbase+1u+LJ_FR2)
+    return;
+  c.childpt = childpt;
+  c.callerpt = callerpt;
+  c.childfn = childfn;
+  c.callerfn = callerfn;
+  c.child_startpc = trace_startpc_acq(&J->cur);
+  c.child_retpc = J->pc;
+  c.caller_callpc = callpc;
+  c.caller_returnpc = returnpc;
+  c.parent_generation = la_load64_acq(&parent->arm64_generation);
+  c.split_nins = J->cur.nins;
+  c.child_result = tref_ref(child_result);
+  c.caller_result = tref_ref(caller_result);
+  c.parentno = J->parent;
+  c.traceno = trace_traceno_acq(&J->cur);
+  c.exitno = J->exitno;
+  c.caller_result_slot = cbase;
+  c.child_baseslot = J->baseslot;
+  c.nresults = 1;
+  if (c.parent_generation == 0 || c.traceno == 0 ||
+      c.traceno == c.parentno || c.split_nins <= REF_FIRST ||
+      c.split_nins >= REF_DROP || c.child_result >= c.split_nins ||
+      c.caller_result >= c.split_nins ||
+      c.child_result != c.caller_result ||
+      bc_op(ret) != BC_RET1 || bc_a(ret) != rbase)
+    return;
+  c.valid = 1;
+  J->arm64_child_return = c;
+#ifdef LJ_TRACE_TEST_HELPERS
+  lj_trace_test_arm64_child_return_note(&c);
+#endif
+}
+#endif
+
 /* Record return. */
 void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
 {
   TValue *frame = J->L->base - 1;
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+  TRef child_result = TREF_NIL;
+  /* Any later return supersedes the single-transition witness. */
+  memset(&J->arm64_child_return, 0, sizeof(J->arm64_child_return));
+#endif
   ptrdiff_t i;
   BCReg baseadj = 0;
-  for (i = 0; i < gotresults; i++)
-    (void)getslot(J, rbase+i);  /* Ensure all results have a reference. */
+  for (i = 0; i < gotresults; i++) {
+    TRef result = getslot(J, rbase+(BCReg)i);
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+    if (i == 0) child_result = result;
+#else
+    UNUSED(result);
+#endif
+  }  /* Ensure all results have a reference. */
   while (frame_ispcall(frame)) {  /* Immediately resolve pcall() returns. */
     BCReg cbase = (BCReg)frame_delta(frame);
     if (--J->framedepth <= 0)
@@ -1469,6 +1726,10 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
       J->base[i-1-LJ_FR2] = i < gotresults ? J->base[rbase+i] : TREF_NIL;
     J->maxslot = cbase+(BCReg)nresults;
     if (J->framedepth > 0) {  /* Return to a frame that is part of the trace. */
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+      rec_arm64_child_return_capture(J, rbase, gotresults, child_result,
+                                     J->base[-1-LJ_FR2]);
+#endif
       J->framedepth--;
       lj_assertJ(J->baseslot > cbase+1+LJ_FR2, "bad baseslot for return");
       J->baseslot -= cbase+1+LJ_FR2;
@@ -2313,6 +2574,47 @@ static TRef rec_idx_mt_shared_load(jit_State *J, RecordIndex *ix, IRType t,
 ** metatable replacement path flushes traces; retain the sampled table as a
 ** trace constant and guard its global root before the helper reads its slot. */
 #if LJ_HASJIT_FFI_CALLXS
+#if defined(LJ_TRACE_TEST_HELPERS) && defined(LJ_GC2_TEST_HELPERS)
+static uint32_t record_test_cdata_call_capture_armed;
+static uint32_t record_test_cdata_call_capture_entries;
+static uint32_t record_test_cdata_call_capture_samples;
+static uint32_t record_test_cdata_call_capture_consumed;
+
+void lj_record_test_arm_cdata_call_capture(void)
+{
+  la_store32_rel(&record_test_cdata_call_capture_entries, 0);
+  la_store32_rel(&record_test_cdata_call_capture_samples, 0);
+  la_store32_rel(&record_test_cdata_call_capture_consumed, 0);
+  la_store32_rel(&record_test_cdata_call_capture_armed, 1);
+}
+
+void lj_record_test_abort_cdata_call_capture(void)
+{
+  la_store32_rel(&record_test_cdata_call_capture_armed, 0);
+  lj_meta_test_mt_capture_abort();
+}
+
+uint32_t lj_record_test_cdata_call_capture_entries(void)
+{
+  return la_load32_acq(&record_test_cdata_call_capture_entries);
+}
+
+uint32_t lj_record_test_cdata_call_capture_samples(void)
+{
+  return la_load32_acq(&record_test_cdata_call_capture_samples);
+}
+
+uint32_t lj_record_test_cdata_call_capture_consumed(void)
+{
+  return la_load32_acq(&record_test_cdata_call_capture_consumed);
+}
+
+uint32_t lj_record_test_cdata_call_capture_armed(void)
+{
+  return la_load32_acq(&record_test_cdata_call_capture_armed);
+}
+#endif
+
 static int rec_mm_cdata_call_shared(jit_State *J, RecordIndex *ix, GCtab *mt)
 {
   RecordIndex mix;
@@ -2320,6 +2622,9 @@ static int rec_mm_cdata_call_shared(jit_State *J, RecordIndex *ix, GCtab *mt)
   GCstr *mmstr;
   TRef kfunc, kmt, mtref, mobj;
   IRType type;
+#if defined(LJ_TRACE_TEST_HELPERS) && defined(LJ_GC2_TEST_HELPERS)
+  (void)la_add32_acqrel(&record_test_cdata_call_capture_entries, 1);
+#endif
   if (mt == NULL)
     return 0;
   mmstr = mmname_str(J2G(J), MM_call);
@@ -2334,8 +2639,25 @@ static int rec_mm_cdata_call_shared(jit_State *J, RecordIndex *ix, GCtab *mt)
   mix.val = 0;
   mix.idxchain = 0;
   type = rec_idx_mt_shared_sample(J, &mix, &snap, &kfunc, NULL);
+#if defined(LJ_TRACE_TEST_HELPERS) && defined(LJ_GC2_TEST_HELPERS)
+  if (type == IRT_FUNC && tvisfunc(&snap))
+    (void)la_add32_acqrel(&record_test_cdata_call_capture_samples, 1);
+#endif
   if (type != IRT_FUNC || !tvisfunc(&snap))
     return 0;
+#if defined(LJ_TRACE_TEST_HELPERS) && defined(LJ_GC2_TEST_HELPERS)
+  {
+    uint32_t expect = 1;
+    /* Deterministically pause the subsequent VM-side __call selection after
+    ** this recorder sample. The existing metatable-capture test gate lets a
+    ** peer perform an ordinary shared rawset at that exact interpreter seam. */
+    if (la_cas32(&record_test_cdata_call_capture_armed, &expect, 0,
+		 LA_ACQ_REL, LA_ACQ)) {
+      (void)la_add32_acqrel(&record_test_cdata_call_capture_consumed, 1);
+      lj_meta_test_mt_capture_pause(gcV(&ix->tabv));
+    }
+  }
+#endif
   /* CALLXS retains its separately certified lookup/result snapshot grammar. */
   mobj = rec_idx_mt_shared_load(J, &mix, IRT_FUNC, 0, 0);
   lj_assertJ(tref_isfunc(kfunc), "missing rooted cdata __call function");
@@ -3187,9 +3509,16 @@ static TRef rec_upvalue_rooted(jit_State *J, uint32_t uv, TRef val)
 {
   TRef fn, root, index, status;
   IRType type;
+#if LJ_TARGET_ARM64
+  if (J->parent || J->framedepth > 2 || J->retdepth ||
+      (J->framedepth == 0 && J->baseslot != 1+LJ_FR2) ||
+      (J->framedepth != 0 && (val || bc_op(*J->pc) != BC_UGET)))
+    lj_trace_err_info(J, LJ_TRERR_NYIBC);
+#else
   if (J->retdepth || (val && J->parent) ||
       (!J->parent && (J->framedepth || J->baseslot != 1+LJ_FR2)))
     lj_trace_err_info(J, LJ_TRERR_NYIBC);
+#endif
   /* Snapshot replay supplies the closure for a represented Lua frame. At
   ** the base frame, getcurrf can also load its readonly physical stack slot.
   ** A readonly base load cannot recover an unrepresented inlined frame. */
@@ -3240,6 +3569,20 @@ static TRef rec_upvalue_rooted(jit_State *J, uint32_t uv, TRef val)
 }
 #endif
 
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+/* Normalize closed root-context UGETs through the enumerated rooted path even
+** before a peer TG exists. This does not admit raw UREFC on ARM64: the helper
+** re-reads the current cell, while type/source admission remains responsible
+** for deciding which uses of that value can be compiled. */
+static int rec_upvalue_rooted_nopeer(jit_State *J, uint32_t uv,
+				     GCupval *uvp, TRef val)
+{
+  return !val && !J->parent && J->framedepth == 0 && J->retdepth == 0 &&
+         bc_op(*J->pc) == BC_UGET && uv < J->pt->sizeuv && uvp &&
+         uvp->closed;
+}
+#endif
+
 /* Record upvalue load/store. */
 static TRef rec_upvalue(jit_State *J, uint32_t uv, TRef val)
 {
@@ -3254,6 +3597,10 @@ static TRef rec_upvalue(jit_State *J, uint32_t uv, TRef val)
     return rec_upvalue_rooted(J, uv, val);
 #endif
   uvp = func_uv_acq(&J->fn->l, uv);
+#if LJ_TARGET_ARM64 && defined(LUAJIT_MT_ARM64_JIT_EXPERIMENTAL)
+  if (rec_upvalue_rooted_nopeer(J, uv, uvp, val))
+    return rec_upvalue_rooted(J, uv, val);
+#endif
   fn = getcurrf(J);
   if (val == 0 && proto_celluv(J->pt) &&
       (proto_uv(J->pt)[uv] & PROTO_UV_LOCAL) && tvisfunc(uvval(uvp)))
@@ -5056,6 +5403,18 @@ static ptrdiff_t rec_func_root_nargs(jit_State *J)
 void lj_record_setup(jit_State *J, BCIns root_iterl)
 {
   uint32_t i;
+
+#if LJ_TARGET_ARM64
+  memset(&J->arm64_child_return, 0, sizeof(J->arm64_child_return));
+#endif
+
+#if LJ_HASJIT_FFI_CALLXS
+  J->pending_cdata_call_pc = NULL;
+  J->pending_cdata_call_pt = NULL;
+  J->pending_cdata_call_target = 0;
+  J->pending_cdata_call_func = 0;
+  J->pending_cdata_call_kind = JIT_CDATA_CALL_NONE;
+#endif
 
   /* Initialize state related to current trace. */
   memset(J->slot, 0, sizeof(J->slot));

@@ -48,6 +48,22 @@ Use [lib/](lib/) for shared build and runtime helpers. Register new suites
 in [suites/init.lua](suites/init.lua). The ARM64 probes and their build
 scripts live in [arm64/](arm64/) and [tools/ci/arm64/](../tools/ci/arm64/).
 
+## Native ARM64 checks
+
+Run the experimental JIT tests on macOS from a native ARM64 shell with the
+Xcode command line tools installed. This command builds the interpreter
+and JIT components it tests, including the helper functions for each probe.
+
+    MACOSX_DEPLOYMENT_TARGET=13.0 JOBS=4 LJ_TEST_REQUIRE_NATIVE=1 \
+      sh tools/ci/arm64/arm64_jit_fail_closed_gate.sh
+
+The gate exercises trace admission, exits, garbage collection, shared
+objects and native calls. It rebuilds the VM several times and restores
+an assertion-enabled ARM64 JIT build when it finishes. Run `make clean`
+before switching profiles. Setting `LJ_TEST_REQUIRE_NATIVE=1` makes a
+missing native host a failure. A cross-build alone cannot exercise
+Apple's JIT write protection, calling convention or pointer authentication.
+
 ## Shared-heap stress
 
 The arguments to [kitchen.lua](stress/kitchen.lua) are batch count, Lua

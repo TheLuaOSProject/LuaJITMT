@@ -27,7 +27,8 @@ enum ThirdArg {
 };
 
 static int snapshot_pcpos(global_State *g, jit_State *J, TraceNo tr,
-			  SnapNo sn, GCproto *const owners[2], int32_t *pcpos)
+			  SnapNo sn, GCproto *const owners[2], int32_t *pcpos,
+                          int *saw_cell)
 {
   GCtrace *T;
   int have = 0;
@@ -46,6 +47,12 @@ static int snapshot_pcpos(global_State *g, jit_State *J, TraceNo tr,
       if (offset < owners[i]->sizebc * sizeof(BCIns)) {
         assert(offset % sizeof(BCIns) == 0);
         *pcpos = (int32_t)(offset / sizeof(BCIns));
+        /* Independently verify that local cell opcodes do not terminate
+        ** the owning prototype. They follow the headers in BCDEF. */
+        for (const BCIns *cursor = proto_bc(owners[i])+1; cursor <= pc; cursor++) {
+          BCOp op = bc_op((BCIns)la_load32_acq((const uint32_t *)cursor));
+          if (op == BC_CNEW || op == BC_CGET || op == BC_CSET) *saw_cell = 1;
+        }
         break;
       }
     }
@@ -120,7 +127,7 @@ int main(void)
   TraceNo tr, firsttr = 0;
   SnapNo firstsn = 0;
   int32_t firstpos = 0;
-  int saw_nonzero = 0;
+  int saw_nonzero = 0, saw_cell = 0;
 
   lua_getglobal(L, "require");
   lua_pushliteral(L, "jit.util");
@@ -130,6 +137,27 @@ int main(void)
   lua_remove(L, -2);
   assert(lua_gettop(L) == 1);
 
+#if LJ_TARGET_ARM64
+  /* Use a scalar loop admitted by the ARM64 recorder. Root both prototypes
+  ** across the independent snapshot reads. */
+  ljt_lua_loadstring(L,
+    "jit.flush()\n"
+    "jit.opt.start('hotloop=1', 'hotexit=1000')\n"
+    "return function(n) local sum=.5; "
+    "for i=1,n do sum=sum+i*.25 end; return sum end\n");
+  owners[0] = funcproto(funcV(L->top-1));
+  lua_pushvalue(L, -1);
+  ljt_lua_pcall(L, 0, 1, "load scalar snapshot probe");
+  owners[1] = funcproto(funcV(L->top-1));
+  for (unsigned i = 0; i < 20; i++) {
+    lua_pushvalue(L, -1);
+    lua_pushinteger(L, 40);
+    ljt_lua_pcall(L, 1, 1, "tracesnap scalar workload");
+    assert(lua_tonumber(L, -1) == 205.5);
+    lua_pop(L, 1);
+  }
+  ljt_lua_dostring(L, "jit.off()");
+#else
   ljt_lua_loadstring(L,
     "jit.flush()\n"
     "jit.opt.start('hotloop=1', 'hotexit=1')\n"
@@ -147,13 +175,14 @@ int main(void)
   lua_pushvalue(L, -1);
   ljt_lua_pcall(L, 0, 1, "record snapshot position probes");
   owners[1] = funcproto(funcV(L->top-1));
+#endif
 
   assert(gc2_smr_readers_acq(g) == 0);
   assert(jit_token_acq(g) == 0);
   for (tr = 1; tr < trace_sizetrace_acq(J); tr++) {
     SnapNo sn = 0;
     int32_t pos;
-    while (snapshot_pcpos(g, J, tr, sn, owners, &pos)) {
+    while (snapshot_pcpos(g, J, tr, sn, owners, &pos, &saw_cell)) {
       if (firsttr == 0) {
 	firsttr = tr;
 	firstsn = sn;
@@ -167,6 +196,7 @@ int main(void)
   }
   assert(firsttr != 0);
   assert(saw_nonzero);
+  assert(saw_cell);
 
   (void)call_tracesnap(L, firsttr, firstsn, THIRD_OMITTED, firstpos, 1);
   (void)call_tracesnap(L, firsttr, firstsn, THIRD_FALSE, firstpos, 1);

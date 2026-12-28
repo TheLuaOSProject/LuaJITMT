@@ -22,17 +22,22 @@ test -f "$root_fixture" && test -f "$side_fixture"
 check_root_entry_order() {
   helper=$tmpdir/entry-helper.c
   child=$tmpdir/entry-child.c
+  siblings=$tmpdir/entry-siblings.c
   equal=$tmpdir/entry-child-equal.c
   awk '/^lj_trace_enter_root\(/ { copy=1 }
        copy { print }
        copy && /^}/ { exit }' "$root/src/lj_trace.c" >"$helper"
-  awk '/^static int trace_root_entry_first_child_view_acq/ { copy=1 }
+  awk '/^static int trace_root_entry_side_view_acq/ { copy=1 }
        copy { print }
        copy && /^}/ { exit }' "$root/src/lj_trace.c" >"$child"
+  awk '/^static int trace_root_entry_first_child_view_acq/ { copy=1 }
+       copy { print }
+       copy && /^}/ { exit }' "$root/src/lj_trace.c" >"$siblings"
   awk '/^static int trace_root_entry_first_child_view_equal/ { copy=1 }
        copy { print }
        copy && /^}/ { exit }' "$root/src/lj_trace.c" >"$equal"
-  test -s "$helper" && test -s "$child" && test -s "$equal"
+  test -s "$helper" && test -s "$child" && test -s "$siblings" &&
+    test -s "$equal"
   line() { grep -nF "$1" "$helper" | sed -n "${2:-1}p" | cut -d: -f1; }
   source_gate=$(line '!trace_root_entry_source_admitted(sourceop)')
   publish=$(line 'lj_tg_store_jit_base(tg, base)')
@@ -94,8 +99,24 @@ check_root_entry_order() {
     grep -F "$required" "$child" >/dev/null
   done
   grep -F 'a->parent_exitno == b->parent_exitno' "$equal" >/dev/null
+  # Every sibling receives the same independent edge/body check. Bound the
+  # traversal by the captured child count and trace-vector capacity, then
+  # require a null terminator and unchanged parent list before entry.
+  for required in 'rootview->nchild > tv->sizetrace' \
+      'for (i = 0; i < rootview->nchild; i++)' \
+      '(MSize)childno >= tv->sizetrace' \
+      '!trace_root_entry_side_view_acq(J, parent, parentno, sourceop,' \
+      'base = ir_load_acq(&trace_ir_acq(child)[REF_BASE]);' \
+      'if ((TraceNo)base.op1 == parentno)' \
+      '!trace_root_entry_nested_side_member_valid(' \
+      'childno = trace_nextside_acq(child);' \
+      'return found_direct && childno == 0 && tracevec_acq(J) == tv &&' \
+      'trace_nchild_acq(parent) == rootview->nchild' \
+      'trace_nextside_acq(parent) == rootview->nextside'; do
+    grep -F "$required" "$siblings" >/dev/null
+  done
   if grep -E 'lj_gc2_smr|lj_mem_|lj_alloc|lj_err_|lj_vmevent|lj_safepoint' \
-      "$helper" >/dev/null; then
+      "$helper" "$siblings" "$child" >/dev/null; then
     echo "root-entry hot helper gained a blocking or allocating operation" >&2
     exit 1
   fi
@@ -108,8 +129,9 @@ check_vm_entry_order() {
   reloc=$tmpdir/vm-$tag.reloc
   loop=$tmpdir/vm-$tag-loop.txt
   funcf=$tmpdir/vm-$tag-funcf.txt
+  iterl=$tmpdir/vm-$tag-iterl.txt
   otool -rv "$vm" >"$reloc"
-  test "$(grep -c 'BR26.*_lj_trace_enter_root$' "$reloc")" = 3
+  test "$(grep -c 'BR26.*_lj_trace_enter_root$' "$reloc")" = 4
   otool -tvV "$vm" >"$disasm"
   awk '/^_lj_BC_JLOOP:/ { copy=1 }
        copy { print }
@@ -118,6 +140,29 @@ check_vm_entry_order() {
        copy { print }
        copy && /^_lj_BC_JFUNCV:/ { exit }' "$disasm" >"$funcf"
   test -s "$loop" && test -s "$funcf"
+  awk '/^_lj_BC_JITERL:/ { copy=1 }
+       copy { print }
+       copy && /^_lj_BC_LOOP:/ { exit }' "$disasm" >"$iterl"
+  test -s "$iterl"
+  copy=$(grep -nE 'stur[[:space:]]+x0, \[x9, #-0x8\]' "$iterl" |
+    sed -n '1p' | cut -d: -f1)
+  call=$(grep -nE 'bl[[:space:]]+0x' "$iterl" | sed -n '1p' | cut -d: -f1)
+  reserve=$(grep -nE 'sub[[:space:]]+sp, sp, #0x10' "$iterl" |
+    sed -n '1p' | cut -d: -f1)
+  branch=$(grep -nE 'br(a|aa)?[[:space:]]+x1' "$iterl" |
+    sed -n '1p' | cut -d: -f1)
+  test -n "$copy" && test -n "$call" && test -n "$reserve" &&
+    test -n "$branch" && test "$copy" -lt "$call" &&
+    test "$call" -lt "$reserve" && test "$reserve" -lt "$branch" || {
+    echo "JITERL key copy, entry call and native branch ordering changed" >&2
+    exit 1
+  }
+  grep -E 'b[[:space:]]+_lj_BC_JLOOP$' "$iterl" >/dev/null
+  if test "$tag" = arm64e; then
+    grep -E 'braa[[:space:]]+x1, x0$' "$iterl" >/dev/null
+  else
+    grep -E 'br[[:space:]]+x1$' "$iterl" >/dev/null
+  fi
   if test "$tag" = arm64e; then
     grep -E 'bti[[:space:]]+j' "$loop" >/dev/null
     grep -E 'braa[[:space:]]+x1, x0$' "$loop" >/dev/null
@@ -128,10 +173,13 @@ check_vm_entry_order() {
   call=$(grep -nE 'bl[[:space:]]+0x' "$loop" | sed -n '1p' | cut -d: -f1)
   reserve=$(grep -nE 'sub[[:space:]]+sp, sp, #0x10' "$loop" |
     sed -n '1p' | cut -d: -f1)
-  branch=$(grep -nE 'br(a|aa)[[:space:]]+x1' "$loop" |
+  branch=$(grep -nE 'br(a|aa)?[[:space:]]+x1' "$loop" |
     sed -n '1p' | cut -d: -f1)
   test -n "$call" && test -n "$reserve" && test -n "$branch" &&
-    test "$call" -lt "$reserve" && test "$reserve" -lt "$branch"
+    test "$call" -lt "$reserve" && test "$reserve" -lt "$branch" || {
+    echo "JLOOP entry call and native branch ordering changed" >&2
+    exit 1
+  }
   if grep -E 'stlr[[:space:]]+xzr, \[x14\]' "$loop" >/dev/null; then
     echo "open JLOOP unexpectedly clears its entry lease" >&2
     exit 1

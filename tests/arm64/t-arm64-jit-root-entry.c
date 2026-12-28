@@ -313,7 +313,7 @@ static void install_root_entry_metadata(jit_State *J, GCproto *pt,
   assert(trace_exittarget_arm64_acq(&J->cur, 1) == fallback);
 #if LJ_ABI_PAUTH
   J->cur.mcauth = lj_ptr_sign(
-    ptrauth_nop_cast(ASMFunction, fixture->mcode), &J->cur);
+    ptrauth_nop_cast(ASMFunction, &fixture->mcode[0]), &J->cur);
 #endif
 
   fixture->tracev.sizetrace = 2;
@@ -354,7 +354,7 @@ static LJTraceRootEntry test_trace_enter_root(jit_State *J, const BCIns *pc,
   BCReg a = pc != NULL ? bc_a((BCIns)la_load32_acq(
 	(const uint32_t *)pc)) : 0;
   BCIns sourceins = BCINS_AD(sourceop, a, traceno);
-  return lj_trace_enter_root(J, pc, traceno, L, base, sourceins);
+  return lj_trace_enter_root(J, pc, traceno, L, base, sourceins, NULL, 0);
 }
 
 /* Kept out of line for the contract script: its call site proves that Clang's
@@ -366,7 +366,7 @@ GCtrace *lj_test_root_entry_abi_probe(jit_State *J, const BCIns *pc,
 	ASMFunction *targetp)
 {
   LJTraceRootEntry entry =
-    lj_trace_enter_root(J, pc, traceno, L, base, sourceins);
+    lj_trace_enter_root(J, pc, traceno, L, base, sourceins, NULL, 0);
   *targetp = entry.target;
   return entry.trace;
 }
@@ -418,6 +418,7 @@ static void expect_metadata_success(lua_State *L, const BCIns *pc,
   lua_State *saved_tmpbuf_L = sbufL(&L->tg_hint->tmpbuf);
   uint32_t publishes = lj_trace_test_root_entry_publishes();
   uint32_t cleanups = lj_trace_test_root_entry_cleanups();
+  TValue *saved_top = L->top;
   assert(root_entry_metadata_layout_valid(&L2J(L)->cur));
   assert(lj_trace_test_arm64_root_certify(L2J(L), &L2J(L)->cur));
   LJTraceRootEntry entry = test_trace_enter_root(
@@ -433,6 +434,17 @@ static void expect_metadata_success(lua_State *L, const BCIns *pc,
   ** synthetic entry intent just as a native exit would. */
   lj_tg_store_jit_base(L->tg_hint, NULL);
   setsbufL(&L->tg_hint->tmpbuf, saved_tmpbuf_L);
+
+  /* A stale low top is tolerated only for JFUNCF when the VM supplies its
+  ** independently bounds-checked frame extent. Loop entries retain the
+  ** ordinary top-at-or-above-base requirement. */
+  L->top = L->base - 1;
+  expect_reject(test_trace_enter_root(L2J(L), pc, 1, L, L->base,
+	BC_JLOOP));
+  assert(lj_tg_load_jit_base(L->tg_hint) == NULL);
+  assert(lj_trace_test_root_entry_publishes() == publishes + 1u);
+  assert(lj_trace_test_root_entry_cleanups() == cleanups);
+  L->top = saved_top;
 }
 
 static void expect_layout_reject(lua_State *L, const BCIns *pc)
@@ -1059,9 +1071,9 @@ int main(void)
   assert(lj_trace_test_root_entry_cleanups() == 0);
   assert(sbufL(&tg->tmpbuf) == tmpbuf_L);
 
-  /* Every open root-source gate publishes intent before absent metadata
-  ** reaches the one cleanup path. The incompatible JFUNCF/LOOP generation
-  ** must reject after the same lifetime publication, never before it. */
+  /* Every open loop-root gate publishes intent before absent metadata reaches
+  ** the one cleanup path. A JFUNCF-shaped source is rejected before publish
+  ** unless its exact live header and VM-supplied frame extent agree. */
   expect_reject(test_trace_enter_root(J, metadata_loop.pc, 1, L, L->base,
                                     BC_JLOOP));
   assert(lj_tg_load_jit_base(tg) == NULL);
@@ -1069,10 +1081,16 @@ int main(void)
   assert(lj_trace_test_root_entry_cleanups() == 1);
   publishes = lj_trace_test_root_entry_publishes();
   cleanups = lj_trace_test_root_entry_cleanups();
-  expect_reject(test_trace_enter_root(J, metadata_loop.pc, 1, L, L->base,
-                                    BC_JFUNCF));
-  assert(lj_trace_test_root_entry_publishes() == publishes + 1u);
-  assert(lj_trace_test_root_entry_cleanups() == cleanups + 1u);
+  {
+    BCIns loopins = (BCIns)la_load32_acq(
+	(const uint32_t *)metadata_loop.pc);
+    BCIns fake_funcf = BCINS_AD(BC_JFUNCF, bc_a(loopins), 1);
+    TValue *frame_top = L->base + funcproto(curr_func(L))->framesize;
+    expect_reject(lj_trace_enter_root(J, metadata_loop.pc, 1, L,
+	L->base, fake_funcf, frame_top, 0));
+  }
+  assert(lj_trace_test_root_entry_publishes() == publishes);
+  assert(lj_trace_test_root_entry_cleanups() == cleanups);
   assert(sbufL(&tg->tmpbuf) == tmpbuf_L);
 
   /* A gate owner wins before publication: entry records displacement and does
@@ -1188,8 +1206,9 @@ int main(void)
 	   lj_trace_test_root_entry_cleanups());
     assert(lj_tg_load_jit_base(tg) == NULL && tracevec_acq(J) == NULL);
 
-    /* Preserve the pre-existing JITERL -> JLOOP tail path: it recovers its
-    ** ITERL startins directly and never enters the strict-root helper. */
+    /* JITERL now attempts admission after its key/control copy. With no
+    ** TraceVec it must release every lease and recover the consumed edge
+    ** through JLOOP without repeating the iterator call or control copy. */
     lj_trace_test_root_entry_reset();
     lj_trace_test_force_startins_retry(1);
     lua_createtable(L, 4, 0);
@@ -1200,8 +1219,11 @@ int main(void)
     call_global(L, "__arm64_root_iter", 1, 1);
     assert(lua_tointeger(L, -1) == 30);
     lua_pop(L, 1);
-    assert(lj_trace_test_root_entry_publishes() == 0);
-    assert(lj_trace_test_root_entry_cleanups() == 0);
+    assert(lj_trace_test_root_entry_publishes() != 0);
+    assert(lj_trace_test_root_entry_publishes() ==
+	   lj_trace_test_root_entry_cleanups());
+    assert(lj_trace_test_root_entry_successes() == 0);
+    assert(lj_trace_test_root_entry_startins_calls() != 0);
     assert(lj_tg_load_jit_base(tg) == NULL && tracevec_acq(J) == NULL);
 
     /* Integer JFORL now attempts strict admission after increment/test/store.
@@ -1222,14 +1244,16 @@ int main(void)
     call_global(L, "__arm64_root_jforl", 1, 1);
     assert(lua_tonumber(L, -1) == 1234.0);
     lua_pop(L, 1);
-    assert(lj_trace_test_root_entry_publishes() == 0);
-    assert(lj_trace_test_root_entry_cleanups() == 0);
+    assert(lj_trace_test_root_entry_publishes() != 0);
+    assert(lj_trace_test_root_entry_publishes() ==
+	   lj_trace_test_root_entry_cleanups());
+    assert(lj_trace_test_root_entry_successes() == 0);
     assert(lj_trace_test_root_entry_startins_calls() != 0);
 
     /* A synthetic paired JFORI reaches the same JFORL PC before executing the
     ** first body. Branch-only recovery must neither skip i=1 nor double-step
-    ** later JFORL edges. Its later integer JFORL edges attempt admission, but
-    ** the FP variant remains wholly branch-only. */
+    ** later JFORL edges. NUM edges use their VM direction mode, then reject
+    ** because this test removed TraceVec. */
     lj_trace_test_root_entry_reset();
     lj_trace_test_force_startins_retry(1);
     lua_pushinteger(L, 4);
@@ -1245,8 +1269,10 @@ int main(void)
     call_global(L, "__arm64_root_jfori", 1, 1);
     assert(lua_tonumber(L, -1) == 1234.0);
     lua_pop(L, 1);
-    assert(lj_trace_test_root_entry_publishes() == 0);
-    assert(lj_trace_test_root_entry_cleanups() == 0);
+    assert(lj_trace_test_root_entry_publishes() != 0);
+    assert(lj_trace_test_root_entry_publishes() ==
+	   lj_trace_test_root_entry_cleanups());
+    assert(lj_trace_test_root_entry_successes() == 0);
     assert(lj_trace_test_root_entry_startins_calls() != 0);
     assert(lj_tg_load_jit_base(tg) == NULL && tracevec_acq(J) == NULL);
 

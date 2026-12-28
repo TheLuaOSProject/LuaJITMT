@@ -166,7 +166,7 @@ function M.compile_and_run_sources(t, out, sources, opts)
     libs = luajit_fixture_libs(opts),
     quiet = opts.quiet
   })
-  t:run({ out }, {
+  t:run(utils.append_list({ out }, run_opts.args or {}), {
     env = run_opts.env,
     timeout = run_opts.timeout,
     quiet = run_opts.quiet

@@ -25,12 +25,20 @@
 #include "lj_strfmt.h"
 #include "lj_lib.h"
 #include "lj_tg.h"
+#if LJ_HASJIT_FFI_CALLXS
+#include "lj_jit.h"
+#include "lj_dispatch.h"
+#include "lj_trace.h"
+#endif
 
 #if defined(LJ_GC2_TEST_HELPERS)
 static uintptr_t meta_test_mt_capture_target;
 static uint32_t meta_test_mt_capture_armed;
 static uint32_t meta_test_mt_capture_paused;
 static uint32_t meta_test_mt_capture_release;
+static uint32_t meta_test_mt_capture_calls;
+static uint32_t meta_test_mt_capture_matches;
+static uint32_t meta_test_mt_capture_pauses;
 static uintptr_t meta_test_mt_lease_target;
 static uint32_t meta_test_mt_lease_armed;
 static uint32_t meta_test_mt_lease_paused;
@@ -43,6 +51,39 @@ void lj_meta_test_mt_capture_pause(GCobj *target)
   la_storeuptr_rel(&meta_test_mt_capture_target,
 		   (uintptr_t)(void *)target);
   la_store32_rel(&meta_test_mt_capture_armed, target != NULL);
+}
+
+void lj_meta_test_mt_capture_reset(void)
+{
+  la_store32_rel(&meta_test_mt_capture_release, 1);
+  la_store32_rel(&meta_test_mt_capture_paused, 0);
+  la_store32_rel(&meta_test_mt_capture_armed, 0);
+  la_storeuptr_rel(&meta_test_mt_capture_target, 0);
+  la_store32_rel(&meta_test_mt_capture_calls, 0);
+  la_store32_rel(&meta_test_mt_capture_matches, 0);
+  la_store32_rel(&meta_test_mt_capture_pauses, 0);
+}
+
+void lj_meta_test_mt_capture_abort(void)
+{
+  la_store32_rel(&meta_test_mt_capture_armed, 0);
+  la_storeuptr_rel(&meta_test_mt_capture_target, 0);
+  la_store32_rel(&meta_test_mt_capture_release, 1);
+}
+
+uint32_t lj_meta_test_mt_capture_calls(void)
+{
+  return la_load32_acq(&meta_test_mt_capture_calls);
+}
+
+uint32_t lj_meta_test_mt_capture_matches(void)
+{
+  return la_load32_acq(&meta_test_mt_capture_matches);
+}
+
+uint32_t lj_meta_test_mt_capture_pauses(void)
+{
+  return la_load32_acq(&meta_test_mt_capture_pauses);
 }
 
 uint32_t lj_meta_test_mt_capture_paused(void)
@@ -76,12 +117,17 @@ void lj_meta_test_mt_lease_release(void)
 static void meta_test_pause_after_mt_capture(cTValue *o, GCtab *mt)
 {
   uint32_t expect = 1;
+  if (!la_load32_acq(&meta_test_mt_capture_armed)) return;
+  (void)la_add32_acqrel(&meta_test_mt_capture_calls, 1);
   if (!mt || !tvisgcv(o) ||
       (GCobj *)(void *)la_loaduptr_acq(&meta_test_mt_capture_target) !=
-	gcV(o) ||
-      !la_cas32(&meta_test_mt_capture_armed, &expect, 0,
+	gcV(o))
+    return;
+  (void)la_add32_acqrel(&meta_test_mt_capture_matches, 1);
+  if (!la_cas32(&meta_test_mt_capture_armed, &expect, 0,
 		LA_ACQ_REL, LA_ACQ))
     return;
+  (void)la_add32_acqrel(&meta_test_mt_capture_pauses, 1);
   la_store32_rel(&meta_test_mt_capture_paused, 1);
   while (la_load32_acq(&meta_test_mt_capture_release) == 0)
     la_cpu_pause();
@@ -111,6 +157,77 @@ static void meta_test_pause_after_mt_lease(GCtab *mt)
 #endif
 
 /* -- Metamethod handling ------------------------------------------------- */
+
+#if LJ_HASJIT_FFI_CALLXS
+static void meta_clear_pending_cdata_call(jit_State *J)
+{
+  J->pending_cdata_call_pc = NULL;
+  J->pending_cdata_call_pt = NULL;
+  J->pending_cdata_call_target = 0;
+  J->pending_cdata_call_func = 0;
+  J->pending_cdata_call_kind = JIT_CDATA_CALL_NONE;
+}
+
+static void meta_check_pending_cdata_call(lua_State *L, TValue *func,
+						  cTValue *mo)
+{
+  jit_State *J = L2J(L);
+  GCfunc *actual;
+  GCfunc *caller;
+  const BCIns *pc;
+  uintptr_t pcaddr, bcaddr, endaddr;
+  int match = 0;
+  if (J == NULL || !lj_jit_token_held_l(L, J) || jit_owner_l_acq(J) != L)
+    return;
+  if (J->pending_cdata_call_kind == JIT_CDATA_CALL_NONE)
+    return;
+  pc = cframe_Lpc(L) - 1;
+  pcaddr = (uintptr_t)(const void *)pc;
+  bcaddr = J->pending_cdata_call_pt ?
+    (uintptr_t)(const void *)proto_bc(J->pending_cdata_call_pt) : 0;
+  endaddr = J->pending_cdata_call_pt ?
+    bcaddr + J->pending_cdata_call_pt->sizebc * sizeof(BCIns) : 0;
+  /* The pending value belongs to one recorder owner and one CALL frame. */
+  if (J->L != L || lj_trace_state_load(J) != LJ_TRACE_RECORD || !J->pt ||
+      J->pt != J->pending_cdata_call_pt ||
+      (uintptr_t)(const void *)J->pending_cdata_call_pc < bcaddr ||
+      (uintptr_t)(const void *)J->pending_cdata_call_pc >= endaddr ||
+      pc != J->pending_cdata_call_pc || pcaddr < bcaddr || pcaddr >= endaddr ||
+      J->pending_cdata_call_func >= J->pt->framesize ||
+      func != L->base + J->pending_cdata_call_func) {
+    meta_clear_pending_cdata_call(J);
+    lj_trace_abort(G(L));
+    return;
+  }
+  caller = curr_func(L);
+  if (!isluafunc(caller) || funcproto(caller) != J->pending_cdata_call_pt) {
+    meta_clear_pending_cdata_call(J);
+    lj_trace_abort(G(L));
+    return;
+  }
+  actual = tvisfunc(mo) ? funcV(mo) : NULL;
+  if (actual != NULL) {
+    switch (J->pending_cdata_call_kind) {
+    case JIT_CDATA_CALL_EXACT:
+      match = (uintptr_t)(void *)actual == J->pending_cdata_call_target;
+      break;
+    case JIT_CDATA_CALL_PROTO:
+      match = isluafunc(actual) &&
+	      (uintptr_t)(void *)funcproto(actual) == J->pending_cdata_call_target;
+      break;
+    case JIT_CDATA_CALL_FFID:
+      match = !isluafunc(actual) && actual->c.ffid ==
+	      (uint32_t)J->pending_cdata_call_target;
+      break;
+    default:
+      break;
+    }
+  }
+  meta_clear_pending_cdata_call(J);
+  if (!match)
+    lj_trace_abort(G(L));
+}
+#endif
 
 /* String interning of metamethod names for fast indexing. */
 void lj_meta_init(lua_State *L)
@@ -1416,6 +1533,9 @@ void lj_meta_call(lua_State *L, TValue *func, TValue *top)
 {
   TValue motv;
   cTValue *mo = lj_meta_lookuptv(L, &motv, func, MM_call);
+#if LJ_HASJIT_FFI_CALLXS
+  meta_check_pending_cdata_call(L, func, mo);
+#endif
   TValue *p;
   lj_gc_pubroot(L, func);
   lj_gc_pubroot(L, mo);

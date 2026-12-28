@@ -22,6 +22,7 @@
 #include "lj_ccall_arm64.h"
 #include "lj_ctype.h"
 #include "lj_ir.h"
+#include "lj_ircall.h"
 #include "lj_jit.h"
 #include "lj_tg.h"
 #include "lj_target.h"
@@ -30,15 +31,18 @@
 
 typedef void (*InstallObserver)(void (*fn)(unsigned));
 typedef unsigned (*ReadCounter)(unsigned id);
-enum { VA_MAX_ID = 10, VA_ITERS = 24 };
+enum { VA_MAX_ID = 14, VA_ITERS = 24 };
 
 static lua_State *test_L;
 static TGState *test_tg;
 static void *expected_func[VA_MAX_ID];
 static unsigned native_seen[VA_MAX_ID];
 static TraceNo observed_trace_no[VA_MAX_ID];
+static CTypeID expected_sret_type;
 static unsigned finish_target, forced_finishes;
 static uint64_t finish_old_epoch;
+
+static GCproto *vararg_global_proto(lua_State *L, const char *name);
 
 typedef struct VarargSemanticClone {
   GCtrace trace;
@@ -71,7 +75,7 @@ typedef struct VarargTarget {
   IRRef call, xsave;
   IRRef values[LJ_ARM64_ABI_MAX_ARGS];
   IRRef carg_nodes[LJ_ARM64_ABI_MAX_ARGS];
-  unsigned actual_count, rawcount;
+  unsigned actual_count, rawcount, hidden;
   MSize snap_index, mapofs, nent, nslots;
   MSize frame_entry, callable_entry, cdata_entry, source_entry;
   IRRef frame_ref, callable_ref, cdata_ref;
@@ -88,13 +92,47 @@ typedef enum VarargMutation {
   VA_MUT_SWAPPED_SAME_TYPE,
   VA_MUT_WRONG_FIXED_SOURCE,
   VA_MUT_WRONG_ADD_CARRIER_OPERAND,
+  VA_MUT_CDATA_SHARED_FIXED_CARRIER,
   VA_MUT_WRONG_FRAME_RETURN,
   VA_MUT_WRONG_FOOTER_PC,
   VA_MUT_WRONG_CDATA_SLOT,
   VA_MUT_NORESTORE_SOURCE,
   VA_MUT_SHORT_STACK,
-  VA_MUT_WRONG_WRAPPER_ID
+  VA_MUT_WRONG_WRAPPER_ID,
+  VA_MUT_CDATA_WRONG_SIGNEXT,
+  VA_MUT_CDATA_WRONG_CTYPE,
+  VA_MUT_CDATA_WRONG_OWNER,
+  VA_MUT_SRET_WRONG_HIDDEN,
+  VA_MUT_SRET_MOVED_MARKER,
+  VA_MUT_SRET_WRONG_AGGREGATE_SOURCE,
+  VA_MUT_UPVALUE_WRONG_CURRENT_FUNCTION,
+  VA_MUT_UPVALUE_WRONG_INDEX,
+  VA_MUT_UPVALUE_MISSING_ROOT_LEASE
 } VarargMutation;
+
+static IRRef vararg_current_function_root(IRIns *ir, IRRef nins)
+{
+  IRRef ref;
+  for (ref = REF_FIRST; ref < nins; ref++) {
+    IRIns ins = ir_load_acq(&ir[ref]);
+    if (ins.o == IR_SLOAD && ins.t.irt == IRT_FUNC && ins.op1 == 0 &&
+        ins.op2 == IRSLOAD_READONLY)
+      return ref;
+  }
+  return 0;
+}
+
+static IRRef vararg_first_upvalue_read(IRIns *ir, IRRef nins)
+{
+  IRRef ref;
+  for (ref = REF_FIRST; ref < nins; ref++) {
+    IRIns ins = ir_load_acq(&ir[ref]);
+    if (ins.o == IR_CALLS &&
+        ins.op2 == IRCALL_lj_func_getuv_rooted_try)
+      return ref;
+  }
+  return 0;
+}
 
 static void vararg_clone_init(VarargSemanticClone *clone, GCtrace *owner)
 {
@@ -239,6 +277,43 @@ static int vararg_carg_values(const IRIns *ir, IRRef nk, IRRef nins,
   return 1;
 }
 
+static IRRef vararg_cdata_owner(IRIns *ir, IRRef carrier)
+{
+  IRIns value = ir_load_acq(&ir[carrier]);
+  IRRef loadref = value.o == IR_CONV ? value.op1 : carrier;
+  IRIns load = ir_load_acq(&ir[loadref]);
+  IRIns address;
+  assert(load.o == IR_XLOAD && load.op1 < loadref);
+  address = ir_load_acq(&ir[load.op1]);
+  assert(address.o == IR_ADD && address.op1 < load.op1);
+  return address.op1;
+}
+
+static IRRef vararg_cdata_type_constant(IRIns *ir, IRRef owner, IRRef carrier)
+{
+  IRRef ref;
+  IRRef loadref = ir_load_acq(&ir[carrier]).o == IR_CONV ?
+                  ir_load_acq(&ir[carrier]).op1 : carrier;
+  for (ref = owner+1u; ref < loadref; ref++) {
+    IRIns field = ir_load_acq(&ir[ref]);
+    IRRef guard;
+    if (field.o != IR_FLOAD || field.op1 != owner ||
+        field.op2 != IRFL_CDATA_CTYPEID || field.t.irt != IRT_U16)
+      continue;
+    for (guard = ref+1u; guard < loadref; guard++) {
+      IRIns eq = ir_load_acq(&ir[guard]);
+      IRRef kref;
+      if (eq.o != IR_EQ || !irt_isguard(eq.t) ||
+          (eq.op1 != ref && eq.op2 != ref)) continue;
+      kref = eq.op1 == ref ? eq.op2 : eq.op1;
+      if (kref >= REF_TRUE) continue;
+      assert(ir_load_acq(&ir[kref]).o == IR_KINT);
+      return kref;
+    }
+  }
+  return 0;
+}
+
 static CTypeID vararg_global_ctype(lua_State *L, const char *name)
 {
   CTypeID id;
@@ -340,7 +415,9 @@ static int vararg_find_target(GCtrace *T, GCproto *pt, CTState *cts,
       if (bc_op(sourceins) != BC_CALL || bc_c(sourceins) == 0) continue;
       target->actual_count = (unsigned)bc_c(sourceins)-1u;
       if (target->actual_count <= abi.nargs) continue;
-      rawcount = target->actual_count+1u;
+      target->hidden =
+        abi.result_kind == LJ_ARM64_ABI_KIND_INDIRECT_AGGREGATE ? 1u : 0u;
+      rawcount = target->actual_count+1u+target->hidden;
       if (rawcount > LJ_ARM64_ABI_MAX_ARGS) continue;
       if (!vararg_carg_values(trace_ir_acq(T), nk, nins, call, rawcount,
                               target->values, target->carg_nodes))
@@ -502,6 +579,140 @@ static void vararg_mutate(VarargMutation mutation, IRIns *ir,
            ir_load_acq(&ir[wrapper.op2]).o == IR_KINT &&
            target->ctype != target->abi.function_id);
     ir[wrapper.op2].i = (int32_t)target->ctype;
+    break;
+  }
+  case VA_MUT_CDATA_WRONG_SIGNEXT: {
+    IRRef carrier_ref = value[target->abi.nargs+1u];
+    IRIns carrier = ir_load_acq(&ir[carrier_ref]);
+    assert(carrier.o == IR_CONV && carrier.t.irt == IRT_INT &&
+           (carrier.op2 & IRCONV_SEXT) != 0);
+    carrier.op2 ^= IRCONV_SEXT;
+    ir[carrier_ref] = carrier;
+    break;
+  }
+  case VA_MUT_CDATA_WRONG_CTYPE: {
+    IRRef first = value[target->abi.nargs+1u];
+    IRRef second = value[target->abi.nargs+2u];
+    IRRef first_owner = vararg_cdata_owner(ir, first);
+    IRRef second_owner = vararg_cdata_owner(ir, second);
+    IRRef first_id = vararg_cdata_type_constant(ir, first_owner, first);
+    IRRef second_id = vararg_cdata_type_constant(ir, second_owner, second);
+    assert(first_id != 0 && second_id != 0 &&
+           ir_load_acq(&ir[first_id]).i != ir_load_acq(&ir[second_id]).i);
+    ir[first_id].i = ir_load_acq(&ir[second_id]).i;
+    break;
+  }
+  case VA_MUT_CDATA_WRONG_OWNER: {
+    IRRef first = value[target->abi.nargs+1u];
+    IRRef second = value[target->abi.nargs+2u];
+    IRRef first_load = ir_load_acq(&ir[first]).o == IR_CONV ?
+                       ir_load_acq(&ir[first]).op1 : first;
+    IRRef second_owner = vararg_cdata_owner(ir, second);
+    IRIns load = ir_load_acq(&ir[first_load]);
+    IRIns address = ir_load_acq(&ir[load.op1]);
+    assert(load.o == IR_XLOAD && address.o == IR_ADD &&
+           address.op1 != second_owner);
+    address.op1 = second_owner;
+    ir[load.op1] = address;
+    break;
+  }
+  case VA_MUT_CDATA_SHARED_FIXED_CARRIER: {
+    unsigned tail = target->abi.nargs + 1u;  /* Skip the CARG nil marker. */
+    assert(target->abi.is_vararg && target->abi.nargs == 1u &&
+           tail < target->rawcount && target->values[tail] != REF_NIL &&
+           vararg_cdata_owner(ir, target->values[tail]) != 0);
+    /* Keep the valid tail occurrence, but alias that same scalar carrier into
+    ** the fixed prefix. A tail CType certificate must not authorize this use. */
+    assert(node[1] != 0 && ir_load_acq(&ir[node[1]]).o == IR_CARG &&
+           ir_load_acq(&ir[node[1]]).op1 == target->values[0]);
+    ir[node[1]].op1 = target->values[tail];
+    break;
+  }
+  case VA_MUT_SRET_WRONG_HIDDEN:
+    assert(target->hidden == 1u && node[1] != 0 &&
+           target->values[0] != target->values[1]);
+    assert(ir_load_acq(&ir[node[1]]).op1 == target->values[0]);
+    ir[node[1]].op1 = target->values[1];
+    break;
+  case VA_MUT_SRET_MOVED_MARKER: {
+    unsigned marker = target->hidden+target->abi.nargs;
+    assert(target->hidden == 1u && marker+1u < target->rawcount &&
+           ir[node[marker]].op2 == REF_NIL &&
+           ir[node[marker+1u]].op2 != REF_NIL);
+    ir[node[marker]].op2 = target->values[marker+1u];
+    ir[node[marker+1u]].op2 = REF_NIL;
+    break;
+  }
+  case VA_MUT_SRET_WRONG_AGGREGATE_SOURCE: {
+    unsigned aggregate;
+    unsigned tail = target->hidden + target->abi.nargs + 1u;
+    unsigned alternate;
+    assert(target->hidden == 1u && target->abi.nargs >= 2u);
+    for (aggregate = 0; aggregate < target->abi.nargs; aggregate++)
+      if (target->abi.arg[aggregate].kind ==
+          LJ_ARM64_ABI_KIND_INTEGER_AGGREGATE)
+        break;
+    assert(aggregate < target->abi.nargs);
+    for (alternate = 0; alternate < target->abi.nargs; alternate++)
+      if (alternate != aggregate &&
+          target->abi.arg[alternate].kind == LJ_ARM64_ABI_KIND_INTEGER &&
+          target->abi.arg[alternate].size ==
+            target->abi.arg[aggregate].size &&
+          target->abi.arg[alternate].is_unsigned ==
+            target->abi.arg[aggregate].is_unsigned)
+        break;
+    aggregate += target->hidden;
+    if (alternate < target->abi.nargs) alternate += target->hidden;
+    else alternate = tail;
+    assert(target->values[aggregate] != target->values[alternate]);
+    assert(node[aggregate] != 0 &&
+           ir_load_acq(&ir[node[aggregate]]).o == IR_CARG);
+    ir[node[aggregate]].op2 = target->values[alternate];
+    break;
+  }
+  case VA_MUT_UPVALUE_WRONG_CURRENT_FUNCTION: {
+    IRRef root = vararg_current_function_root(ir,
+      trace_nins_acq(target->trace));
+    assert(root != 0);
+    /* Keep a structurally valid readonly FUNC load, but point it at a local
+    ** frame slot. Only the exact current-function root may own UGET. */
+    ir[root].op1 = 1u+LJ_FR2;
+    break;
+  }
+  case VA_MUT_UPVALUE_WRONG_INDEX: {
+    IRRef call = vararg_first_upvalue_read(ir, trace_nins_acq(target->trace));
+    IRIns effect, tail, head;
+    IRRef next = 0, ref;
+    int32_t oldindex;
+    assert(call != 0);
+    effect = ir_load_acq(&ir[call]);
+    tail = ir_load_acq(&ir[effect.op1]);
+    head = ir_load_acq(&ir[tail.op1]);
+    assert(tail.o == IR_CARG && head.o == IR_CARG &&
+           ir_load_acq(&ir[head.op2]).o == IR_KINT &&
+           target->proto->sizeuv > 1u);
+    oldindex = ir_load_acq(&ir[head.op2]).i;
+    for (ref = target->trace->nk; ref < REF_TRUE; ref++) {
+      IRIns k = ir_load_acq(&ir[ref]);
+      if (k.o == IR_KINT && k.t.irt == IRT_INT &&
+          k.i == (oldindex+1) % target->proto->sizeuv) {
+        next = ref;
+        break;
+      }
+    }
+    assert(next != 0 && next != head.op2);
+    ir[tail.op1].op2 = next;
+    break;
+  }
+  case VA_MUT_UPVALUE_MISSING_ROOT_LEASE: {
+    IRRef call = vararg_first_upvalue_read(ir, trace_nins_acq(target->trace));
+    IRIns effect, tail;
+    assert(call != 0);
+    effect = ir_load_acq(&ir[call]);
+    tail = ir_load_acq(&ir[effect.op1]);
+    assert(tail.o == IR_CARG && tail.op2 != REF_NIL);
+    tail.op2 = REF_NIL;
+    ir[effect.op1] = tail;
     break;
   }
   }
@@ -703,6 +914,175 @@ static void test_fixed_overflow_admission_clones(lua_State *L)
                          "changed unchecked ADD carrier operand");
 }
 
+static void test_cdata_tail_admission_clones(lua_State *L)
+{
+  jit_State *J = G2J(G(L));
+  CTState *cts = ctype_ctsG(G(L));
+  GCproto *pt;
+  GCtrace *T;
+  CTypeID ctype = vararg_global_ctype(L, "__va_cdata");
+  VarargTarget target;
+  LJArm64PostRAView view = { 0 };
+  VarargSemanticClone semantic;
+  VarargJSave save;
+  lua_getglobal(L, "__va_run_cdata");
+  assert(tvisfunc(L->top-1) && isluafunc(funcV(L->top-1)));
+  pt = funcproto(funcV(L->top-1));
+  lua_pop(L, 1);
+  T = traceref_safe(J, observed_trace_no[10]);
+  assert(T != NULL && vararg_find_target(T, pt, cts, ctype, &target));
+  assert(target.abi.is_vararg && target.abi.nargs == 1 &&
+         target.actual_count == 10 && target.rawcount == 11 &&
+         target.values[1] == REF_NIL);
+  assert(irt_type(ir_load_acq(&trace_ir_acq(T)[target.values[2]]).t) ==
+         IRT_INT);
+  view.ir = trace_ir_acq(T);
+  view.owner = T;
+  view.cts = cts;
+  view.snap = trace_snap_acq(T);
+  view.snapmap = trace_snapmap_acq(T);
+  view.proto_bc = proto_bc(pt);
+  view.proto = pt;
+  view.startpc = trace_startpc_acq(T);
+  view.nins = trace_nins_acq(T);
+  view.nk = trace_nk_acq(T);
+  view.nsnap = trace_nsnap_acq(T);
+  view.nsnapmap = trace_nsnapmap_acq(T);
+  view.spadjust = trace_spadjust_acq(T);
+  view.proto_sizebc = pt->sizebc;
+  view.proto_numparams = pt->numparams;
+  view.root_topslot = trace_topslot_acq(T);
+  view.startins = trace_startins_acq(T);
+  assert(lj_asm_arm64_postra_admit(&view, NULL));
+  vararg_clone_init(&semantic, T);
+  save = vararg_j_enter(J, pt, &semantic.trace, semantic.ktrace);
+  vararg_semantic_result(J, &semantic.trace, 1, "CData vararg baseline");
+  vararg_j_leave(J, &save);
+  vararg_clone_free(&semantic);
+  vararg_expect_mutation(J, &view, &target,
+                         VA_MUT_CDATA_WRONG_SIGNEXT,
+                         "CData signed narrow promotion");
+  vararg_expect_mutation(J, &view, &target,
+                         VA_MUT_CDATA_WRONG_CTYPE,
+                         "CData tail CType width and kind");
+  vararg_expect_mutation(J, &view, &target,
+                         VA_MUT_CDATA_WRONG_OWNER,
+                         "CData payload owner association");
+  vararg_expect_mutation(J, &view, &target,
+                         VA_MUT_CDATA_SHARED_FIXED_CARRIER,
+                         "vararg carrier also used in fixed prefix");
+}
+
+static void test_sret_vararg_admission_clones(lua_State *L)
+{
+  jit_State *J = G2J(G(L));
+  CTState *cts = ctype_ctsG(G(L));
+  GCproto *pt = vararg_global_proto(L, "__va_run_sret");
+  GCtrace *T = traceref_safe(J, observed_trace_no[11]);
+  CTypeID ctype = vararg_global_ctype(L, "__va_sret");
+  VarargTarget target;
+  LJArm64PostRAView view = { 0 };
+  VarargSemanticClone semantic;
+  VarargJSave save;
+  assert(T != NULL && vararg_find_target(T, pt, cts, ctype, &target));
+  assert(target.hidden == 1u && target.abi.is_vararg &&
+         target.abi.nargs == 1u && target.actual_count == 3u &&
+         target.rawcount == 5u && target.values[2] == REF_NIL);
+  view.ir = trace_ir_acq(T);
+  view.owner = T;
+  view.cts = cts;
+  view.snap = trace_snap_acq(T);
+  view.snapmap = trace_snapmap_acq(T);
+  view.proto_bc = proto_bc(pt);
+  view.proto = pt;
+  view.startpc = trace_startpc_acq(T);
+  view.nins = trace_nins_acq(T);
+  view.nk = trace_nk_acq(T);
+  view.nsnap = trace_nsnap_acq(T);
+  view.nsnapmap = trace_nsnapmap_acq(T);
+  view.spadjust = trace_spadjust_acq(T);
+  view.proto_sizebc = pt->sizebc;
+  view.proto_numparams = pt->numparams;
+  view.root_topslot = trace_topslot_acq(T);
+  view.startins = trace_startins_acq(T);
+  assert(lj_asm_arm64_postra_admit(&view, NULL));
+  vararg_clone_init(&semantic, T);
+  save = vararg_j_enter(J, pt, &semantic.trace, semantic.ktrace);
+  vararg_semantic_result(J, &semantic.trace, 1,
+                         "variadic indirect-result baseline");
+  vararg_j_leave(J, &save);
+  vararg_clone_free(&semantic);
+  vararg_expect_mutation(J, &view, &target, VA_MUT_SRET_WRONG_HIDDEN,
+                         "variadic sret hidden pointer binding");
+  vararg_expect_mutation(J, &view, &target, VA_MUT_SRET_MOVED_MARKER,
+                         "variadic sret CARG marker position");
+}
+
+static void test_sret_prefix_admission_clones(lua_State *L,
+                                               const char *runner,
+                                               const char *callable,
+                                               unsigned id,
+                                               unsigned nargs,
+                                               unsigned actual_count)
+{
+  jit_State *J = G2J(G(L));
+  CTState *cts = ctype_ctsG(G(L));
+  GCproto *pt = vararg_global_proto(L, runner);
+  GCtrace *T = traceref_safe(J, observed_trace_no[id]);
+  CTypeID ctype = vararg_global_ctype(L, callable);
+  VarargTarget target;
+  LJArm64PostRAView view = { 0 };
+  VarargSemanticClone semantic;
+  VarargJSave save;
+  assert(T != NULL && vararg_find_target(T, pt, cts, ctype, &target));
+  assert(target.hidden == 1u && target.abi.is_vararg &&
+         target.abi.nargs == nargs && target.actual_count == actual_count &&
+         target.rawcount == actual_count+2u &&
+         target.values[nargs+1u] == REF_NIL);
+  view.ir = trace_ir_acq(T);
+  view.owner = T;
+  view.cts = cts;
+  view.snap = trace_snap_acq(T);
+  view.snapmap = trace_snapmap_acq(T);
+  view.proto_bc = proto_bc(pt);
+  view.proto = pt;
+  view.startpc = trace_startpc_acq(T);
+  view.nins = trace_nins_acq(T);
+  view.nk = trace_nk_acq(T);
+  view.nsnap = trace_nsnap_acq(T);
+  view.nsnapmap = trace_nsnapmap_acq(T);
+  view.spadjust = trace_spadjust_acq(T);
+  view.proto_sizebc = pt->sizebc;
+  view.proto_numparams = pt->numparams;
+  view.root_topslot = trace_topslot_acq(T);
+  view.startins = trace_startins_acq(T);
+  assert(lj_asm_arm64_postra_admit(&view, NULL));
+  vararg_clone_init(&semantic, T);
+  save = vararg_j_enter(J, pt, &semantic.trace, semantic.ktrace);
+  vararg_semantic_result(J, &semantic.trace, 1,
+                         "variadic aggregate-prefix baseline");
+  vararg_j_leave(J, &save);
+  vararg_clone_free(&semantic);
+  vararg_expect_mutation(J, &view, &target, VA_MUT_SRET_WRONG_HIDDEN,
+                         "aggregate-prefix wrong hidden sret pointer");
+  vararg_expect_mutation(J, &view, &target, VA_MUT_SRET_MOVED_MARKER,
+                         "aggregate-prefix moved vararg marker");
+  vararg_expect_mutation(J, &view, &target,
+                         VA_MUT_SRET_WRONG_AGGREGATE_SOURCE,
+                         "aggregate-prefix fixed CARG source mismatch");
+  if (id == 13) {
+    vararg_expect_mutation(J, &view, &target,
+      VA_MUT_UPVALUE_WRONG_CURRENT_FUNCTION,
+      "captured CData upvalue uses wrong current-function root");
+    vararg_expect_mutation(J, &view, &target,
+      VA_MUT_UPVALUE_WRONG_INDEX,
+      "captured CData upvalue uses wrong source index");
+    vararg_expect_mutation(J, &view, &target,
+      VA_MUT_UPVALUE_MISSING_ROOT_LEASE,
+      "captured CData upvalue helper lacks root lease");
+  }
+}
+
 static void force_varargs_postcall(TGState *tg)
 {
   assert((lj_ffi_native_frame_sequence_acq(tg) & 1u) != 0);
@@ -735,7 +1115,12 @@ static void observe_varargs_call(unsigned id)
   assert((flags & LJ_FFI_NATIVE_FRAME_F_SYNCHRONIZED) != 0);
   assert(lj_ffi_native_frame_func_acq(frame) == expected_func[id]);
   assert(lj_ffi_native_frame_L_acq(frame) == lj_tg_load_cur_L(test_tg));
-  assert(lj_ffi_native_frame_result_root_acq(frame) == NULL);
+  if (id >= 11) {
+    GCcdata *root = lj_ffi_native_frame_result_root_acq(frame);
+    assert(root != NULL && root->ctypeid == expected_sret_type);
+  } else {
+    assert(lj_ffi_native_frame_result_root_acq(frame) == NULL);
+  }
   trace = lj_ffi_native_frame_trace_acq(frame);
   assert(trace != NULL && trace_native_pins_acq(trace) != 0);
   assert(lj_ffi_native_frame_trace_no_acq(frame) != 0);
@@ -745,6 +1130,16 @@ static void observe_varargs_call(unsigned id)
   assert(lj_tg_load_jit_base(test_tg) != NULL);
   assert(lj_tg_vmstate_load_acq(test_tg) ==
          (int32_t)lj_ffi_native_frame_trace_no_acq(frame));
+  if (id >= 11) {
+    IRRef ref, nins = trace_nins_acq(trace);
+    int saw_box = 0, saw_sret = 0;
+    for (ref = REF_FIRST; ref < nins; ref++) {
+      IRIns ins = ir_load_acq(&trace_ir_acq(trace)[ref]);
+      if (ins.o == IR_CNEW) saw_box = 1;
+      if (ins.o == IR_CALLXS && irt_type(ins.t) == IRT_NIL) saw_sret = 1;
+    }
+    assert(saw_box && saw_sret);
+  }
   native_seen[id]++;
   if (finish_target == id) {
     finish_target = 0;
@@ -762,13 +1157,188 @@ static void run_case(lua_State *L, const char *name, int n)
   ljt_lua_pcall(L, 0, 0, "jit.flush before varargs case");
   /* Enter the runner from a non-tail Lua call so the recorder sees its
   ** real Lua caller frame rather than the C fixture's pcall frame. */
-  lua_getglobal(L, "__va_dispatch");
-  assert(lua_isfunction(L, -1));
-  lua_pushstring(L, name);
-  lua_pushinteger(L, n);
-  ljt_lua_pcall(L, 2, 1, name);
+  if (strcmp(name, "__va_run_cdata") == 0) {
+    lua_getglobal(L, "__va_dispatch_cdata");
+    assert(lua_isfunction(L, -1));
+    lua_pushinteger(L, n);
+    ljt_lua_pcall(L, 1, 1, name);
+  } else if (strcmp(name, "__va_run_sret") == 0 ||
+             strcmp(name, "__va_run_sret_intagg") == 0 ||
+             strcmp(name, "__va_run_sret_gpr8_intagg") == 0 ||
+             strcmp(name, "__va_run_sret_gpr8_literal") == 0) {
+    const char *dispatch = strcmp(name, "__va_run_sret") == 0 ?
+      "__va_dispatch_sret" : strcmp(name, "__va_run_sret_intagg") == 0 ?
+      "__va_dispatch_sret_intagg" :
+      strcmp(name, "__va_run_sret_gpr8_literal") == 0 ?
+      "__va_dispatch_sret_gpr8_literal" : "__va_dispatch_sret_gpr8_intagg";
+    lua_getglobal(L, dispatch);
+    assert(lua_isfunction(L, -1));
+    lua_pushinteger(L, n);
+    ljt_lua_pcall(L, 1, 1, name);
+  } else {
+    lua_getglobal(L, "__va_dispatch");
+    assert(lua_isfunction(L, -1));
+    lua_pushstring(L, name);
+    lua_pushinteger(L, n);
+    ljt_lua_pcall(L, 2, 1, name);
+  }
   assert(lua_toboolean(L, -1));
   lua_pop(L, 1);
+}
+
+static void run_noextra_seed(lua_State *L, int n, lua_Integer seed)
+{
+  lua_getglobal(L, "__va_dispatch_noextra");
+  assert(lua_isfunction(L, -1));
+  lua_pushinteger(L, n);
+  lua_pushinteger(L, seed);
+  ljt_lua_pcall(L, 2, 1, "__va_dispatch_noextra without flush");
+  assert(lua_toboolean(L, -1));
+  lua_pop(L, 1);
+}
+
+static GCproto *vararg_global_proto(lua_State *L, const char *name)
+{
+  GCproto *pt;
+  lua_getglobal(L, name);
+  assert(tvisfunc(L->top-1) && isluafunc(funcV(L->top-1)));
+  pt = funcproto(funcV(L->top-1));
+  lua_pop(L, 1);
+  return pt;
+}
+
+static int vararg_root_callxs_published(jit_State *J, GCproto *pt)
+{
+  TraceNo no;
+  for (no = 1; (MSize)no < trace_sizetrace_acq(J); no++) {
+    GCtrace *T = traceref_safe(J, no);
+    IRRef ref;
+    if (T == NULL || !trace_runnable_acq(T, no) || trace_root_acq(T) != 0 ||
+        trace_startpt_acq(T) != pt ||
+        bc_op(trace_startins_acq(T)) != BC_FORL) continue;
+    for (ref = REF_FIRST; ref < trace_nins_acq(T); ref++)
+      if (ir_load_acq(&trace_ir_acq(T)[ref]).o == IR_CALLXS) return 1;
+  }
+  return 0;
+}
+
+static IRRef vararg_find_guarded_accum(GCtrace *T)
+{
+  IRRef ref, found = 0;
+  assert(T != NULL && T->ir != NULL);
+  for (ref = REF_FIRST; ref < trace_nins_acq(T); ref++) {
+    IRIns ins = ir_load_acq(&trace_ir_acq(T)[ref]);
+    if (ins.o != IR_ADDOV) continue;
+    assert(irt_type(ins.t) == IRT_INT && irt_isguard(ins.t) &&
+           (ins.t.irt & ~(IRT_TYPE|IRT_GUARD|IRT_ISPHI)) == 0);
+    if (found == 0) found = ref;
+  }
+  return found;
+}
+
+static MSize vararg_accum_source(const GCproto *pt, MSize *resume_pc,
+                                MSize *call_pc)
+{
+  const BCIns *bc = proto_bc(pt);
+  MSize i, loop = pt->sizebc, accum = pt->sizebc, call = pt->sizebc;
+  for (i = 0; i < pt->sizebc; i++) {
+    BCOp op = bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[i]));
+    if (op == BC_FORL || op == BC_IFORL || op == BC_JFORL) loop = i;
+  }
+  if (loop == pt->sizebc) return pt->sizebc;
+  for (i = 0; i < loop; i++) {
+    BCIns ins = (BCIns)la_load32_acq((const uint32_t *)&bc[i]);
+    if (bc_op(ins) == BC_CALL) call = i;
+    if (bc_op(ins) == BC_ADDVV &&
+        (bc_a(ins) == bc_b(ins) || bc_a(ins) == bc_c(ins))) accum = i;
+  }
+  if (accum == pt->sizebc || accum == 0 || call >= accum || accum-1u <= call)
+    return pt->sizebc;
+  if (resume_pc) {
+    MSize resume = accum-1u;
+    while (resume > call+1u &&
+           bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[resume-1u])) ==
+             BC_CGET)
+      resume--;
+    *resume_pc = resume;
+  }
+  if (call_pc) *call_pc = call;
+  return accum;
+}
+
+static void test_int_accum_admission_clones(lua_State *L)
+{
+  jit_State *J = G2J(G(L));
+  GCproto *pt = vararg_global_proto(L, "__va_run_noextra");
+  GCtrace *T = traceref_safe(J, observed_trace_no[1]);
+  IRRef addov = vararg_find_guarded_accum(T);
+  LJArm64PostRAView view = { 0 };
+  VarargSemanticClone semantic;
+  VarargJSave save;
+  IRIns *postra_ir;
+  assert(T != NULL && addov != 0 && trace_root_acq(T) == 0 &&
+         trace_startpt_acq(T) == pt && bc_op(trace_startins_acq(T)) == BC_FORL);
+  view.ir = trace_ir_acq(T);
+  view.owner = T;
+  view.cts = ctype_ctsG(G(L));
+  view.snap = trace_snap_acq(T);
+  view.snapmap = trace_snapmap_acq(T);
+  view.proto_bc = proto_bc(pt);
+  view.proto = pt;
+  view.startpc = trace_startpc_acq(T);
+  view.nins = trace_nins_acq(T);
+  view.nk = trace_nk_acq(T);
+  view.nsnap = trace_nsnap_acq(T);
+  view.nsnapmap = trace_nsnapmap_acq(T);
+  view.spadjust = trace_spadjust_acq(T);
+  view.proto_sizebc = pt->sizebc;
+  view.proto_numparams = pt->numparams;
+  view.root_topslot = trace_topslot_acq(T);
+  view.startins = trace_startins_acq(T);
+  assert(lj_asm_arm64_postra_admit(&view, NULL));
+  vararg_clone_init(&semantic, T);
+  save = vararg_j_enter(J, pt, &semantic.trace, semantic.ktrace);
+  vararg_semantic_result(J, &semantic.trace, 1,
+                         "CALLXS with loop-carried integer overflow guard");
+  semantic.ir[addov].t.irt &= (uint8_t)~IRT_GUARD;
+  vararg_semantic_result(J, &semantic.trace, 0,
+                         "CALLXS accumulator ADDOV missing overflow guard");
+  vararg_j_leave(J, &save);
+  vararg_clone_free(&semantic);
+  postra_ir = (IRIns *)calloc(view.nins, sizeof(IRIns));
+  assert(postra_ir != NULL);
+  memcpy(&postra_ir[view.nk], &view.ir[view.nk],
+         (view.nins-view.nk)*sizeof(IRIns));
+  view.ir = postra_ir;
+  assert(lj_asm_arm64_postra_admit(&view, NULL));
+  postra_ir[addov].t.irt &= (uint8_t)~IRT_GUARD;
+  assert(!lj_asm_arm64_postra_admit(&view, NULL));
+  free(postra_ir);
+}
+
+static void test_vararg_abi_failure_stage(lua_State *L, uint32_t stage)
+{
+  jit_State *J = G2J(G(L));
+  GCproto *pt;
+  int saved;
+  char source[192];
+  lua_getglobal(L, "__va_run_cdata");
+  saved = luaL_ref(L, LUA_REGISTRYINDEX);
+  snprintf(source, sizeof(source),
+    "_G.__va_run_cdata=assert(loadstring(string.dump(__va_run_cdata),"
+    "'@callx-abi-failure-%u'))", stage);
+  ljt_lua_dostring(L, source);
+  pt = vararg_global_proto(L, "__va_run_cdata");
+  /* The first call drains the previous observation and arms this stage. */
+  assert(lj_asm_arm64_test_callx_abi_failure(stage) == 0);
+  run_case(L, "__va_run_cdata", VA_ITERS);
+  /* Disable injection and require that the chosen setup/emission stage ran,
+  ** while no legacy-flattened trace escaped after the selected plan failed. */
+  assert(lj_asm_arm64_test_callx_abi_failure(0) == 1);
+  assert(!vararg_root_callxs_published(J, pt));
+  lua_rawgeti(L, LUA_REGISTRYINDEX, saved);
+  lua_setglobal(L, "__va_run_cdata");
+  luaL_unref(L, LUA_REGISTRYINDEX, saved);
 }
 
 static unsigned require_native(ReadCounter calls, unsigned id,
@@ -778,6 +1348,23 @@ static unsigned require_native(ReadCounter calls, unsigned id,
   unsigned before_native = native_seen[id];
   run_case(test_L, runner, VA_ITERS);
   assert(calls(id) == before_calls+VA_ITERS);
+  if (!(native_seen[id] > before_native)) {
+    jit_State *J = G2J(G(test_L));
+    GCproto *pt = vararg_global_proto(test_L, runner);
+    fprintf(stderr, "varargs native witness missing: runner=%s id=%u calls=%u->%u native=%u->%u\n",
+            runner, id, before_calls, calls(id), before_native,
+            native_seen[id]);
+    fprintf(stderr, "  proto=%p sizebc=%u flags=%x traces=%u jitflags=%x published_callxs=%d\n",
+            (void *)pt, pt->sizebc, pt->flags, trace_sizetrace_acq(J),
+            J->flags, vararg_root_callxs_published(J, pt));
+    for (TraceNo no = 1; (MSize)no < trace_sizetrace_acq(J); no++) {
+      GCtrace *T = traceref_safe(J, no);
+      if (T != NULL && trace_startpt_acq(T) == pt)
+        fprintf(stderr, "  trace=%u runnable=%u root=%u linktype=%u link=%u startop=%u nins=%u\n",
+                no, trace_runnable_acq(T, no), trace_root_acq(T), T->linktype,
+                T->link, bc_op(trace_startins_acq(T)), trace_nins_acq(T));
+    }
+  }
   assert(native_seen[id] > before_native);
   assert(observed_trace_no[id] != 0 &&
          traceref_safe(G2J(G(test_L)), observed_trace_no[id]) != NULL);
@@ -906,6 +1493,124 @@ static void run_ordinary_postcall(lua_State *L, ReadCounter calls,
   assert((uintptr_t)(pcbase>>8) == (uintptr_t)(call_pc+1));
 }
 
+static void run_sret_postcall(ReadCounter calls)
+{
+  unsigned before_calls = calls(11), before_native = native_seen[11];
+  GCtrace *trace;
+  forced_finishes = 0;
+  finish_target = 11;
+  lj_trace_test_reset_exit_stats();
+  run_case(test_L, "__va_run_sret", 20);
+  lj_ffi_native_trace_test_set_finish_hook(NULL);
+  assert(finish_target == 0 && forced_finishes == 1);
+  lj_tg_hs_epoch_ack_rel(test_tg, finish_old_epoch);
+  assert(calls(11) == before_calls+20u && native_seen[11] > before_native);
+  assert(lj_trace_test_exit_calls() > 0 && lj_tg_in_native_acq(test_tg) == 0 &&
+         lj_tg_load_jit_base(test_tg) == NULL);
+  trace = traceref_safe(G2J(G(test_L)), observed_trace_no[11]);
+  assert(trace != NULL && trace_native_pins_acq(trace) == 0 &&
+         trace_runnable_acq(trace, observed_trace_no[11]));
+}
+
+static int invoke_gpr8_sret_once(lua_State *L)
+{
+  lua_getglobal(L, "__va_dispatch_sret_gpr8_intagg");
+  assert(lua_isfunction(L, -1));
+  lua_pushinteger(L, VA_ITERS);
+  ljt_lua_pcall(L, 1, 1, "captured-upvalue sret call");
+  {
+    int result = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    return result;
+  }
+}
+
+static void set_gpr8_u0(lua_State *L, lua_Integer value, int narrow)
+{
+  lua_getglobal(L, "__va_set_gpr8_u0");
+  assert(lua_isfunction(L, -1));
+  lua_pushinteger(L, value);
+  lua_pushboolean(L, narrow);
+  ljt_lua_pcall(L, 2, 0, "mutate captured CData upvalue");
+}
+
+static void run_captured_upvalue_lifecycle(ReadCounter calls)
+{
+  const unsigned id = 13;
+  TraceNo selected = observed_trace_no[id];
+  GCtrace *trace = traceref_safe(G2J(G(test_L)), selected);
+  MCode *mcode;
+  unsigned before_calls, before_native;
+  assert(selected != 0 && trace != NULL && trace_runnable_acq(trace, selected));
+  mcode = trace->mcode;
+
+  /* A type-changing CData upvalue update must leave the compiled path at a
+  ** cold exit; the interpreted continuation then calls C exactly once with
+  ** the new value and returns the matching aggregate result. */
+  before_calls = calls(id);
+  before_native = native_seen[id];
+  lj_trace_test_reset_exit_stats();
+  set_gpr8_u0(test_L, 10, 1);
+  assert(invoke_gpr8_sret_once(test_L));
+  if (!(calls(id) == before_calls+VA_ITERS &&
+        native_seen[id] == before_native &&
+        lj_trace_test_exit_calls() > 0 &&
+        lj_trace_test_first_exit_parent() == selected)) {
+    trace = traceref_safe(G2J(G(test_L)), selected);
+    fprintf(stderr, "captured-upvalue changed call: calls=%u/%u native=%u/%u exits=%u first_parent=%u selected=%u runnable=%d same_mcode=%d\n",
+            before_calls, calls(id), before_native, native_seen[id],
+            lj_trace_test_exit_calls(), lj_trace_test_first_exit_parent(),
+            selected,
+            trace != NULL && trace_runnable_acq(trace, selected),
+            trace != NULL && trace->mcode == mcode);
+  }
+  assert(calls(id) == before_calls+VA_ITERS &&
+         native_seen[id] == before_native &&
+         lj_trace_test_exit_calls() > 0 &&
+         lj_trace_test_first_exit_parent() == selected);
+  assert(lj_tg_in_native_acq(test_tg) == 0 &&
+         lj_tg_load_jit_base(test_tg) == NULL);
+
+  /* GC sees the new CData through the mutable upvalue cell. Restoring the
+  ** original type/value must re-enter the same published machine code. */
+  lua_gc(test_L, LUA_GCCOLLECT, 0);
+  set_gpr8_u0(test_L, 1, 0);
+  before_calls = calls(id);
+  before_native = native_seen[id];
+  assert(invoke_gpr8_sret_once(test_L));
+  trace = traceref_safe(G2J(G(test_L)), selected);
+  assert(calls(id) == before_calls+VA_ITERS && native_seen[id] > before_native &&
+         observed_trace_no[id] == selected && trace != NULL &&
+         trace_runnable_acq(trace, selected) && trace->mcode == mcode &&
+         trace_native_pins_acq(trace) == 0);
+}
+
+static void run_sret_prefix_after_gc(ReadCounter calls, unsigned id,
+                                     const char *dispatch)
+{
+  unsigned before_calls = calls(id), before_native = native_seen[id];
+  TraceNo selected = observed_trace_no[id];
+  GCtrace *trace;
+  assert(selected != 0);
+  lj_trace_test_reset_exit_stats();
+  lua_gc(test_L, LUA_GCCOLLECT, 0);
+  lua_getglobal(test_L, dispatch);
+  lua_pushinteger(test_L, VA_ITERS);
+  ljt_lua_pcall(test_L, 1, 1, "aggregate-prefix sret after full GC");
+  assert(lua_toboolean(test_L, -1));
+  lua_pop(test_L, 1);
+  assert(calls(id) == before_calls+VA_ITERS &&
+         native_seen[id] > before_native &&
+         observed_trace_no[id] == selected &&
+         traceref_safe(G2J(G(test_L)), selected) != NULL);
+  assert(lj_trace_test_exit_calls() > 0 &&
+         lj_tg_in_native_acq(test_tg) == 0 &&
+         lj_tg_load_jit_base(test_tg) == NULL);
+  trace = traceref_safe(G2J(G(test_L)), selected);
+  assert(trace != NULL && trace_native_pins_acq(trace) == 0 &&
+         trace_runnable_acq(trace, selected));
+}
+
 int main(int argc, char **argv)
 {
   const char *path = getenv("LJ_ARM64_FFI_VARARGS_LIB");
@@ -936,6 +1641,10 @@ int main(int argc, char **argv)
   expected_func[7] = dlsym(library, "arm64_va_lua_producer");
   expected_func[8] = dlsym(library, "arm64_va_callm_consumer");
   expected_func[9] = dlsym(library, "arm64_va_ordinary_consumer");
+  expected_func[10] = dlsym(library, "arm64_va_cdata_tail");
+  expected_func[11] = dlsym(library, "arm64_va_sret_cdata_tail");
+  expected_func[12] = dlsym(library, "arm64_va_sret_intagg_prefix");
+  expected_func[13] = dlsym(library, "arm64_va_sret_gpr8_intagg_prefix");
   for (i = 1; i < VA_MAX_ID; i++) assert(expected_func[i] != NULL);
   install(observe_varargs_call);
 
@@ -951,6 +1660,12 @@ int main(int argc, char **argv)
     "double arm64_va_lua_producer(int32_t);\n"
     "double arm64_va_callm_consumer(int32_t, ...);\n"
     "double arm64_va_ordinary_consumer(int32_t, ...);\n"
+    "double arm64_va_cdata_tail(uint32_t, ...);\n"
+    "struct arm64_va_sret24 { uint64_t lo,mid,hi; };\n"
+    "typedef struct { uint32_t a,b; } Arm64VaPair8;\n"
+    "struct arm64_va_sret24 arm64_va_sret_cdata_tail(uint32_t, ...);\n"
+    "struct arm64_va_sret24 arm64_va_sret_intagg_prefix(Arm64VaPair8,int32_t,...);\n"
+    "struct arm64_va_sret24 arm64_va_sret_gpr8_intagg_prefix(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,Arm64VaPair8,int32_t,...);\n"
     "]]\n"
     "local lib = ffi.load(assert(os.getenv('LJ_ARM64_FFI_VARARGS_LIB')))\n"
     "_G.__va_noextra=lib.arm64_va_noextra\n"
@@ -964,8 +1679,21 @@ int main(int argc, char **argv)
     "_G.__va_producer=lib.arm64_va_lua_producer\n"
     "_G.__va_callm=lib.arm64_va_callm_consumer\n"
     "_G.__va_ordinary=lib.arm64_va_ordinary_consumer\n"
-    "function _G.__va_run_noextra(n)\n"
-    " local fn=__va_noextra; for i=1,n do if fn(i)~=i+0.25 then return false end end; return true end\n"
+    "_G.__va_cdata=lib.arm64_va_cdata_tail\n"
+    "_G.__va_sret=lib.arm64_va_sret_cdata_tail\n"
+    "_G.__va_sret_intagg=lib.arm64_va_sret_intagg_prefix\n"
+    "_G.__va_sret_gpr8_intagg=lib.arm64_va_sret_gpr8_intagg_prefix\n"
+    "_G.__va_sret_zero=ffi.new('struct arm64_va_sret24')\n"
+    "local pair=ffi.new('Arm64VaPair8',3,5)\n"
+    "local u0=ffi.new('uint64_t',1); local u1=ffi.new('uint64_t',2); local u2=ffi.new('uint64_t',3); local u3=ffi.new('uint64_t',4)\n"
+    "local u4=ffi.new('uint64_t',5); local u5=ffi.new('uint64_t',6); local u6=ffi.new('uint64_t',7); local u7=ffi.new('uint64_t',8)\n"
+    "local cda=ffi.new('int8_t',-17); local cdb=ffi.new('float',2.5)\n"
+    "local cdc=ffi.new('uint16_t',31); local cdd=ffi.new('double',3.25)\n"
+    "local cde=ffi.new('long long',0x12345678); local cdf=ffi.new('int',47)\n"
+    "local cdg=ffi.new('double',4.5); local cdh=ffi.new('int8_t',-9)\n"
+    "local cdi=ffi.new('uint64_t',0x23456789)\n"
+    "function _G.__va_run_noextra(n,seed)\n"
+    " local fn=__va_noextra; local sum=seed; for i=1,n do if fn(i)~=i+0.25 then return false end; sum=sum+i end; return sum==seed+n*(n+1)/2 end\n"
     "function _G.__va_run_mixed(n)\n"
     " local fn=__va_mixed; for i=1,n do if fn(i,i+0.125,i+1,i+0.25,true,'mixed',nil,i+0.5)~=5*i+2.875 then return false end end; return true end\n"
     "function _G.__va_run_mixed_pointer(n)\n"
@@ -982,10 +1710,87 @@ int main(int argc, char **argv)
     " local consumer,producer=__va_callm,__va_producer; for i=1,n do if consumer(17,producer(i))~=17+i+0.5 then return false end end; return true end\n"
     "function _G.__va_run_ordinary(n)\n"
     " local fn=__va_ordinary; for i=1,n do if fn(17,i+0.5)~=17+i+0.5 then return false end end; return true end\n"
-    "function _G.__va_dispatch(name,n) local got=_G[name](n); return got end\n"
-    "jit.flush(); jit.on(); jit.opt.start('hotloop=1','hotexit=1000','maxtrace=64')\n");
+    "function _G.__va_run_cdata(n,fn,a,b,c,d,e,f,g,h,j)\n"
+    " for i=1,n do if fn(23,a,b,c,d,e,f,g,h,j)~=88.25 then return false end end; return true end\n"
+    "function _G.__va_run_sret(n,fn,a,b)\n"
+    " local out; local sum=0.5; for i=1,n do out=fn(23,a,b); sum=sum+i end\n"
+    " return out.lo==0x112233445566 and out.mid==0x123456789abc and out.hi==0x6543210 and sum==n*(n+1)/2+0.5 end\n"
+    "function _G.__va_run_sret_intagg(n,fn,pair,a,b)\n"
+    " local out; local sum=0.5; for i=1,n do out=fn(pair,7,a,b); sum=sum+i end\n"
+    " return out.lo==15 and out.mid==20 and out.hi==0x4004000000000000 and sum==n*(n+1)/2+0.5 end\n"
+    "function _G.__va_run_sret_gpr8_intagg(n,fn,pair,a,b)\n"
+    " local out; local sum=0.5; for i=1,n do out=fn(u0,u1,u2,u3,u4,u5,u6,u7,pair,7,a,b); sum=sum+i end\n"
+    " return out.lo==(u0+u1+u2+u3+u4+u5+u6+u7+15) and out.mid==20 and out.hi==0x4004000000000000 and sum==n*(n+1)/2+0.5 end\n"
+    "function _G.__va_set_gpr8_u0(v,narrow) u0=ffi.new(narrow and 'uint32_t' or 'uint64_t',v) end\n"
+    "function _G.__va_run_sret_gpr8_literal(n,fn,pair,a,b)\n"
+    " local out; local sum=0.5; for i=1,n do out=fn(1,2,3,4,5,6,7,8,pair,7,a,b); sum=sum+i end\n"
+    " return out.lo==51 and out.mid==20 and out.hi==0x4004000000000000 and sum==n*(n+1)/2+0.5 end\n"
+    "local threading=require('threading')\n"
+    "_G.__va_sret_ready=threading.channel(1); _G.__va_sret_release=threading.channel(1)\n"
+    "_G.__va_sret_peer=assert(threading.spawn(function(ready,release) assert(ready:send(true,5)); assert(select(2,release:recv(120))); return true end,__va_sret_ready,__va_sret_release))\n"
+    "assert(select(2,__va_sret_ready:recv(5)))\n"
+    "function _G.__va_dispatch_sret(n) local got=__va_run_sret(n,__va_sret,cda,cdb); return got end\n"
+    "function _G.__va_dispatch_sret_intagg(n) local got=__va_run_sret_intagg(n,__va_sret_intagg,pair,cda,cdb); return got end\n"
+    "function _G.__va_dispatch_sret_gpr8_intagg(n) local got=__va_run_sret_gpr8_intagg(n,__va_sret_gpr8_intagg,pair,cda,cdb); return got end\n"
+    "function _G.__va_dispatch_sret_gpr8_literal(n) local got=__va_run_sret_gpr8_literal(n,__va_sret_gpr8_intagg,pair,cda,cdb); return got end\n"
+    "function _G.__va_dispatch(name,n) local got; if name=='__va_run_noextra' then got=_G[name](n,0) else got=_G[name](n) end; return got end\n"
+    "function _G.__va_dispatch_noextra(n,seed) local got=__va_run_noextra(n,seed); return got end\n"
+    "function _G.__va_dispatch_cdata(n) local got=__va_run_cdata(n,__va_cdata,cda,cdb,cdc,cdd,cde,cdf,cdg,cdh,cdi); return got end\n"
+    "jit.flush(); jit.on(); jit.on(__va_run_sret_intagg,true); jit.on(__va_run_sret_gpr8_intagg,true); jit.on(__va_run_sret_gpr8_literal,true); jit.opt.start('hotloop=1','hotexit=1000','maxtrace=64')\n");
 
+  assert(mt_active_acq(G(L)) != 0);
+  lua_getglobal(L, "__va_sret_zero");
+  assert(tviscdata(L->top-1));
+  expected_sret_type = cdataV(L->top-1)->ctypeid;
+  lua_pop(L, 1);
+  assert(require_native(calls, 12, "__va_run_sret_intagg") != 0);
+  test_sret_prefix_admission_clones(L, "__va_run_sret_intagg",
+                                    "__va_sret_intagg", 12, 2, 4);
+  run_sret_prefix_after_gc(calls, 12, "__va_dispatch_sret_intagg");
+  assert(require_native(calls, 13, "__va_run_sret_gpr8_intagg") != 0);
+  test_sret_prefix_admission_clones(L, "__va_run_sret_gpr8_intagg",
+                                    "__va_sret_gpr8_intagg", 13, 10, 12);
+  run_sret_prefix_after_gc(calls, 13,
+                           "__va_dispatch_sret_gpr8_intagg");
+  run_captured_upvalue_lifecycle(calls);
+  assert(require_native(calls, 13, "__va_run_sret_gpr8_literal") != 0);
+  run_sret_prefix_after_gc(calls, 13, "__va_dispatch_sret_gpr8_literal");
   assert(require_native(calls, 1, "__va_run_noextra") != 0);
+  test_int_accum_admission_clones(L);
+  {
+    unsigned before_calls = calls(1), before_native = native_seen[1];
+    GCtrace *trace = traceref_safe(G2J(G(L)), observed_trace_no[1]);
+    IRRef addov = vararg_find_guarded_accum(trace);
+    TraceNo rootno = observed_trace_no[1];
+    uint32_t exit_before;
+    uintptr_t pcbase;
+    GCproto *pt = vararg_global_proto(L, "__va_run_noextra");
+    MSize accum_pc, resume_pc, call_pc;
+    assert(trace != NULL && rootno != 0 && addov != 0);
+    accum_pc = vararg_accum_source(pt, &resume_pc, &call_pc);
+    assert(accum_pc < pt->sizebc && call_pc < resume_pc &&
+           bc_op((BCIns)la_load32_acq((const uint32_t *)&proto_bc(pt)[resume_pc])) == BC_CGET &&
+           bc_op((BCIns)la_load32_acq((const uint32_t *)&proto_bc(pt)[accum_pc])) == BC_ADDVV);
+    lj_trace_test_reset_exit_stats();
+    run_noextra_seed(L, VA_ITERS, INT32_MAX);
+    assert(calls(1) == before_calls+VA_ITERS &&
+           native_seen[1] > before_native);
+    assert(lj_trace_test_exit_calls() > 0 &&
+           observed_trace_no[1] == rootno);
+    exit_before = lj_trace_test_first_exitno();
+    assert(lj_trace_test_first_exit_parent() == rootno &&
+           exit_before < trace_nsnap_acq(trace));
+    {
+      const SnapShot *snap = &trace_snap_acq(trace)[exit_before];
+      MSize ofs = snap_mapofs_acq(snap), nent = snap_nent_acq(snap);
+      assert(ofs <= trace_nsnapmap_acq(trace) &&
+             nent+1u+LJ_FR2 <= trace_nsnapmap_acq(trace)-ofs);
+      memcpy(&pcbase, &trace_snapmap_acq(trace)[ofs+nent], sizeof(pcbase));
+    }
+    assert(snap_ref_acq(&trace_snap_acq(trace)[exit_before])+1u == addov &&
+           (uintptr_t)(pcbase>>8) ==
+             (uintptr_t)(const void *)&proto_bc(pt)[resume_pc]);
+  }
   assert(require_native(calls, 2, "__va_run_mixed") != 0);
   test_vararg_admission_clones(L, "__va_run_mixed", "__va_mixed", 0);
   assert(require_native(calls, 2, "__va_run_mixed_pointer") != 0);
@@ -1005,6 +1810,28 @@ int main(int argc, char **argv)
     assert(call_pc != NULL);
     run_ordinary_postcall(L, calls, call_pc);
   }
+  test_vararg_abi_failure_stage(L, 1);
+  test_vararg_abi_failure_stage(L, 2);
+  assert(require_native(calls, 10, "__va_run_cdata") != 0);
+  test_cdata_tail_admission_clones(L);
+  run_sret_postcall(calls);
+  test_sret_vararg_admission_clones(L);
+  {
+    unsigned calls_before = calls(11), native_before = native_seen[11];
+    TraceNo selected = observed_trace_no[11];
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    lua_getglobal(L, "__va_dispatch_sret");
+    lua_pushinteger(L, VA_ITERS);
+    ljt_lua_pcall(L, 1, 1, "variadic indirect result after full GC");
+    assert(lua_toboolean(L, -1));
+    lua_pop(L, 1);
+    assert(calls(11) == calls_before+VA_ITERS &&
+           native_seen[11] > native_before &&
+           observed_trace_no[11] == selected && selected != 0 &&
+           traceref_safe(G2J(G(L)), selected) != NULL);
+  }
+  ljt_lua_dostring(L,
+    "assert(__va_sret_release:send(true,5)); assert(__va_sret_peer:join())\n");
   lj_ffi_native_trace_test_set_finish_hook(NULL);
   lua_close(L);
   dlclose(library);

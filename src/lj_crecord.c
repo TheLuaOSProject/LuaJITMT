@@ -45,6 +45,22 @@
 /* Pass IR on to next optimization in chain (FOLD). */
 #define emitir(ot, a, b)	(lj_ir_set(J, (ot), (a), (b)), lj_opt_fold(J))
 
+#if LJ_TARGET_ARM64 && LJ_TARGET_OSX
+/* HIOPs form a contiguous result-lane group after CALLXS. Emit them directly
+** so the generic fold dispatcher cannot treat these markers as arithmetic. */
+static TRef crec_emit_hfa_result_lane(jit_State *J, IRType t, TRef call,
+				      unsigned laneidx)
+{
+  TRef lane;
+  lj_ir_set(J, IRT(IR_HIOP, t), call,
+	    lj_ir_kint(J, (int32_t)laneidx));
+  lane = lj_ir_emit(J);
+  lj_assertJ(IR(lane & TREF_REFMASK)->o == IR_HIOP,
+             "bad direct HIOP emit %d", IR(lane & TREF_REFMASK)->o);
+  return lane;
+}
+#endif
+
 #define emitconv(a, dt, st, flags) \
   emitir(IRT(IR_CONV, (dt)), (a), (st)|((dt) << 5)|(flags))
 
@@ -2327,6 +2343,67 @@ static int crec_call_sysv_aggregate_pair(jit_State *J, CTState *cts,
 #undef CREC_CALL_RCL_BITFIELD
 #endif
 
+#if LJ_HASJIT_FFI_CALLXS && LJ_TARGET_ARM64
+/* Load the exact bytes of a direct by-value integer aggregate. The source
+** CData remains in its Lua frame slot as the GC root; this scalar carrier is
+** only the AAPCS64 low-order GPR payload and never replaces that root. */
+static TRef crec_call_arm64_integer_aggregate_arg(jit_State *J, CTState *cts,
+						 CTypeID did, TRef sp,
+						 cTValue *o, IRType type)
+{
+  GCcdata *cd = argv2cdata(J, sp, o);
+  CType srcsnap, rawsnap;
+  CTypeID rid;
+  CType *src = crec_ctype_rawid(J, cts, cd->ctypeid, NULL, &srcsnap);
+  CTInfo sinfo = ctype_info_acq(src);
+  IRType expected;
+  TRef ptr;
+  crec_ctype_rawrefid(J, cts, cd->ctypeid, &rid, &rawsnap);
+  if (rid != did || ctype_isref(sinfo) ||
+	!ctype_isstruct(ctype_info_acq(&rawsnap)))
+    lj_trace_err(J, LJ_TRERR_NYICONV);
+  switch (ctype_size_acq(&rawsnap)) {
+  case 1: expected = IRT_U8; break;
+  case 2: expected = IRT_U16; break;
+  case 4: expected = IRT_U32; break;
+  case 8: expected = IRT_U64; break;
+  default: lj_trace_err(J, LJ_TRERR_NYICONV); return TREF_NIL;
+  }
+  if (type != expected) lj_trace_err(J, LJ_TRERR_NYICONV);
+  ptr = emitir(IRT(IR_ADD, IRT_PTR), sp, lj_ir_kintp(J, sizeof(GCcdata)));
+  return emitir(IRT(IR_XLOAD, type), ptr, 0);
+}
+
+/* Lower each bounded Darwin HFA member into an independent SIMD carrier.
+** The original CData TValue remains the GC root in the Lua frame. */
+static void crec_call_arm64_float_hfa_args(jit_State *J, CTState *cts,
+					   CTypeID did, TRef sp,
+					   cTValue *o, TRef *args,
+					   MSize *nargs)
+{
+  GCcdata *cd = argv2cdata(J, sp, o);
+  CType srcsnap, raw_snap;
+  CType *src = crec_ctype_rawid(J, cts, cd->ctypeid, NULL, &srcsnap);
+  CTInfo sinfo = ctype_info_acq(src);
+  CTypeID rawid;
+  LJArm64FloatHFA hfa;
+  IRType type;
+  unsigned i;
+  crec_ctype_rawrefid(J, cts, cd->ctypeid, &rawid, &raw_snap);
+  if (rawid != did || ctype_isref(sinfo) ||
+      !ctype_isstruct(ctype_info_acq(&raw_snap)) ||
+      !lj_ccall_arm64_float_hfa_class(cts, rawid, &hfa, &rawid) ||
+      hfa.count == 0)
+    lj_trace_err(J, LJ_TRERR_NYICONV);
+  type = hfa.member_size == sizeof(float) ? IRT_FLOAT : IRT_NUM;
+  for (i = 0; i < hfa.count; i++) {
+    TRef ptr = emitir(IRT(IR_ADD, IRT_PTR), sp,
+		      lj_ir_kintp(J, sizeof(GCcdata)+hfa.offset[i]));
+    args[(*nargs)++] = emitir(IRT(IR_XLOAD, type), ptr, 0);
+  }
+}
+#endif
+
 /* Collect scalar and admitted aggregate argument conversions for one
 ** ABI-driven CALLXS.
 ** Building the CARG tree is deliberately separate: indirect aggregate results
@@ -2343,7 +2420,7 @@ static MSize crec_call_args_collect(jit_State *J, RecordFFData *rd,
   CTypeID fid;
   CTInfo info = ctype_info_acq(ct);
   MSize limit = CCI_NARGS_MAX - reserve;
-  MSize n;
+  MSize n, out = 0;
   TRef tr, *base;
   cTValue *o;
 #if LJ_TARGET_X86
@@ -2375,13 +2452,19 @@ static MSize crec_call_args_collect(jit_State *J, RecordFFData *rd,
     CType *d;
     CTInfo dinfo;
     CTSize dsize;
+    int fixed = 0, integer_aggregate = 0;
 
+#if LJ_TARGET_ARM64 && LJ_TARGET_OSX
+    if (out >= limit)
+#else
     if (n >= limit)
+#endif
       lj_trace_err(J, LJ_TRERR_NYICALL);
 
     if (fid) {
       CType *ctf = crec_ctype_snapshot(J, cts, fid, &ctfcopy);
       CTInfo ctfinfo = ctype_info_acq(ctf);
+      fixed = 1;
       fid = ctype_sib_acq(ctf);
       lj_assertJ(ctype_isfield(ctfinfo), "field expected");
       did = ctype_cid(ctfinfo);
@@ -2391,8 +2474,8 @@ static MSize crec_call_args_collect(jit_State *J, RecordFFData *rd,
 #if LJ_TARGET_ARM64 && LJ_TARGET_OSX
       if (ngpr >= 0) {
 	ngpr = -1;
-	args[n++] = TREF_NIL;
-	if (n >= limit)
+	args[out++] = TREF_NIL;
+	if (out >= limit)
 	  lj_trace_err(J, LJ_TRERR_NYICALL);
       }
 #endif
@@ -2429,13 +2512,31 @@ static MSize crec_call_args_collect(jit_State *J, RecordFFData *rd,
 	ptr = crec_call_sysv_aggregate_ptr(J, cts, did, *base, o);
       }
       tr = crec_call_sysv_aggregate_load(J, ptr, at);
+#elif LJ_HASJIT_FFI_CALLXS && LJ_TARGET_ARM64 && LJ_TARGET_OSX
+      LJArm64FloatHFA hfa;
+      LJArm64ABIArg aggregate;
+      CTypeID rawid;
+      if (fixed && lj_ccall_arm64_float_hfa_class(cts, did, &hfa, &rawid) &&
+	  rawid == did) {
+	if (out+hfa.count > limit)
+	  lj_trace_err(J, LJ_TRERR_NYICALL);
+	crec_call_arm64_float_hfa_args(J, cts, did, *base, o, args, &out);
+	continue;
+      }
+      if (!fixed || !lj_ccall_arm64_aggregate_argument_class(cts, did,
+	    &aggregate, &rawid) || rawid != did || aggregate.size != dsize)
+	lj_trace_err(J, LJ_TRERR_NYICALL);
+      tr = crec_call_arm64_integer_aggregate_arg(J, cts, did, *base, o,
+	  dsize == 1 ? IRT_U8 : dsize == 2 ? IRT_U16 :
+	  dsize == 4 ? IRT_U32 : IRT_U64);
+      integer_aggregate = 1;
 #else
       lj_trace_err(J, LJ_TRERR_NYICALL);
 #endif
     } else {
       tr = crec_ct_tv(J, d, 0, *base, o);
     }
-    if (ctype_isinteger_or_bool(dinfo)) {
+    if (!integer_aggregate && ctype_isinteger_or_bool(dinfo)) {
 #if LJ_TARGET_ARM64 && LJ_TARGET_OSX
       if (!ngpr) {
 	/* Fixed stack arguments use their unpromoted size on Darwin arm64. */
@@ -2453,7 +2554,8 @@ static MSize crec_call_args_collect(jit_State *J, RecordFFData *rd,
 	  tr = emitconv(tr, IRT_INT, dsize == 1 ? IRT_I8 : IRT_I16,
 			IRCONV_SEXT);
       }
-    } else if (LJ_SOFTFP32 && ctype_isfp(dinfo) && dsize > 4) {
+    } else if (!integer_aggregate && LJ_SOFTFP32 &&
+	       ctype_isfp(dinfo) && dsize > 4) {
       lj_needsplit(J);
     }
 #if LJ_TARGET_X86
@@ -2488,9 +2590,20 @@ static MSize crec_call_args_collect(jit_State *J, RecordFFData *rd,
     if (tref_isnum(tr) || tref_type(tr) == IRT_FLOAT) sysv_fpr++;
     else sysv_gpr++;
 #endif
+    UNUSED(fixed);
+#if LJ_TARGET_ARM64 && LJ_TARGET_OSX
+    args[out++] = tr;
+#else
     args[n] = tr;
+#endif
   }
+  UNUSED(n);
+#if LJ_TARGET_ARM64 && LJ_TARGET_OSX
+  return out;
+#else
+  UNUSED(out);
   return n;
+#endif
 }
 
 /* Emit a collected CARG tree, optionally with one hidden ABI argument first. */
@@ -2515,8 +2628,10 @@ static TRef crec_call_args_emit(jit_State *J, const TRef *args, MSize n,
 ** eightbyte classification, while small Win64 aggregates may return in RAX;
 ** leave both classes to the interpreter until multi-register lowering exists.
 */
-static int crec_call_indirect_struct_result(CTInfo info, CTSize size)
+static int crec_call_indirect_struct_result(CTState *cts, CTypeID id,
+					    CTInfo info, CTSize size)
 {
+  UNUSED(cts); UNUSED(id);
   if (!ctype_isstruct(info) || ctype_isvltype(info) || size == 0 ||
       size == CTSIZE_INVALID)
     return 0;
@@ -2526,7 +2641,11 @@ static int crec_call_indirect_struct_result(CTInfo info, CTSize size)
 #else
   return size > 16;
 #endif
+#elif LJ_TARGET_ARM64 && LJ_TARGET_OSX
+  return lj_ccall_arm64_indirect_aggregate_result_class(cts, id, NULL, NULL,
+                                                        NULL);
 #else
+  UNUSED(cts); UNUSED(id);
   return 0;
 #endif
 }
@@ -2661,6 +2780,9 @@ static int crec_call(jit_State *J, RecordFFData *rd, GCcdata *cd)
     MSize nargs;
     IRType t;
     int boxed_result, direct_aggregate_result, indirect_result, rooted_result;
+#if LJ_TARGET_ARM64 && LJ_TARGET_OSX
+    uint8_t direct_hfa_count = 0, direct_hfa_offset[4] = { 0, 0, 0, 0 };
+#endif
 
 #if !LJ_HASJIT_FFI_CALLXS
     /* Other targets retain the exact interpreter path until their native-frame
@@ -2707,7 +2829,8 @@ static int crec_call(jit_State *J, RecordFFData *rd, GCcdata *cd)
     /* Enum children live in the relocatable CType table too. Even rejected
     ** result classes must use the recorder's snapshot/retry reader contract. */
     t = crec_ct2irt_snapshot(J, cts, ctr);
-    indirect_result = crec_call_indirect_struct_result(ctr_info, result_size);
+    indirect_result = crec_call_indirect_struct_result(cts, result_id,
+						ctr_info, result_size);
     direct_aggregate_result = 0;
     if (ctype_isvoid(ctr_info)) {
       t = IRT_NIL;
@@ -2716,7 +2839,30 @@ static int crec_call(jit_State *J, RecordFFData *rd, GCcdata *cd)
       /* The hidden payload pointer is the actual ABI result channel. */
       t = IRT_NIL;
     } else if (ctype_isstruct(ctr_info)) {
-#if LJ_TARGET_X64 && !LJ_ABI_WIN
+#if LJ_TARGET_ARM64 && LJ_TARGET_OSX
+      LJArm64ABIArg result_abi;
+      LJArm64FloatHFA result_hfa;
+      CTypeID raw_result;
+      if (lj_ccall_arm64_float_hfa_result_class(cts, result_id,
+	    &result_hfa, &raw_result)) {
+	t = result_hfa.member_size == sizeof(float) ? IRT_FLOAT : IRT_NUM;
+	direct_hfa_count = result_hfa.count;
+      memcpy(direct_hfa_offset, result_hfa.offset,
+             sizeof(direct_hfa_offset));
+      } else {
+	if (!lj_ccall_arm64_small_aggregate_result_class(cts, result_id,
+	      &result_abi, &raw_result))
+	  lj_trace_err(J, LJ_TRERR_NYICALL);
+	switch (result_abi.size) {
+	case 1: t = IRT_U8; break;
+	case 2: t = IRT_U16; break;
+	case 4: t = IRT_U32; break;
+	case 8: t = IRT_U64; break;
+	default: lj_trace_err(J, LJ_TRERR_NYICALL);
+	}
+      }
+      direct_aggregate_result = 1;
+#elif LJ_TARGET_X64 && !LJ_ABI_WIN
       t = crec_call_sysv_aggregate_type(J, cts, ctr, result_size);
       if (t == IRT_CDATA)
 	lj_trace_err(J, LJ_TRERR_NYICALL);
@@ -2817,7 +2963,23 @@ static int crec_call(jit_State *J, RecordFFData *rd, GCcdata *cd)
       /* The callee filled the rooted payload directly. No post-call helper or
       ** store may precede native leave. */
       tr = result_box;
-    } else if (boxed_result || direct_aggregate_result) {
+    }
+#if LJ_TARGET_ARM64 && LJ_TARGET_OSX
+    else if (direct_hfa_count > 1) {
+      TRef lanes[4];
+      unsigned lane;
+      lanes[0] = tr;
+      for (lane = 1; lane < direct_hfa_count; lane++)
+        lanes[lane] = crec_emit_hfa_result_lane(J, t, tr, lane);
+      for (lane = 0; lane < direct_hfa_count; lane++) {
+        TRef addr = emitir(IRT(IR_ADD, IRT_PTR), result_payload,
+                           lj_ir_kintp(J, direct_hfa_offset[lane]));
+        emitir(IRT(IR_XSTORE, t), addr, lanes[lane]);
+      }
+      tr = result_box;
+    }
+#endif
+    else if (boxed_result || direct_aggregate_result) {
       emitir(IRT(IR_XSTORE, t), result_payload, tr);
       tr = result_box;
       if (t == IRT_I64 || t == IRT_U64) lj_needsplit(J);

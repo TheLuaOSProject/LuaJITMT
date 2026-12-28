@@ -25,6 +25,21 @@ Use make clean before changing compiler or build flags. See doc/install.html
 for installation and target support. The tests and benchmark guides are in
 tests/README.md and bench/README.md.
 
+Experimental Apple Silicon build
+--------------------------------
+
+On an Apple Silicon Mac, opt into the ARM64 JIT with the following flags.
+
+    export MACOSX_DEPLOYMENT_TARGET=13.0
+    make clean
+    make -j4 CC=clang TARGET_FLAGS="-arch arm64" \
+      XCFLAGS="-DLUAJIT_MT_ARM64_BOOTSTRAP -DLUAJIT_MT_ARM64_JIT_EXPERIMENTAL"
+    src/luajit -v
+
+For an interpreter-only build, replace the second define with
+-DLUAJIT_DISABLE_JIT. The ARM64 JIT falls back to the interpreter for
+unsupported traces. See tests/README.md for the native macOS checks.
+
 Sharing a table
 ---------------
 

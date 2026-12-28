@@ -381,6 +381,22 @@ typedef enum {
 } TraceLink;
 
 #if LJ_TARGET_ARM64
+/* Token-private witness for a represented one-result child returning into
+** the exact root CALL slot while recording an ARM64 side trace. This is a
+** source/frame boundary record, not admission authority by itself. */
+typedef struct LJArm64ChildReturnCert {
+  const GCproto *childpt, *callerpt;
+  const GCfunc *childfn, *callerfn;
+  const BCIns *child_startpc, *child_retpc;
+  const BCIns *caller_callpc, *caller_returnpc;
+  uint64_t parent_generation;
+  IRRef split_nins, child_result, caller_result;
+  TraceNo parentno, traceno;
+  ExitNo exitno;
+  BCReg caller_result_slot, child_baseslot;
+  uint8_t nresults, valid;
+} LJArm64ChildReturnCert;
+
 /* Publication-time proof of the immutable root body. This is an exact tuple,
 ** not a hash: entry compares it while holding the native lifetime lease. */
 typedef struct LJArm64RootCertificate {
@@ -421,9 +437,8 @@ typedef struct LJArm64SideCertificate {
   MSize parent_nins, parent_nk, parent_nsnap, parent_nsnapmap;
   MSize parent_szmcode, parent_mcloop, parent_spadjust, parent_topslot;
   BCIns startins, continuationins;
-  TraceNo traceno, rootno, link, nextroot, nextside, nchild;
+  TraceNo traceno, rootno, link, nextroot, nchild;
   TraceNo parentno, parent_root, parent_link, parent_nextroot;
-  TraceNo parent_nextside, parent_nchild;
   uint32_t admission, parent_admission;
   uint8_t linktype, parent_linktype, sinktags, parent_sinktags;
   ExitNo exitno;
@@ -488,6 +503,10 @@ typedef struct GCtrace {
 #define TRACE_ARM64_INT_FORL_ADMITTED	0x20
 #define TRACE_ARM64_TRUE_FUNCF_ADMITTED	0x40
 #define TRACE_ARM64_INT_SIDE_ADMITTED	0x80
+#define TRACE_ARM64_ITERL_ADMITTED	0x100
+#define TRACE_ARM64_NUM_FORL_ADMITTED	0x200
+#define TRACE_ARM64_NUM_FORL_ASCENDING	0x400
+#define TRACE_ARM64_NUM_FORL_DESCENDING	0x800
 #define TRACE_RETIRE_PENDING		0x10
 #if LJ_TARGET_ARM64
 /* Keep target admission separate from common mutable trace lifecycle flags.
@@ -1074,16 +1093,25 @@ typedef struct LJTraceArm64SideParentCert {
   TraceVec *tracev;
   GCtrace *body;
   MCode *mcode;
+  MCode *rootmcode;
   const BCIns *continuation;
   BCIns continuationins;
   TraceNo parent;
+  TraceNo root;
   ExitNo exitno;
   TraceNo child;
 } LJTraceArm64SideParentCert;
-LJ_STATIC_ASSERT(sizeof(LJTraceArm64SideParentCert) == 6*sizeof(uint64_t));
+LJ_STATIC_ASSERT(sizeof(LJTraceArm64SideParentCert) == 8*sizeof(uint64_t));
 #endif
 
 /* JIT compiler state. */
+enum {
+  JIT_CDATA_CALL_NONE,
+  JIT_CDATA_CALL_EXACT,
+  JIT_CDATA_CALL_PROTO,
+  JIT_CDATA_CALL_FFID
+};
+
 typedef struct jit_State {
   GCtrace cur;		/* Current trace. */
   GCtrace *curfinal;	/* Final address of current trace (set during asm). */
@@ -1202,8 +1230,20 @@ typedef struct jit_State {
   uint64_t trace_pin_release_seq;  /* Atomic final-release notification. */
   uint64_t trace_reclaim_pin_seq;  /* Token-owned trace-scan notification. */
   uint64_t mcode_reclaim_pin_seq;  /* Token-owned mcode-scan notification. */
+#if LJ_HASJIT_FFI_CALLXS
+  /* Exact owner-only pending cdata __call agreement between recorder sampling
+  ** and the interpreter's following VM-side metamethod resolution. */
+  const BCIns *pending_cdata_call_pc;
+  GCproto *pending_cdata_call_pt;
+  uintptr_t pending_cdata_call_target;
+  BCReg pending_cdata_call_func;
+  uint8_t pending_cdata_call_kind;
+#endif
 #if LJ_TARGET_ARM64
+  LJArm64ChildReturnCert arm64_child_return;
   LJTraceArm64SideParentCert arm64_side_parent;
+  struct LJArm64SideAncestor *arm64_side_ancestry;  /* Token-private scratch. */
+  MSize arm64_side_ancestry_size;
   uint64_t arm64_trace_generation;  /* Recorder-token-owned serial source. */
 #endif
 } jit_State;

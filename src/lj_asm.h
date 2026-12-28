@@ -87,6 +87,15 @@ typedef struct LJArm64SideParentMapValue {
   uint8_t ref_start;
 } LJArm64SideParentMapValue;
 
+#define LJ_ARM64_SIDE_MAX_ANCESTRY 64u
+typedef struct LJArm64SideAncestor {
+  uint64_t generation, parent_generation;
+  MSize parent_nsnap;
+  IRIns base;
+  TraceNo traceno, parentno, rootno;
+  ExitNo exitno;
+} LJArm64SideAncestor;
+
 typedef struct LJArm64SideIRView {
   const IRIns *ir;
   const SnapShot *snap;
@@ -111,7 +120,10 @@ typedef struct LJArm64SideIRView {
   MSize parent_nregspmap;
   MSize parent_nslots;
   MSize parent_topslot;
+  uint32_t parent_admission;
   const BCIns *parent_continuation;
+  /* The root loop can be headed by BC_LOOP or bounded by a paired FORI/FORL. */
+  BCIns parent_startins;
   MSize loop_header_pc;
   MSize loop_start_pc;
   MSize loop_end_pc;
@@ -121,6 +133,31 @@ typedef struct LJArm64SideIRView {
   TraceNo traceno;
   TraceNo parent;
   TraceNo root;
+  /* The immediate parent's own root link is copied with its selected map. */
+  IRIns parent_base;
+  TraceNo parent_link;
+  TraceNo parent_root;
+  TraceLink parent_linktype;
+  MSize parent_root_nsnap;
+  const LJArm64SideAncestor *parent_ancestry;
+  uint64_t parent_generation, root_generation;
+  uint16_t parent_ancestry_count;
+  MSize parent_ancestry_capacity;
+  IRIns parent_root_forl[3];
+  uint8_t parent_root_forl_mask;
+  IRIns parent_root_forl_bound_guard;
+  IRIns parent_root_forl_bound_constant;
+  IRRef parent_root_forl_bound_guard_ref;
+  IRRef parent_root_forl_bound_constant_ref;
+  IRRef parent_root_forl_stop_ref;
+  IRRef parent_root_forl_snapref;
+  IRRef parent_root_forl_nins;
+  uint8_t parent_root_forl_range_valid;
+  /* A NUM FORL side reuses the root's already certified literal step. The
+  ** value is copied while the root body is protected and remains tied to
+  ** parent_generation/root_generation. Dynamic steps stay closed here. */
+  lua_Number parent_num_forl_step;
+  uint8_t parent_num_forl_valid;
   TraceNo link;
   ExitNo exitno;
   BCIns startins;
@@ -136,6 +173,7 @@ typedef struct LJArm64SideParentSnapshot {
   uint16_t regspmap[LJ_MAX_JSLOTS];
   LJArm64SideParentBinding bindings[LJ_MAX_JSLOTS];
   MSize nmap_values;
+  uint32_t admission;
   IRRef parent_nins;
   IRRef parent_nk;
   MSize parent_nsnap;
@@ -143,8 +181,31 @@ typedef struct LJArm64SideParentSnapshot {
   MSize nregspmap;
   MSize nslots;
   MSize topslot;
+  IRIns parent_base;
+  TraceNo parent_link;
+  TraceNo parent_root;
+  TraceLink parent_linktype;
+  MSize parent_root_nsnap;
+  LJArm64SideAncestor parent_ancestry_inline[LJ_ARM64_SIDE_MAX_ANCESTRY];
+  LJArm64SideAncestor *parent_ancestry;
+  uint64_t parent_generation, root_generation;
+  uint16_t parent_ancestry_count;
+  MSize parent_ancestry_capacity;
+  IRIns parent_root_forl[3];
+  uint8_t parent_root_forl_mask;
+  IRIns parent_root_forl_bound_guard;
+  IRIns parent_root_forl_bound_constant;
+  IRRef parent_root_forl_bound_guard_ref;
+  IRRef parent_root_forl_bound_constant_ref;
+  IRRef parent_root_forl_stop_ref;
+  IRRef parent_root_forl_snapref;
+  IRRef parent_root_forl_nins;
+  uint8_t parent_root_forl_range_valid;
+  lua_Number parent_num_forl_step;
+  uint8_t parent_num_forl_valid;
   const BCIns *continuation;
-  /* Parent BC_LOOP marker and its body interval [backedge target, backedge). */
+  /* Root-loop source and bounded executable body interval. */
+  BCIns startins;
   MSize loop_header_pc;
   MSize loop_start_pc;
   MSize loop_end_pc;
@@ -171,14 +232,45 @@ typedef struct LJArm64SidePostRAView {
 
 LJ_FUNC int lj_asm_arm64_ir_admit(const jit_State *J, const GCtrace *T,
 				   LJArm64IRReject *reject);
+LJ_FUNC int lj_asm_arm64_forl_ir_admit(const jit_State *J, const GCtrace *T,
+				      LJArm64IRReject *reject,
+				      int *directionp);
 LJ_FUNC int lj_asm_arm64_postra_admit(const LJArm64PostRAView *view,
 				      IRRef *semantic_ninsp);
+LJ_FUNC int lj_asm_arm64_forl_postra_admit(
+				      const LJArm64PostRAView *view,
+				      IRRef *semantic_ninsp, int *directionp);
+#if defined(LJ_TRACE_TEST_HELPERS)
+LJ_FUNC int lj_asm_arm64_test_funcf_postra_needed(const GCproto *pt,
+	MSize resume, MSize slot);
+LJ_FUNC int lj_asm_arm64_test_funcf_postra_output_slot_changed(const GCproto *pt,
+	MSize slot, MSize pc);
+LJ_FUNC int lj_asm_arm64_test_funcf_ir_output_slot_changed(const GCproto *pt,
+	MSize slot, MSize pc);
+LJ_FUNC int lj_asm_arm64_test_string_byte_dynamic_index_ir(
+						const GCtrace *T, IRRef conv);
+LJ_FUNC int lj_asm_arm64_test_string_byte_dynamic_index_postra(
+						const LJArm64PostRAView *view, IRRef conv);
+LJ_FUNC int lj_asm_arm64_test_string_byte_dynamic_guard_ir(
+						const GCtrace *T, IRRef guard);
+LJ_FUNC int lj_asm_arm64_test_string_byte_dynamic_guard_postra(
+						const LJArm64PostRAView *view, IRRef guard);
+#endif
 LJ_FUNC int lj_asm_arm64_postra_funcf_entry_admit(
 	const LJArm64PostRAView *view, BCIns liveins,
 	IRRef *semantic_ninsp);
-LJ_FUNC int lj_asm_arm64_funcf_bytecode(const BCIns *bc, MSize sizebc,
-	MSize framesize, MSize numparams, BCIns startins, BCIns liveins,
-	int prepublication);
+LJ_FUNC int lj_asm_arm64_funcf_bytecode(const GCproto *pt, BCIns startins,
+	BCIns liveins, int prepublication);
+/* Source geometry for the fixed two-argument, one-result iterator call. */
+typedef struct LJArm64IteratorSource {
+  MSize body_pc, call_pc, loop_pc, setup_pc;
+  BCIns callins, setupins;
+  BCReg base;
+} LJArm64IteratorSource;
+LJ_FUNC int lj_asm_arm64_iterl_tuple(const GCproto *pt, const BCIns *pc,
+    BCIns startins, BCIns liveins, int prepublication,
+    LJArm64IteratorSource *source);
+
 LJ_FUNC int lj_asm_arm64_side_scalar_ir_admit(const jit_State *J,
 	const GCtrace *child, const LJArm64SideIRView *view,
 	LJArm64IRReject *reject);
@@ -190,7 +282,20 @@ LJ_FUNC int lj_asm_arm64_side_prehead_admit(
 LJ_FUNC int lj_asm_arm64_side_postra_admit(
 	const LJArm64SidePostRAView *view, IRRef *semantic_ninsp);
 #ifdef LJ_TRACE_TEST_HELPERS
+LJ_FUNC int lj_asm_arm64_test_scalar_math_live_across(
+	const LJArm64PostRAView *view, IRRef semantic_nins, IRRef loop, IRRef call);
+LJ_FUNC int lj_asm_arm64_test_scalar_math_loop_value_survives(
+	const LJArm64PostRAView *view, IRRef semantic_nins, IRRef value,
+	IRRef loop, IRRef call);
+LJ_FUNC int lj_asm_arm64_test_side_forl_boundary(
+	const LJArm64SideIRView *side, const GCtrace *T,
+	const LJArm64PostRAView *view, const SnapShot *snap);
 LJ_FUNC void lj_asm_arm64_test_force_exitstub_mcode_retry(uint32_t count);
+#if LJ_HASJIT_FFI_CALLXS
+/* Inject a missing fixed CALLXS ABI plan: 1=stack sizing, 2=emission, 0=off.
+** Returns whether the previous injection was reached, then resets that bit. */
+LJ_FUNC uint32_t lj_asm_arm64_test_callx_abi_failure(uint32_t stage);
+#endif
 #ifdef LJ_ARM64_SIDE_ASM_TEST
 enum {
   LJ_ARM64_SIDE_ASM_PROBE_CAPTURE = 0x01u,

@@ -525,16 +525,142 @@ static int asm_fuseorshift(ASMState *as, IRIns *ir)
 
 /* -- Calls --------------------------------------------------------------- */
 
+/* Reconstruct the fixed CALLXS ABI plan used by the independent admission
+** walkers. The plan is transient and only steers this call's argument setup. */
+#if LJ_HASJIT_FFI_CALLXS
+/* Darwin unnamed scalar arguments use eight-byte stack slots. */
+static int asm_callx_vararg_stack_plan(ASMState *as, const CCallInfo *ci,
+				       const LJArm64ABISignature *abi,
+				       IRRef *args, uint16_t *offsets,
+				       unsigned *sizep, int *fallbackp,
+				       unsigned hidden)
+{
+  unsigned narg = CCI_XNARGS(ci), first, offset = abi->stack_size, i;
+  if (fallbackp) *fallbackp = 0;
+  if (hidden > narg || (hidden && args[0] == 0)) return 0;
+  narg -= hidden;
+  args += hidden;
+  if (abi->nargs > narg) return 0;
+  if (abi->nargs == narg) {
+    *sizep = offset;
+    return 1;
+  }
+  if (args[abi->nargs] != 0) return 0;
+  first = abi->nargs+1u;
+  for (i = first; i < narg; i++) {
+    IRType type;
+    if (args[i] == 0) return 0;
+    type = irt_type(as->ir[args[i]].t);
+    if (type != IRT_INT && type != IRT_U32 && type != IRT_NUM &&
+	type != IRT_I64 && type != IRT_U64) {
+      if (fallbackp) *fallbackp = 1;
+      return 0;
+    }
+    offset = (offset+7u)&~7u;
+    if (offset > UINT16_MAX-8u) return 0;
+    if (offsets) offsets[i] = (uint16_t)offset;
+    offset += 8u;
+  }
+  *sizep = offset;
+  return 1;
+}
+
+/* The legacy flattened path remains valid for ordinary scalar fixed prefixes
+** when an unnamed Lua value is outside this scalar suffix plan. Bank-sensitive
+** aggregate prefixes must use the exact ABI offsets or fail closed. */
+static int asm_callx_vararg_flat_fallback_safe(
+		const LJArm64ABISignature *abi)
+{
+  unsigned i;
+  for (i = 0; i < abi->nargs; i++) {
+	const LJArm64ABIArg *arg = &abi->arg[i];
+	if (arg->kind == LJ_ARM64_ABI_KIND_INTEGER_AGGREGATE ||
+	arg->kind == LJ_ARM64_ABI_KIND_FLOAT_HFA_MEMBER ||
+	(arg->kind != LJ_ARM64_ABI_KIND_INTEGER &&
+	 arg->kind != LJ_ARM64_ABI_KIND_ENUM &&
+	 arg->kind != LJ_ARM64_ABI_KIND_FLOAT &&
+	 arg->kind != LJ_ARM64_ABI_KIND_POINTER)) return 0;
+  }
+  return 1;
+}
+
+static int asm_callx_abi(ASMState *as, IRIns *ir, const CCallInfo *ci,
+                        IRRef *args,
+                        LJArm64ABISignature *abi, unsigned stage)
+{
+  int ok;
+  ok = arm64_callxs_signature_for_call(ctype_ctsG(J2G(as->J)), as->ir,
+	 as->T->nk, as->orignins, (IRRef)(ir-as->ir), abi, NULL);
+#if defined(LJ_TRACE_TEST_HELPERS)
+  if (la_load32_acq(&asm_test_callx_abi_failure_stage) == stage) {
+    la_store32_rel(&asm_test_callx_abi_failure_seen, 1);
+    ok = 0;
+  }
+#else
+  UNUSED(stage);
+#endif
+  /* A transient CType read failure must not select flattened lowering: that
+  ** could split a partially spilled HFA even if post-RA admission succeeds. */
+  if (LJ_UNLIKELY(!ok)) {
+    setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+    lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+  }
+  if (LJ_UNLIKELY(abi->is_vararg != ((ci->flags & CCI_VARARG) != 0))) {
+    setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+    lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+  }
+  if (abi->is_vararg) {
+    unsigned stack_size;
+    int fallback = 0;
+    unsigned hidden = (unsigned)arm64_callxs_result_indirect(abi);
+    if (!asm_callx_vararg_stack_plan(as, ci, abi, args, NULL,
+				     &stack_size, &fallback, hidden)) {
+      if (!hidden && fallback &&
+		  asm_callx_vararg_flat_fallback_safe(abi)) return 0;
+      setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+      lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+    }
+  } else if (LJ_UNLIKELY(abi->nargs +
+	       (unsigned)arm64_callxs_result_indirect(abi) != CCI_XNARGS(ci))) {
+    setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+    lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+  }
+  return 1;
+}
+#endif
+
 /* Generate a call to a C function. */
-static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
+static void asm_gencall_abi(ASMState *as, const CCallInfo *ci, IRRef *args,
+			    const uint16_t *stack_offsets, IRRef sret)
 {
   uint32_t n, nargs = CCI_XNARGS(ci);
   int32_t spofs = 0, spalign = LJ_HASFFI && LJ_TARGET_OSX ? 0 : 7;
   Reg gpr, fpr = REGARG_FIRSTFPR;
+  RegSet gprset = RSET_GPR;
   if (ci->func)
     emit_call(as, ci->func);
+#if !LJ_HASJIT_FFI_CALLXS
+  UNUSED(sret);
+#endif
   for (gpr = REGARG_FIRSTGPR; gpr <= REGARG_LASTGPR; gpr++)
     as->cost[gpr] = REGCOST(~0u, ASMREF_L);
+#if LJ_HASJIT_FFI_CALLXS
+  /* The hidden result pointer is live in X8 across all visible setup. */
+  if (sret) {
+    gprset &= ~RID2RSET(RID_X8);
+    /* ra_alloc1() keeps an existing allocation even when it is outside the
+    ** allowed set. Refuse rather than let a visible value alias the sret
+    ** pointer, including values later spilled to the ABI stack. */
+    for (n = 0; n < nargs; n++) {
+      IRRef ref = args[n];
+      if (ref && !irt_isfp(IR(ref)->t) && ra_hasreg(IR(ref)->r) &&
+          IR(ref)->r == RID_X8) {
+	setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+	lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+      }
+    }
+  }
+#endif
   gpr = REGARG_FIRSTGPR;
 #if LJ_HASFFI && LJ_ABI_WIN
   if ((ci->flags & CCI_VARARG)) {
@@ -544,9 +670,12 @@ static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
   for (n = 0; n < nargs; n++) { /* Setup args. */
     IRRef ref = args[n];
     IRIns *ir = IR(ref);
+    int force_stack = stack_offsets != NULL && stack_offsets[n] != UINT16_MAX;
+    if (force_stack && irt_isfp(ir->t))
+	fpr = REGARG_LASTFPR+1;
     if (ref) {
       if (irt_isfp(ir->t)) {
-	if (fpr <= REGARG_LASTFPR) {
+	if (fpr <= REGARG_LASTFPR && !force_stack) {
 	  lj_assertA(rset_test(as->freeset, fpr),
 		     "reg %d not free", fpr);  /* Must have been evicted. */
 	  ra_leftov(as, fpr, ref);
@@ -563,6 +692,7 @@ static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
 	  al |= irt_isnum(ir->t) ? 7 : 3;
 #endif
 	  spofs = (spofs + al) & ~al;
+	  if (stack_offsets != NULL) spofs = stack_offsets[n];
 	  if (LJ_BE && al >= 7 && !irt_isnum(ir->t)) spofs += 4, al -= 4;
 	  emit_spstore(as, ir, r, spofs);
 	  spofs += al + 1;
@@ -571,16 +701,17 @@ static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
 	if (gpr <= REGARG_LASTGPR) {
 	  lj_assertA(rset_test(as->freeset, gpr),
 		     "reg %d not free", gpr);  /* Must have been evicted. */
-	  ra_leftov(as, gpr, ref);
+	  ra_leftovset(as, gpr, ref, gprset);
 	  gpr++;
-	} else {
-	  Reg r = ra_alloc1(as, ref, RSET_GPR);
+      } else {
+	Reg r = ra_alloc1(as, ref, gprset);
 	  int32_t al = spalign;
 #if LJ_HASFFI && LJ_TARGET_OSX
 	  /* Call operands can retain guard/PHI flags. Size only the base type. */
 	  al |= lj_ir_type_size[irt_type(ir->t)] - 1;
 #endif
 	  spofs = (spofs + al) & ~al;
+	  if (stack_offsets != NULL) spofs = stack_offsets[n];
 	  if (al >= 3) {
 	    if (LJ_BE && al >= 7 && !irt_is64(ir->t)) spofs += 4, al -= 4;
 	    emit_spstore(as, ir, r, spofs);
@@ -599,6 +730,19 @@ static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
 #endif
     }
   }
+#if LJ_HASJIT_FFI_CALLXS
+  /* X8 is independent of the visible argument banks. Set it before the
+  ** visible moves execute, so a source allocated in X0-X7 cannot be
+  ** overwritten by argument setup before it is copied to X8. */
+  if (sret) {
+    ra_leftov(as, RID_X8, sret);
+  }
+#endif
+}
+
+static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
+{
+  asm_gencall_abi(as, ci, args, NULL, 0);
 }
 
 /* Setup result reg/sp for call. Evict scratch regs. */
@@ -606,14 +750,43 @@ static void asm_setupresult(ASMState *as, IRIns *ir, const CCallInfo *ci)
 {
   RegSet drop = RSET_SCRATCH;
   int hiop = ((ir+1)->o == IR_HIOP && !irt_isnil((ir+1)->t));
+  int result_used;
+  unsigned hfa_lanes = 1;
+  IRRef callref = (IRRef)(ir-as->ir);
+  while (hfa_lanes < 4 && (ir+hfa_lanes)->o == IR_HIOP &&
+	 (ir+hfa_lanes)->op1 == callref &&
+	 irref_isk((ir+hfa_lanes)->op2) &&
+	 IR((ir+hfa_lanes)->op2)->o == IR_KINT &&
+	 IR((ir+hfa_lanes)->op2)->i == (int32_t)hfa_lanes &&
+	 irt_isfp((ir+hfa_lanes)->t))
+    hfa_lanes++;
+  /* A live upper HFA lane can be the only result used after DCE. */
+  result_used = ra_used(ir) || (hiop && ra_used(ir+1));
+  {
+    unsigned lane;
+    for (lane = 1; lane < hfa_lanes; lane++)
+      result_used |= ra_used(ir+lane);
+  }
+  if (hfa_lanes > 2 && irt_isfp(ir->t)) {
+    unsigned lane;
+    for (lane = 1; lane < hfa_lanes; lane++)
+      if (ra_hasreg((ir+lane)->r))
+        rset_clear(drop, (ir+lane)->r);
+  }
   if (ra_hasreg(ir->r))
     rset_clear(drop, ir->r); /* Dest reg handled below. */
   if (hiop && ra_hasreg((ir+1)->r))
     rset_clear(drop, (ir+1)->r);  /* Dest reg handled below. */
   ra_evictset(as, drop); /* Evictions must be performed first. */
-  if (ra_used(ir)) {
+  if (result_used) {
     lj_assertA(!irt_ispri(ir->t), "PRI dest");
-    if (irt_isfp(ir->t)) {
+    if (irt_isfp(ir->t) && hfa_lanes > 1) {
+	unsigned lane;
+	if (ra_used(ir)) ra_destreg(as, ir, RID_FPRET);
+	for (lane = 1; lane < hfa_lanes; lane++)
+	  if (ra_used(ir+lane))
+	    ra_destreg(as, ir+lane, (Reg)(RID_D0+lane));
+    } else if (irt_isfp(ir->t)) {
       if (ci->flags & CCI_CASTU64) {
 	Reg dest = ra_dest(as, ir, RSET_FPR) & 31;
 	emit_dn(as, irt_isnum(ir->t) ? A64I_FMOV_D_R : A64I_FMOV_S_R,
@@ -634,21 +807,70 @@ static void asm_callx(ASMState *as, IRIns *ir)
 {
   IRRef args[CCI_NARGS_MAX*2];
   CCallInfo ci;
+  IRRef sret = 0;
+#if LJ_HASJIT_FFI_CALLXS
+  uint16_t stack_offsets[CCI_NARGS_MAX*2];
+  LJArm64ABISignature abi;
+  const uint16_t *offsets = NULL;
+  unsigned i;
+#endif
   IRRef func;
   IRIns *irf;
   ci.flags = asm_callx_flags(as, ir);
   asm_collectargs(as, ir, &ci, args);
+#if LJ_HASJIT_FFI_CALLXS
+  memset(stack_offsets, 0xff, sizeof(stack_offsets));
+  if (asm_callx_abi(as, ir, &ci, args, &abi, 2)) {
+    if (arm64_callxs_result_indirect(&abi)) {
+	uint32_t rawcount = CCI_XNARGS(&ci);
+	if (rawcount == 0 || args[0] == 0) {
+	setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+	lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+      }
+      sret = args[0];
+      memmove(args, args+1u, (rawcount-1u)*sizeof(IRRef));
+	ci.flags = (ci.flags & ~0xffu) | (rawcount-1u);
+    }
+    for (i = 0; i < abi.nargs; i++)
+      stack_offsets[i] = abi.arg[i].reg == LJ_ARM64_ABI_STACK ?
+                        abi.arg[i].stack_offset : UINT16_MAX;
+    if (abi.is_vararg) {
+      unsigned stack_size;
+      if (!asm_callx_vararg_stack_plan(as, &ci, &abi, args, stack_offsets,
+					       &stack_size, NULL, 0)) {
+	setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+	lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+      }
+    }
+    offsets = stack_offsets;
+  }
+#endif
   asm_setupresult(as, ir, &ci);
   func = ir->op2; irf = IR(func);
   if (irf->o == IR_CARG) { func = irf->op1; irf = IR(func); }
   if (irref_isk(func)) {  /* Call to constant address. */
     ci.func = (ASMFunction)(ir_k64(irf)->u64);
   } else {  /* Need a non-argument register for indirect calls. */
-    Reg freg = ra_alloc1(as, func, RSET_RANGE(RID_X8, RID_MAX_GPR)-RSET_FIXED);
+    Reg freg = ra_alloc1(as, func,
+      RSET_RANGE(sret ? RID_X9 : RID_X8, RID_MAX_GPR)-RSET_FIXED);
+#if LJ_HASJIT_FFI_CALLXS
+    /* ra_alloc1() may retain a pre-existing allocation outside the allowed
+    ** set, so verify the actual indirect target before emitting the call. */
+    if (sret && freg == RID_X8) {
+      setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+      lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+    }
+#endif
     emit_n(as, A64I_BLR_AUTH, freg);
     ci.func = (ASMFunction)(void *)0;
   }
-  asm_gencall(as, &ci, args);
+  asm_gencall_abi(as, &ci, args,
+#if LJ_HASJIT_FFI_CALLXS
+		  offsets, sret
+#else
+		  NULL, 0
+#endif
+	);
 }
 
 /* -- Returns ------------------------------------------------------------- */
@@ -1825,13 +2047,30 @@ static void asm_hiop(ASMState *as, IRIns *ir)
   int uselo = ra_used(ir-1), usehi = ra_used(ir);  /* Loword/hiword used? */
   if (LJ_UNLIKELY(!(as->flags & JIT_F_OPT_DCE))) uselo = usehi = 1;
   if (!usehi) return;  /* Skip unused hiword op for all remaining ops. */
+  if (irt_isfp(ir->t) && ir->op1 >= REF_FIRST &&
+      ir->op1 < (IRRef)(ir-as->ir)) {
+    IRRef rootref = ir->op1;
+    IRIns *root = &as->ir[rootref];
+    IRRef lane = (IRRef)(ir-as->ir)-rootref;
+    if (root->o == IR_CALLXS && lane >= 1 && lane < 4 &&
+	irt_isfp(root->t) && irref_isk(ir->op2) &&
+	IR(ir->op2)->o == IR_KINT &&
+	IR(ir->op2)->i == (int32_t)lane) {
+      if (!uselo) ra_allocref(as, rootref, RID2RSET(RID_FPRET));
+      return;
+    }
+  }
   switch ((ir-1)->o) {
   case IR_CALLN:
   case IR_CALLL:
   case IR_CALLS:
   case IR_CALLXS:
-    if (!uselo)
+    if (irt_isfp((ir-1)->t) && irt_isfp(ir->t)) {
+      if (!uselo)
+	ra_allocref(as, ir->op1, RID2RSET(RID_FPRET));
+    } else if (!uselo) {
       ra_allocref(as, ir->op1, RID2RSET(RID_RETLO));  /* Mark lo op as used. */
+    }
     break;
   default: lj_assertA(0, "bad HIOP for op %d", (ir-1)->o); break;
   }
@@ -2182,6 +2421,33 @@ static Reg asm_setup_call_slots(ASMState *as, IRIns *ir, const CCallInfo *ci)
 #endif
   return REGSP_HINT(irt_isfp(ir->t) ? RID_FPRET : RID_RET);
 }
+
+#if LJ_HASJIT_FFI_CALLXS
+/* Reserve the ABI-classified stack extent when CALLXS contains a fixed
+** signature. The generic flattened-carrier estimate cannot see an HFA that
+** spills as one indivisible group with unused FPRs remaining. */
+static Reg asm_setup_callx_slots(ASMState *as, IRIns *ir,
+				const CCallInfo *ci)
+{
+  LJArm64ABISignature abi;
+  IRRef args[CCI_NARGS_MAX*2];
+  unsigned stack_size;
+  asm_collectargs(as, ir, ci, args);
+  if (asm_callx_abi(as, ir, ci, args, &abi, 1)) {
+    stack_size = abi.stack_size;
+    if (abi.is_vararg &&
+	!asm_callx_vararg_stack_plan(as, ci, &abi, args, NULL, &stack_size,
+		NULL, (unsigned)arm64_callxs_result_indirect(&abi))) {
+      setintV(&as->J->errinfo, (int32_t)IR_CALLXS);
+      lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
+    }
+    int32_t nslots = (int32_t)(((MSize)stack_size+3u) >> 2);
+    if (nslots > as->evenspill) as->evenspill = nslots;
+    return REGSP_HINT(irt_isfp(ir->t) ? RID_FPRET : RID_RET);
+  }
+  return asm_setup_call_slots(as, ir, ci);
+}
+#endif
 
 static void asm_setup_target(ASMState *as)
 {

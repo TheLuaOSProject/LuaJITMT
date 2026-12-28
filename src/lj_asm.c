@@ -19,7 +19,7 @@
 #if LJ_HASFFI
 #include "lj_ctype.h"
 #endif
-#if LJ_TARGET_ARM64 && LJ_HASJIT_FFI_CALLXS
+#if LJ_TARGET_ARM64
 #include "lj_ff.h"
 #endif
 #if LJ_TARGET_ARM64 && LJ_TARGET_OSX && LJ_HASFFI
@@ -40,13 +40,92 @@
 #include "lj_vm.h"
 #include "lj_target.h"
 #include "lj_prng.h"
-
 #ifdef LUA_USE_ASSERT
 #include <stdio.h>
 #endif
 
 #if LJ_TARGET_ARM64
 #include "lj_asm_arm64_admit.h"
+#endif
+
+#if LJ_TARGET_ARM64 && defined(LJ_TRACE_TEST_HELPERS)
+int lj_asm_arm64_test_string_byte_dynamic_index_ir(const GCtrace *T,
+							   IRRef conv)
+{
+  return arm64_string_byte_dynamic_index_ir(T, conv);
+}
+
+int lj_asm_arm64_test_string_byte_dynamic_index_postra(
+						const LJArm64PostRAView *view, IRRef conv)
+{
+  return arm64_string_byte_dynamic_index_postra(view, conv);
+}
+
+int lj_asm_arm64_test_string_byte_dynamic_guard_ir(const GCtrace *T,
+							   IRRef guard)
+{
+  return arm64_string_byte_dynamic_guard_ir(T, guard);
+}
+
+int lj_asm_arm64_test_string_byte_dynamic_guard_postra(
+						const LJArm64PostRAView *view, IRRef guard)
+{
+  return arm64_string_byte_dynamic_guard_postra(view, guard);
+}
+
+int lj_asm_arm64_test_scalar_math_live_across(
+	const LJArm64PostRAView *view, IRRef semantic_nins, IRRef loop, IRRef call)
+{
+	MSize capacity;
+	if (!view || (view->spadjust & 15u)) return 0;
+	capacity = SPS_FIXED + view->spadjust / 4u;
+	return arm64_scalar_math_live_across(view, semantic_nins, loop, call,
+					     capacity);
+}
+
+int lj_asm_arm64_test_scalar_math_loop_value_survives(
+	const LJArm64PostRAView *view, IRRef semantic_nins, IRRef value,
+	IRRef loop, IRRef call)
+{
+	MSize capacity;
+	if (!view || (view->spadjust & 15u)) return 0;
+	capacity = SPS_FIXED + view->spadjust / 4u;
+	return arm64_scalar_math_loop_value_survives(view, semantic_nins, value,
+						     loop, call, capacity);
+}
+
+int lj_asm_arm64_test_side_forl_boundary(
+	const LJArm64SideIRView *side, const GCtrace *T,
+	const LJArm64PostRAView *view, const SnapShot *snap)
+{
+	int semantic = arm64_side_forl_boundary_snapshot_ir(side, T, snap);
+	int postra = arm64_side_forl_boundary_snapshot_postra(side, view, snap);
+	return (semantic ? 1 : 0) | (postra ? 2 : 0);
+}
+
+int lj_asm_arm64_test_funcf_postra_needed(const GCproto *pt, MSize resume,
+						 MSize slot)
+{
+	uint8_t needed[UINT8_MAX+1u] = {0};
+	if (!pt || pt->framesize > UINT8_MAX || slot >= pt->framesize ||
+	    !arm64_lua_leaf_postra_needed(pt, resume, needed))
+		return -1;
+	return needed[slot] != 0;
+}
+
+int lj_asm_arm64_test_funcf_postra_output_slot_changed(const GCproto *pt,
+						       MSize slot, MSize pc)
+{
+	if (!pt || slot >= pt->framesize || pc >= pt->sizebc) return -1;
+	return !arm64_postra_funcf_slot_unchanged(pt, slot, pc);
+}
+
+int lj_asm_arm64_test_funcf_ir_output_slot_changed(const GCproto *pt,
+						   MSize slot, MSize pc)
+{
+	if (!pt || slot >= pt->framesize || pc >= pt->sizebc) return -1;
+	return !arm64_ir_funcf_slot_unchanged(pt, slot, pc);
+}
 #endif
 
 /* -- Assembler state and common macros ----------------------------------- */
@@ -165,6 +244,37 @@ static void asm_arm64_side_ir_view_init(const jit_State *J,
   view->traceno = trace_traceno_acq((GCtrace *)T);
   view->parent = parent;
   view->root = trace_root_acq((GCtrace *)T);
+  if (parent_snapshot != NULL) {
+    view->parent_base = parent_snapshot->parent_base;
+    view->parent_link = parent_snapshot->parent_link;
+    view->parent_root = parent_snapshot->parent_root;
+    view->parent_linktype = parent_snapshot->parent_linktype;
+    view->parent_root_nsnap = parent_snapshot->parent_root_nsnap;
+    view->parent_ancestry = parent_snapshot->parent_ancestry;
+    view->parent_generation = parent_snapshot->parent_generation;
+    view->root_generation = parent_snapshot->root_generation;
+    view->parent_ancestry_count = parent_snapshot->parent_ancestry_count;
+    view->parent_ancestry_capacity = parent_snapshot->parent_ancestry_capacity;
+    memcpy(view->parent_root_forl, parent_snapshot->parent_root_forl,
+	   sizeof(view->parent_root_forl));
+    view->parent_root_forl_mask = parent_snapshot->parent_root_forl_mask;
+    view->parent_root_forl_bound_guard =
+	parent_snapshot->parent_root_forl_bound_guard;
+    view->parent_root_forl_bound_constant =
+	parent_snapshot->parent_root_forl_bound_constant;
+    view->parent_root_forl_bound_guard_ref =
+	parent_snapshot->parent_root_forl_bound_guard_ref;
+    view->parent_root_forl_bound_constant_ref =
+	parent_snapshot->parent_root_forl_bound_constant_ref;
+    view->parent_root_forl_stop_ref =
+	parent_snapshot->parent_root_forl_stop_ref;
+    view->parent_root_forl_snapref = parent_snapshot->parent_root_forl_snapref;
+    view->parent_root_forl_nins = parent_snapshot->parent_root_forl_nins;
+    view->parent_root_forl_range_valid =
+	parent_snapshot->parent_root_forl_range_valid;
+    view->parent_num_forl_step = parent_snapshot->parent_num_forl_step;
+    view->parent_num_forl_valid = parent_snapshot->parent_num_forl_valid;
+  }
   view->link = trace_link_acq((GCtrace *)T);
   view->exitno = exitno;
   view->startins = trace_startins_acq((GCtrace *)T);
@@ -185,7 +295,9 @@ static void asm_arm64_side_ir_view_init(const jit_State *J,
     view->parent_nregspmap = parent_snapshot->nregspmap;
     view->parent_nslots = parent_snapshot->nslots;
     view->parent_topslot = parent_snapshot->topslot;
+    view->parent_admission = parent_snapshot->admission;
     view->parent_continuation = parent_snapshot->continuation;
+    view->parent_startins = parent_snapshot->startins;
     view->loop_header_pc = parent_snapshot->loop_header_pc;
     view->loop_start_pc = parent_snapshot->loop_start_pc;
     view->loop_end_pc = parent_snapshot->loop_end_pc;
@@ -990,15 +1102,15 @@ static void ra_left(ASMState *as, Reg dest, IRRef lref)
   }
 }
 #else
-/* Similar to ra_left, except we override any hints. */
-static void ra_leftov(ASMState *as, Reg dest, IRRef lref)
+/* Similar to ra_left, except we override any hints and allow the caller to
+** reserve registers which must survive the move sequence. */
+static void ra_leftovset(ASMState *as, Reg dest, IRRef lref, RegSet allow)
 {
   IRIns *ir = IR(lref);
   Reg left = ir->r;
   if (ra_noreg(left)) {
     ra_sethint(ir->r, dest);  /* Propagate register hint. */
-    left = ra_allocref(as, lref,
-		       (LJ_SOFTFP || dest < RID_MAX_GPR) ? RSET_GPR : RSET_FPR);
+    left = ra_allocref(as, lref, allow);
   }
   ra_noweak(as, left);
   if (dest != left) {
@@ -1010,6 +1122,13 @@ static void ra_leftov(ASMState *as, Reg dest, IRRef lref)
       emit_movrr(as, ir, dest, left);
     }
   }
+}
+
+/* Similar to ra_left, except we override any hints. */
+static void ra_leftov(ASMState *as, Reg dest, IRRef lref)
+{
+  ra_leftovset(as, dest, lref,
+	       (LJ_SOFTFP || dest < RID_MAX_GPR) ? RSET_GPR : RSET_FPR);
 }
 #endif
 
@@ -1984,6 +2103,18 @@ static void asm_loop(ASMState *as)
 
 #if LJ_TARGET_ARM64 && defined(LJ_TRACE_TEST_HELPERS)
 static uint32_t asm_test_exitstub_mcode_retry_count;
+#if LJ_HASJIT_FFI_CALLXS
+static uint32_t asm_test_callx_abi_failure_stage;
+static uint32_t asm_test_callx_abi_failure_seen;
+
+uint32_t lj_asm_arm64_test_callx_abi_failure(uint32_t stage)
+{
+  uint32_t seen = la_load32_acq(&asm_test_callx_abi_failure_seen);
+  la_store32_rel(&asm_test_callx_abi_failure_seen, 0);
+  la_store32_rel(&asm_test_callx_abi_failure_stage, stage);
+  return seen;
+}
+#endif
 #ifdef LJ_ARM64_SIDE_ASM_TEST
 static uint32_t asm_test_side_probe_state;
 static LJArm64SideAsmProbe asm_test_side_probe;
@@ -2401,8 +2532,9 @@ static void asm_head_side(ASMState *as)
     IRRef validated_semantic_nins;
     asm_arm64_side_parent_result(as->J,
 	lj_trace_arm64_side_parent_revalidate(as->J));
-    if (LJ_UNLIKELY(as->parent != as->J->arm64_side_parent.body))
+    if (LJ_UNLIKELY(as->parent != as->J->arm64_side_parent.body)) {
       lj_trace_err(as->J, LJ_TRERR_RETRY);
+    }
     asm_arm64_side_postra_view_init(as, NULL, 0, &prehead);
 
 
@@ -2866,7 +2998,11 @@ static void asm_setup_regsp(ASMState *as)
     case IR_CALLXS: {
       CCallInfo ci;
       ci.flags = asm_callx_flags(as, ir);
+#if LJ_TARGET_ARM64 && LJ_HASJIT_FFI_CALLXS
+      ir->prev = asm_setup_callx_slots(as, ir, &ci);
+#else
       ir->prev = asm_setup_call_slots(as, ir, &ci);
+#endif
       if (inloop)
 	as->modset |= RSET_SCRATCH;
       continue;
@@ -2890,6 +3026,20 @@ static void asm_setup_regsp(ASMState *as)
       continue;
       }
     case IR_HIOP:
+#if LJ_TARGET_ARM64
+      if (irt_isfp(ir->t) && ir->op1 >= REF_FIRST &&
+	  ir->op1 < (IRRef)(ir-as->ir) &&
+	  irref_isk(ir->op2) && IR(ir->op2)->o == IR_KINT &&
+	  IR(ir->op2)->i == (int32_t)((IRRef)(ir-as->ir)-ir->op1) &&
+	  as->ir[ir->op1].o == IR_CALLXS &&
+	  irt_isfp(as->ir[ir->op1].t) &&
+	  (IRRef)(ir-as->ir)-ir->op1 < 4) {
+	IRRef lane = (IRRef)(ir-as->ir)-ir->op1;
+	as->ir[ir->op1].prev = REGSP_HINT(RID_FPRET);
+	ir->prev = REGSP_HINT((Reg)(RID_D0+lane));
+	continue;
+      }
+#endif
       switch ((ir-1)->o) {
 #if LJ_SOFTFP && LJ_TARGET_ARM
       case IR_SLOAD: case IR_ALOAD: case IR_HLOAD: case IR_ULOAD: case IR_VLOAD:
@@ -2908,6 +3058,13 @@ static void asm_setup_regsp(ASMState *as)
 #endif
       /* fallthrough */
       case IR_CALLN: case IR_CALLL: case IR_CALLS: case IR_CALLXS:
+#if LJ_TARGET_ARM64
+        if (irt_isfp((ir-1)->t) && irt_isfp(ir->t)) {
+          (ir-1)->prev = REGSP_HINT(RID_FPRET);
+          ir->prev = REGSP_HINT(RID_D1);
+          continue;
+        }
+#endif
 #if LJ_SOFTFP
       case IR_MIN: case IR_MAX:
 #endif
@@ -3063,6 +3220,9 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   ASMState *as = &as_;
 #if LJ_TARGET_ARM64
   IRRef arm64_semantic_nins;
+  int arm64_forl_direction = 0, arm64_postra_forl_direction = 0;
+  jit_State arm64_root_state;
+  const jit_State *arm64_admit_state = J;
 #endif
 
   /* Remove nops/renames left over from ASM restart due to LJ_TRERR_MCODELM. */
@@ -3076,6 +3236,20 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   }
 
 #if LJ_TARGET_ARM64
+  /* A terminal CALLT has already replaced the root function in the VM's
+  ** physical frame by the child. Admission still validates the trace's
+  ** source prototype, which remains pinned by its start-pt and IR roots. */
+  if (bc_op(T->startins) == BC_FUNCF) {
+    GCobj *startpt = trace_startptgco_acq(T);
+    if (!startpt || !checkptrGC(startpt) ||
+	startpt->gch.gct != (uint32_t)~LJ_TPROTO)
+	lj_trace_err(J, LJ_TRERR_NYIIR);
+    if (J->pt != gco2pt(startpt)) {
+      arm64_root_state = *J;
+      arm64_root_state.pt = gco2pt(startpt);
+      arm64_admit_state = &arm64_root_state;
+    }
+  }
   {
     LJArm64IRReject reject;
     if (J->parent != 0) {
@@ -3089,19 +3263,21 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
       asm_arm64_side_parent_result(J,
 	lj_trace_arm64_side_parent_capture(J));
       if (LJ_UNLIKELY(!lj_trace_arm64_side_parent_snapshot(
-	    J, &as->side_parent_snapshot)))
+	J, &as->side_parent_snapshot))) {
 	lj_trace_err(J, LJ_TRERR_RETRY);
+	  }
       asm_arm64_side_ir_view_init(J, T, T->ir, T->nins,
 	J->parent, J->exitno, &as->side_parent_snapshot, &sideview);
-      if (LJ_UNLIKELY(!lj_asm_arm64_side_scalar_ir_admit(
+	if (LJ_UNLIKELY(!lj_asm_arm64_side_scalar_ir_admit(
 	    J, T, &sideview, &reject))) {
-	setintV(&J->errinfo, (int32_t)reject.op);
-	lj_trace_err_info(J, LJ_TRERR_NYIIR);
-      }
+	  setintV(&J->errinfo, (int32_t)reject.op);
+	  lj_trace_err_info(J, LJ_TRERR_NYIIR);
+	}
 #if defined(LJ_TRACE_TEST_HELPERS) && defined(LJ_ARM64_SIDE_ASM_TEST)
       asm_test_side_probe_capture(J);
 #endif
-    } else if (LJ_UNLIKELY(!lj_asm_arm64_ir_admit(J, T, &reject))) {
+    } else if (LJ_UNLIKELY(!lj_asm_arm64_ir_admit(
+	  arm64_admit_state, T, &reject))) {
       /* Use the established deterministic assembler error. The exact
       ** rejected opcode remains available through errinfo; CALL helper IDs
       ** and shape details are exposed by the pure admission result. */
@@ -3305,38 +3481,53 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
       ** recorder trace; RENAME/NOP capacity lies beyond this semantic view. */
       finalview.ir = finalir;
       finalview.nins = arm64_semantic_nins;
-      if (LJ_UNLIKELY(!lj_asm_arm64_ir_admit(J, &finalview, &reject))) {
+      if (LJ_UNLIKELY(!(bc_op(T->startins) == BC_FORL ?
+	lj_asm_arm64_forl_ir_admit(arm64_admit_state, &finalview,
+				   &reject, &arm64_forl_direction) :
+	lj_asm_arm64_ir_admit(arm64_admit_state, &finalview, &reject)))) {
 	setintV(&J->errinfo, (int32_t)reject.op);
 	lj_trace_err_info(J, LJ_TRERR_NYIIR);
       }
 
       postraview.ir = finalir;
       postraview.owner = T;
+#if LJ_HASFFI
       postraview.cts = ctype_ctsG(J2G(J));
+#endif
       postraview.snap = T->snap;
       postraview.snapmap = T->snapmap;
-      postraview.proto_bc = proto_bc(J->pt);
-      postraview.proto = J->pt;
+      postraview.proto_bc = proto_bc(arm64_admit_state->pt);
+      postraview.proto = arm64_admit_state->pt;
       postraview.startpc = J->startpc;
       postraview.nins = finalnins;
       postraview.nk = T->nk;
       postraview.nsnap = T->nsnap;
       postraview.nsnapmap = T->nsnapmap;
       postraview.spadjust = T->spadjust;
-      postraview.proto_sizebc = J->pt->sizebc;
-      postraview.proto_numparams = J->pt->numparams;
+      postraview.proto_sizebc = arm64_admit_state->pt->sizebc;
+      postraview.proto_numparams = arm64_admit_state->pt->numparams;
       postraview.root_topslot = T->topslot;
       postraview.startins = T->startins;
       postraview.base_delta = (uint8_t)(J->baseslot-2u);
       postraview.owner_private = 1;
-      if (LJ_UNLIKELY(!lj_asm_arm64_postra_admit(
-	    &postraview, &validated_semantic_nins) ||
+      if (LJ_UNLIKELY(!(bc_op(T->startins) == BC_FORL ?
+	lj_asm_arm64_forl_postra_admit(&postraview,
+				       &validated_semantic_nins,
+				       &arm64_postra_forl_direction) :
+	lj_asm_arm64_postra_admit(&postraview, &validated_semantic_nins)) ||
+	  arm64_postra_forl_direction != arm64_forl_direction ||
 	  validated_semantic_nins != arm64_semantic_nins)) {
 	setintV(&J->errinfo, (int32_t)IR_RENAME);
 	lj_trace_err_info(J, LJ_TRERR_NYIIR);
       }
       if (bc_op(T->startins) == BC_FORL)
-	trace_arm64_admission_rel(T, TRACE_ARM64_INT_FORL_ADMITTED);
+	trace_arm64_admission_rel(T, arm64_forl_direction == 0 ?
+	  TRACE_ARM64_INT_FORL_ADMITTED :
+	  (TRACE_ARM64_NUM_FORL_ADMITTED |
+	   (arm64_forl_direction > 0 ? TRACE_ARM64_NUM_FORL_ASCENDING :
+	    TRACE_ARM64_NUM_FORL_DESCENDING)));
+      else if (bc_op(T->startins) == BC_ITERL)
+	trace_arm64_admission_rel(T, TRACE_ARM64_ITERL_ADMITTED);
       else if (bc_op(T->startins) == BC_FUNCF)
 	trace_arm64_admission_rel(T, TRACE_ARM64_TRUE_FUNCF_ADMITTED);
       else
@@ -3353,14 +3544,20 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
 #if LJ_TARGET_ARM64
   else {
     MCode *certified_parent_mcode = NULL;
+    MCode *tail_target_mcode = NULL;
     MCode *tail_pc;
     if (J->parent != 0) {
       asm_arm64_side_parent_result(J,
 	lj_trace_arm64_side_parent_revalidate(J));
-      if (LJ_UNLIKELY(T->link != J->arm64_side_parent.parent ||
-	    as->parent != J->arm64_side_parent.body))
+      if (T->link == J->arm64_side_parent.parent)
+	tail_target_mcode = J->arm64_side_parent.mcode;
+      else if (T->link == J->arm64_side_parent.root)
+	tail_target_mcode = J->arm64_side_parent.rootmcode;
+      if (LJ_UNLIKELY(tail_target_mcode == NULL ||
+	    as->parent != J->arm64_side_parent.body)) {
 	lj_trace_err(J, LJ_TRERR_RETRY);
-      certified_parent_mcode = J->arm64_side_parent.mcode;
+	}
+      certified_parent_mcode = tail_target_mcode;
     }
     tail_pc = asm_tail_fixup(as, T->link, certified_parent_mcode);
     (void)tail_pc;

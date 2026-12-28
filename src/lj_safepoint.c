@@ -28,7 +28,8 @@
 
 #ifdef LJ_TRACE_TEST_HELPERS
 static TGState *safepoint_test_signal_pause_tg;
-static uint32_t safepoint_test_signal_pause_armed;
+enum { SIGNAL_AFTER_REQMASK = 1, SIGNAL_AFTER_POLL };
+static uint32_t safepoint_test_signal_pause_stage;
 static uint32_t safepoint_test_signal_pause_waiting;
 static uint32_t safepoint_test_signal_pause_release;
 static uint32_t safepoint_test_signal_resumed_poll_store_count;
@@ -38,7 +39,7 @@ static uint32_t safepoint_test_signal_clean_before_leave_count;
 void lj_safepoint_test_signal_pause_reset(void)
 {
   la_storeptr_rel((void **)&safepoint_test_signal_pause_tg, NULL);
-  la_store32_rel(&safepoint_test_signal_pause_armed, 0);
+  la_store32_rel(&safepoint_test_signal_pause_stage, 0);
   la_store32_rel(&safepoint_test_signal_pause_waiting, 0);
   la_store32_rel(&safepoint_test_signal_pause_release, 0);
   la_store32_rel(&safepoint_test_signal_resumed_poll_store_count, 0);
@@ -46,13 +47,23 @@ void lj_safepoint_test_signal_pause_reset(void)
   la_store32_rel(&safepoint_test_signal_clean_before_leave_count, 0);
 }
 
-void lj_safepoint_test_signal_pause_arm(TGState *tg)
+static void safepoint_test_signal_arm(TGState *tg, uint32_t stage)
 {
   if (!tg)
     return;
   lj_safepoint_test_signal_pause_reset();
   la_storeptr_rel((void **)&safepoint_test_signal_pause_tg, tg);
-  la_store32_rel(&safepoint_test_signal_pause_armed, 1);
+  la_store32_rel(&safepoint_test_signal_pause_stage, stage);
+}
+
+void lj_safepoint_test_signal_pause_arm(TGState *tg)
+{
+  safepoint_test_signal_arm(tg, SIGNAL_AFTER_REQMASK);
+}
+
+void lj_safepoint_test_signal_pause_arm_after_poll(TGState *tg)
+{
+  safepoint_test_signal_arm(tg, SIGNAL_AFTER_POLL);
 }
 
 uint32_t lj_safepoint_test_signal_paused(void)
@@ -80,20 +91,28 @@ uint32_t lj_safepoint_test_signal_clean_before_leaves(void)
   return la_load32_acq(&safepoint_test_signal_clean_before_leave_count);
 }
 
-static int safepoint_test_signal_pause_after_reqmask(TGState *tg)
+static int safepoint_test_signal_pause(TGState *tg, uint32_t stage)
 {
   TGState *target = (TGState *)la_loadptr_acq(
 	(void *const *)&safepoint_test_signal_pause_tg);
-  uint32_t armed = 1;
-  if (target != tg ||
-      !la_cas32(&safepoint_test_signal_pause_armed, &armed, 0,
-		LA_ACQ_REL, LA_ACQ))
+  if (target != tg || !la_cas32(&safepoint_test_signal_pause_stage, &stage, 0,
+				LA_ACQ_REL, LA_ACQ))
     return 0;
   la_store32_rel(&safepoint_test_signal_pause_waiting, 1);
   while (la_load32_acq(&safepoint_test_signal_pause_release) == 0)
     la_cpu_pause();
   la_store32_rel(&safepoint_test_signal_pause_waiting, 0);
   return 1;
+}
+
+static int safepoint_test_signal_pause_after_reqmask(TGState *tg)
+{
+  return safepoint_test_signal_pause(tg, SIGNAL_AFTER_REQMASK);
+}
+
+static int safepoint_test_signal_pause_after_poll(TGState *tg)
+{
+  return safepoint_test_signal_pause(tg, SIGNAL_AFTER_POLL);
 }
 
 static void safepoint_test_signal_note_resumed_poll(TGState *tg, int paused)
@@ -130,6 +149,7 @@ static void safepoint_test_signal_note_before_leader_leave(global_State *g,
 }
 #else
 #define safepoint_test_signal_pause_after_reqmask(tg) ((void)(tg), 0)
+#define safepoint_test_signal_pause_after_poll(tg) ((void)(tg), 0)
 #define safepoint_test_signal_note_resumed_poll(tg, paused) \
   ((void)(tg), (void)(paused))
 #define safepoint_test_signal_note_consumed_clear(tg, epoch) \
@@ -208,6 +228,23 @@ static int safepoint_wait_consumed_ack(TGState *tg, uint32_t actions)
     global_State *g = tg->gl;
     uint32_t tid = lj_tg_tid_acq(tg);
     uint32_t leader = g ? gc2_hs_leader_acq(g) : 0;
+#if LJ_HASJIT
+    /* EXIT_TRACES marks an owner-local recorder asynchronously aborted, except
+    ** at PUBLISH where the irreversible suffix must finish. Let the protected
+    ** trace-state machine consume RECERR or complete PUBLISH and release the
+    ** token before waiting for the flush leader, which needs that same token.
+    ** Keep poll armed so the next interpreter/native-return boundary still
+    ** waits for the global action to finish. */
+    if (g && (actions & LJ_GC2_HS_EXIT_TRACES) &&
+	tg == lj_thr_get_tg_fallback(g)) {
+      lua_State *owner = lj_tg_load_cur_L(tg);
+      jit_State *J = G2J(g);
+      TraceState state = lj_trace_state_load(J);
+      if (owner && lj_jit_token_held_l(owner, J) &&
+	  (lj_trace_state_aborted(state) || state == LJ_TRACE_PUBLISH))
+	return 0;
+    }
+#endif
     /* A trace-flush leader can re-enter native boundaries while it runs
     ** leader-owned actions such as JIT dump events. It must not wait for its
     ** own consumed poll: only the leader can clear that poll after the action
@@ -1165,6 +1202,8 @@ static uint32_t safepoint_signal_late(global_State *g, uint32_t actions,
     {
       int test_paused = safepoint_test_signal_pause_after_reqmask(tg);
       lj_tg_poll_rel(tg, 1);  /* 05 section 5.4.2 signal word. */
+      if (!test_paused)
+	test_paused = safepoint_test_signal_pause_after_poll(tg);
       safepoint_test_signal_note_resumed_poll(tg, test_paused);
     }
     /* Paired with the native owner close->poll fence. This is the Dekker edge

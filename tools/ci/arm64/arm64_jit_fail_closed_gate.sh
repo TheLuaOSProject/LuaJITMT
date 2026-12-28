@@ -15,6 +15,7 @@ LJ_TEST_ROOT="$root" sh "$root/tools/ci/gcobj_alignment_contract.sh"
 jobs=${JOBS:-${MAKE_JOBS:-$(sysctl -n hw.logicalcpu 2>/dev/null || echo 2)}}
 minver=${MACOSX_DEPLOYMENT_TARGET:-13.0}
 xcflags='-DLUAJIT_MT_ARM64_BOOTSTRAP -DLUAJIT_MT_ARM64_JIT_EXPERIMENTAL -DLUA_USE_ASSERT -DLJ_ARM64_EMIT_TEST_HELPERS -DLJ_TRACE_TEST_HELPERS'
+ordinary_xcflags='-DLUAJIT_MT_ARM64_BOOTSTRAP -DLUAJIT_MT_ARM64_JIT_EXPERIMENTAL -DLUA_USE_ASSERT'
 # Nested shared contracts must restore the enclosing archive's complete helper
 # profile before the next fixture consumes it.
 LJ_TEST_RESTORE_XCFLAGS=$xcflags
@@ -26,7 +27,7 @@ archive=$root/src/libluajit.a
 vm_object=$root/src/lj_vm.o
 lua_path="$root/tests/lib/?.lua;$root/src/?.lua;$root/src/jit/?.lua;;"
 
-lj_ci_set_restore '-arch arm64' "$xcflags"
+lj_ci_set_restore '-arch arm64' "$ordinary_xcflags"
 lj_ci_build_profile arm64 '-arch arm64' "$xcflags" experimental
 
 for artifact in "$luajit" "$archive" "$vm_object"; do
@@ -83,8 +84,14 @@ LJ_TEST_ROOT="$root" sh "$root/tools/ci/jit_hotcount_generation_contract.sh"
 LJ_TEST_ROOT="$root" sh "$root/tools/ci/jit_recorder_safepoint_contract.sh"
 LJ_TEST_ROOT="$root" sh "$root/tools/ci/arm64/arm64_jit_ir_admission_contract.sh"
 LJ_TEST_ROOT="$root" sh "$root/tools/ci/arm64/arm64_jit_scalar_capability_contract.sh"
+LJ_TEST_ROOT="$root" sh "$root/tools/ci/arm64/arm64_jit_integer_modulo_contract.sh"
+LJ_TEST_ROOT="$root" sh "$root/tools/ci/arm64/arm64_jit_numeric_tostr_contract.sh"
 LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
   sh "$root/tools/ci/arm64/arm64_jit_lua_leaf_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+  sh "$root/tools/ci/arm64/arm64_jit_open_callm_exits_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+  sh "$root/tools/ci/arm64/arm64_jit_callm_dead_numeric_contract.sh"
 LJ_TEST_ROOT="$root" sh "$root/tools/ci/arm64/arm64_jit_numeric_spills_contract.sh"
 LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
   sh "$root/tools/ci/arm64/arm64_jit_bitops_contract.sh"
@@ -100,6 +107,15 @@ LJ_ARM64_STRING_LEN_RESTORE_XCFLAGS="$xcflags" \
 LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
 LJ_ARM64_STRING_BYTE_RESTORE_XCFLAGS="$xcflags" \
   sh "$root/tools/ci/arm64/arm64_jit_string_byte_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+LJ_ARM64_STRING_SUB_RESTORE_XCFLAGS="$xcflags" \
+  sh "$root/tools/ci/arm64/arm64_jit_string_sub_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+LJ_ARM64_TOSTRING_RESTORE_XCFLAGS="$xcflags" \
+  sh "$root/tools/ci/arm64/arm64_jit_tostring_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+LJ_ARM64_TONUMBER_RESTORE_XCFLAGS="$xcflags" \
+  sh "$root/tools/ci/arm64/arm64_jit_tonumber_contract.sh"
 LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
   sh "$root/tools/ci/arm64/arm64_jit_rooted_store_contract.sh"
 LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
@@ -135,6 +151,12 @@ LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
   sh "$root/tools/ci/arm64/arm64_jit_funcf_record_contract.sh"
 LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
   sh "$root/tools/ci/arm64/arm64_jit_native_forl_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+  sh "$root/tools/ci/arm64/arm64_jit_forl_boundary_sides_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+  sh "$root/tools/ci/arm64/arm64_jit_iterl_source_contract.sh"
+LJ_TEST_ROOT="$root" LJ_TEST_RUN_LOCK_HELD=1 \
+  sh "$root/tools/ci/arm64/arm64_jit_iterl_contract.sh"
 
 # The native-loop tranche may be landed independently of this umbrella gate.
 # Run its executable proof automatically once the companion contract exists.
@@ -232,7 +254,9 @@ done
 
 # Nested contracts select their own profiles. Re-establish this gate's exact
 # profile before the final runtime and linked-fixture checks.
-lj_ci_build_profile arm64 '-arch arm64' "$xcflags" final-runtime
+# Recorder completion hooks are part of the final linked safepoint fixture.
+# Earlier bound contracts retain their original profile above.
+lj_ci_build_profile arm64 '-arch arm64' "$xcflags -DLJ_GC2_TEST_HELPERS" final-runtime
 env LUA_PATH="$lua_path" "$luajit" -e '
 assert(jit.status() == true, "experimental build did not admit JIT APIs")
 local util = require("jit.util")
@@ -264,5 +288,5 @@ env LUA_PATH="$lua_path" "$luajit" "$root/tests/vm/t-upvalue-identity.lua"
 env LJ_TEST_ROOT="$root" LUA_PATH="$lua_path" "$luajit" "$root/tests/jit/t-jit-cell-loops.lua"
 env LJ_TEST_ROOT="$root" LUA_PATH="$lua_path" "$luajit" "$root/tests/jit/t-native-coverage.lua"
 
-LJ_CI_RESTORE_NEEDED=0
+lj_ci_restore '-arch arm64' "$ordinary_xcflags"
 echo "arm64_jit_fail_closed_gate OK: scalar LOOP/FORL/FUNCF, bitops, rooted effects, first-side entry, generic FFI and lifecycle contracts sound"

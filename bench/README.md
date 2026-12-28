@@ -38,3 +38,26 @@ Save both JIT modes together for later comparison.
 Without `BASELINE_OUT`, the script writes `bench/baseline_<host>.csv`.
 `bench/run.sh baseline src/luajit` writes separate JIT and interpreter
 CSVs. These machine-specific results are ignored by Git.
+
+## Comparing JIT coverage across targets
+
+Run the same probes on x64 and experimental macOS ARM64 builds. These
+compare results with the interpreter and report trace activity. They
+do not measure throughput.
+
+    export LUA_PATH='src/?.lua;;'
+    src/luajit bench/jit-parity.lua
+    src/luajit bench/jit-topology-probe.lua
+
+The aggregate probe calls a small native library with a second Lua worker
+present. Build the library for the same architecture as the executable.
+For example, on Linux x64 use the following commands.
+
+    work=$(mktemp -d)
+    cc -O2 -shared -fPIC tests/ffi/t-ffi-callxs-sysv-small-aggregate-lib.c \
+      -o "$work/ljmt-aggregate.so"
+    src/luajit bench/jit-aggregate-probe.lua "$work/ljmt-aggregate.so"
+
+On macOS, use `-dynamiclib` and a `.dylib` output path. A root exit proves
+that execution reached native code for that trace. A zero count alone
+cannot tell you why no exit was observed.
