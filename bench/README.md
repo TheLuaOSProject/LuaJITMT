@@ -15,6 +15,11 @@ missing or the geometric mean exceeds `BENCH_GEOMEAN_MAX` (default 1.10).
 The default column, `jit_ns_per_op`, enables the JIT. The interpreter
 comparison runs both executables with `-joff`.
 
+The single-thread harness reports the fastest positive CPU time from five
+runs. Increase `BENCH_SCALE` if the workload finishes below the timer's
+resolution. Comparisons reject duplicate workloads, malformed rows,
+non-finite timings and different sets of workloads across samples.
+
 ## Focused and multithreaded runs
 
     BENCH_FILTER=tab_hash BENCH_SCALE=0.1 bench/run.sh compare "$stock" src/luajit

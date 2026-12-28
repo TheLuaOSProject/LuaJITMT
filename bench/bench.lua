@@ -6,8 +6,8 @@ local clock = os.clock
 local getenv = os.getenv
 local floor = math.floor
 local benches = {}
-local scale = tonumber(getenv("BENCH_SCALE")) or 1
-if scale <= 0 then scale = 1 end
+local scale = tonumber(getenv("BENCH_SCALE") or "1")
+assert(scale and scale > 0 and scale < math.huge, "expected a positive BENCH_SCALE")
 local function bench(name, iters, fn, setup)
   iters = floor(iters * scale + 0.5)
   if iters < 1 then iters = 1 end
@@ -167,6 +167,7 @@ bench("sbuf_format", 2e6, function(n)
 end)
 
 local filter = arg and arg[1]
+local matched = false
 local gc_mode = getenv("BENCH_GC_MODE")
 if gc_mode == "generational" or gc_mode == "incremental" then
   require("threading").gcmode(gc_mode)
@@ -175,6 +176,7 @@ collectgarbage("collect")
 print(string.format("%-18s %12s %10s", "benchmark", "total_s", "ns/op"))
 for _, b in ipairs(benches) do
   if not filter or b.name:find(filter, 1, true) then
+    matched = true
     local best = math.huge
     -- Build benchmark-local fixtures only for selected cases. Filtered runs are
     -- used for focused stock comparisons, so unrelated live objects and traces
@@ -185,8 +187,10 @@ for _, b in ipairs(benches) do
       local t0 = clock()
       b.fn(b.iters, fixture)
       local dt = clock() - t0
-      if dt < best then best = dt end
+      if dt > 0 and dt < best then best = dt end
     end
+    assert(best < math.huge, b.name .. " below timer resolution, increase BENCH_SCALE")
     print(string.format("%-18s %12.4f %10.2f", b.name, best, best / b.iters * 1e9))
   end
 end
+assert(matched, "no matching benchmarks for " .. tostring(filter))

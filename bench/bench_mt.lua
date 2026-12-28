@@ -10,11 +10,13 @@ local wall = assert(th.now, "bench_mt.lua requires threading.now()")
 local floor = math.floor
 local getenv = os.getenv
 
-local NT = tonumber(arg and arg[1]) or th.cpucount()
-assert(NT >= 1 and NT == floor(NT), "expected a positive integer thread count")
+local NT = tonumber(arg and arg[1] or th.cpucount())
+assert(NT and NT >= 1 and NT < math.huge and NT == floor(NT),
+       "expected a positive integer thread count")
 local filter = arg and arg[2]
-local scale = tonumber(getenv("BENCH_SCALE")) or 1
-if scale <= 0 then scale = 1 end
+local matched = false
+local scale = tonumber(getenv("BENCH_SCALE") or "1")
+assert(scale and scale > 0 and scale < math.huge, "expected a positive BENCH_SCALE")
 local gc_stat_keys = {
   "cycle_starts",
   "major_cycle_starts",
@@ -116,11 +118,13 @@ end
 
 local function skip(name, why)
   if filter and not name:find(filter, 1, true) then return end
+  matched = true
   print(string.format("%-22s %2d thr skipped: %s", name, NT, why))
 end
 
 local function run(name, perthread_ops, mkworker, setup)
   if filter and not name:find(filter, 1, true) then return end
+  matched = true
   perthread_ops = scaled_ops(perthread_ops)
   collectgarbage("collect")
   local shared = setup and setup() or nil
@@ -146,7 +150,7 @@ local function run(name, perthread_ops, mkworker, setup)
     sum = sum + (r or 0)
   end
   local dt = wall() - t0
-  if dt <= 0 then dt = 1e-9 end
+  assert(dt > 0, name .. " below timer resolution, increase BENCH_SCALE")
   local total_ops = perthread_ops * NT
   local gc_after = snapshot_gc_stats()
   local p99, samples = poll_ack_p99_delta(gc_before, gc_after)
@@ -276,5 +280,6 @@ run("gc_churn-MT", 2e6, function(id, _, n)
   return #keep
 end)
 
+assert(matched, "no matching benchmarks for " .. tostring(filter))
 print(("-"):rep(72))
 print_gc_stats()

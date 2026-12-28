@@ -166,6 +166,36 @@ local function run_bench_regression(t)
     "first 1 10\nsecond 1 20\n", "first 1 50\nsecond 1 40\n")
   assert_compare_ok("baseline self-compare",
                     bench_csv.compare(base_csv, base_csv))
+  local crlf = base_csv:gsub("\n", "\r\n")
+  assert_compare_ok("Windows baseline",
+    bench_csv.compare(crlf, base_csv, { column = "interp_ns_per_op" }))
+
+  local function rejects(message, fn, ...)
+    local ok, err = pcall(fn, ...)
+    assert(not ok and tostring(err):find(message, 1, true),
+           "expected " .. message .. ", got " .. tostring(err))
+  end
+  rejects("duplicate benchmark first", bench_csv.parse_csv,
+          base_csv .. "first,1,1,1,1\n")
+  rejects("duplicate benchmark column", bench_csv.parse_csv,
+          "benchmark,ns,ns\nfirst,1,1\n")
+  rejects("wrong number", bench_csv.parse_csv, base_csv .. "truncated,1\n")
+  rejects("malformed benchmark row", bench_csv.parse_bench_text,
+          "first 1 10\nsecond 1\n")
+  rejects("duplicate benchmark first", bench_csv.parse_bench_text,
+          "first 1 10\nfirst 1 11\n")
+  rejects("invalid ns/op", bench_csv.parse_bench_text, "first 1 1e999\n")
+  rejects("added benchmark second", bench_csv.baseline_csv_from_text,
+          "first 1 10\n", "first 1 10\nsecond 1 11\n")
+  rejects("missing benchmark second", bench_csv.split_baseline_csv,
+          "first 1 10\nsecond 1 11\n", "first 1 10\n")
+  rejects("invalid geometric mean limit", bench_csv.compare,
+          base_csv, base_csv, { max = "typo" })
+  local invalid = rewrite_benchmark_csv(base_csv, function(cols)
+    cols[3] = "1e999"
+  end)
+  assert_compare_error("infinite baseline", bench_csv.compare(invalid, base_csv),
+                       "non-finite")
 
   local bad_csv = rewrite_benchmark_csv(base_csv, function(cols)
     cols[3] = ("%.2f"):format(assert(tonumber(cols[3])) * 2)
@@ -259,15 +289,15 @@ local function run_bench_regression(t)
     "lj-bench-jit.txt",
     "lj-bench-interp.txt",
     "lj-bench-baseline.csv",
-    "lj-bench-aux-jit.csv",
-    "lj-bench-aux-interp.csv"
-  }, function(mini, jit_txt, interp_txt, out_csv, aux_jit_csv, aux_interp_csv)
+    "lj-bench-jit.csv",
+    "lj-bench-interp.csv"
+  }, function(mini, jit_txt, interp_txt, out_csv, jit_csv, interp_csv)
     local luajit = shell_quote(t:path("src", "luajit"))
     local lua_path = "LUA_PATH=" .. shell_quote(runtime.lua_path(t))
     local cli = shell_quote(t:path("bench", "bench_csv_cli.lua"))
     local run_baseline = shell_quote(t:path("bench", "run_baseline.sh"))
     local compare_baseline = shell_quote(t:path("bench", "compare_baseline.sh"))
-    local aux_run = shell_quote(t:path("bench", "run.sh"))
+    local run = shell_quote(t:path("bench", "run.sh"))
 
     write_mini_benchmark(mini)
     write_file(jit_txt, capture_command(luajit .. " " .. shell_quote(mini),
@@ -300,15 +330,15 @@ local function run_bench_regression(t)
     assert_compare_ok("benchmark CLI run-baseline self-compare",
                       bench_csv.compare(t:read(out_csv), t:read(out_csv)))
 
-    local cli_aux = capture_command(lua_path .. " " .. luajit .. " " ..
-                                      cli .. " aux-baseline " ..
-                                      luajit .. " " .. shell_quote(mini) ..
-                                      " " .. shell_quote(aux_jit_csv) ..
-                                      " " .. shell_quote(aux_interp_csv),
-                                    { timeout = "20s", stderr = true })
-    assert(cli_aux:find("wrote baseline CSVs", 1, true))
-    assert(t:read(aux_jit_csv):find("jit_ns_per_op", 1, true))
-    assert(t:read(aux_interp_csv):find("interp_ns_per_op", 1, true))
+    local split = capture_command(lua_path .. " " .. luajit .. " " ..
+                                  cli .. " split-baseline " ..
+                                  luajit .. " " .. shell_quote(mini) ..
+                                  " " .. shell_quote(jit_csv) ..
+                                  " " .. shell_quote(interp_csv),
+                                  { timeout = "20s", stderr = true })
+    assert(split:find("wrote baseline CSVs", 1, true))
+    assert(t:read(jit_csv) == "benchmark,jit_ns_per_op\nmini_loop,10.00\n")
+    assert(t:read(interp_csv) == "benchmark,interp_ns_per_op\nmini_loop,20.00\n")
 
     capture_command("BASELINE_BENCH_LUA=" .. shell_quote(mini) ..
                     " BASELINE_OUT=" .. shell_quote(out_csv) .. " " ..
@@ -323,11 +353,11 @@ local function run_bench_regression(t)
                                         { timeout = "20s", stderr = true })
     assert(compare_out:find("PASS: geomean", 1, true))
 
-    local aux_compare = capture_command(
+    local comparison = capture_command(
       "BENCH_SCALE=0.0001 BENCH_FILTER=arith_loop BENCH_GEOMEAN_MAX=1000 " ..
-        aux_run .. " compare " .. luajit .. " " .. luajit,
+        run .. " compare " .. luajit .. " " .. luajit,
       { timeout = "20s", stderr = true })
-    assert(aux_compare:find("geomean", 1, true))
+    assert(comparison:find("geomean", 1, true))
   end)
   print("M9 benchmark regression accounting behavior passed")
 end

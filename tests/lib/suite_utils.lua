@@ -29,8 +29,9 @@ local function read_raw_file(path, missing_ok)
   local f, err = io.open(path, "rb")
   if not f and missing_ok then return nil, err end
   if not f then error(path .. ": " .. err, 2) end
-  local data = f:read("*a")
+  local data, rerr = f:read("*a")
   f:close()
+  if not data then error(path .. ": " .. tostring(rerr), 2) end
   return data
 end
 
@@ -52,8 +53,9 @@ function M.write_file(path, data, mode)
   local f, err = io.open(path, mode or "wb")
   if not f then error(path .. ": " .. err, 2) end
   local ok, werr = f:write(data)
-  f:close()
+  local closed, cerr = f:close()
   if not ok then error(path .. ": " .. tostring(werr), 2) end
+  if not closed then error(path .. ": " .. tostring(cerr), 2) end
   return path
 end
 

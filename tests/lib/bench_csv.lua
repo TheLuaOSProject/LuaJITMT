@@ -10,12 +10,27 @@ end
 
 local function header_map(header)
   local map = {}
-  for i = 1, #header do map[header[i]] = i end
+  for i, name in ipairs(header) do
+    assert(name ~= "", "empty benchmark column")
+    assert(not map[name], "duplicate benchmark column " .. name)
+    map[name] = i
+  end
   return map
 end
 
 local function lines(data)
-  return (data .. "\n"):gmatch("(.-)\n")
+  return (data:gsub("\r\n", "\n") .. "\n"):gmatch("(.-)\n")
+end
+
+local function add_row(parsed, row)
+  assert(row.name ~= "", "missing benchmark name")
+  assert(not parsed.by_name[row.name], "duplicate benchmark " .. row.name)
+  parsed.rows[#parsed.rows + 1] = row
+  parsed.by_name[row.name] = row
+end
+
+local function positive(value)
+  return value and value > 0 and value < math.huge
 end
 
 local function row_value(row, header, column)
@@ -37,14 +52,13 @@ function M.parse_csv(data)
       else
         local row = { cols = split_csv(line) }
         row.name = row.cols[1]
-        if row.name and row.name ~= "" then
-          parsed.rows[#parsed.rows + 1] = row
-          parsed.by_name[row.name] = row
-        end
+        assert(#row.cols == #parsed.header.cols,
+               "wrong number of benchmark columns for " .. row.name)
+        add_row(parsed, row)
       end
     end
   end
-  if not parsed.header then error("empty benchmark CSV", 2) end
+  if #parsed.rows == 0 then error("empty benchmark CSV", 2) end
   return parsed
 end
 
@@ -59,29 +73,43 @@ end
 function M.parse_bench_text(data)
   local parsed = { rows = {}, by_name = {} }
   for line in lines(data) do
-    local name, total, ns = line:match("^%s*(%S+)%s+(%S+)%s+(%S+)%s*$")
-    if name and name ~= "benchmark" then
-      local row = {
-        name = name,
-        total_s = assert(tonumber(total), "non-numeric total_s for " .. name),
-        ns_per_op = assert(tonumber(ns), "non-numeric ns/op for " .. name)
-      }
-      parsed.rows[#parsed.rows + 1] = row
-      parsed.by_name[name] = row
+    if line:find("%S") and not line:match("^%s*benchmark%s+total_s%s+ns/op%s*$") then
+      local name, total, ns = line:match("^%s*([^,%s]+)%s+(%S+)%s+(%S+)%s*$")
+      assert(name, "malformed benchmark row " .. line)
+      total, ns = tonumber(total), tonumber(ns)
+      -- The text format rounds short elapsed times to four decimal places.
+      assert(total and total >= 0 and total < math.huge,
+             "invalid total_s for " .. name)
+      assert(positive(ns), "invalid ns/op for " .. name)
+      add_row(parsed, { name = name, total_s = total, ns_per_op = ns })
     end
   end
   if #parsed.rows == 0 then error("empty benchmark output", 2) end
   return parsed
 end
 
-function M.baseline_rows_from_text(jit_text, interp_text)
+function M.check_same_cases(first, other, label)
+  for name in pairs(first.by_name) do
+    assert(other.by_name[name], label .. " missing benchmark " .. name)
+  end
+  for name in pairs(other.by_name) do
+    assert(first.by_name[name], label .. " added benchmark " .. name)
+  end
+end
+
+local function parse_modes(jit_text, interp_text)
   local jit = M.parse_bench_text(jit_text)
   local interp = M.parse_bench_text(interp_text)
+  M.check_same_cases(jit, interp, "interpreter output")
+  return jit, interp
+end
+
+function M.baseline_rows_from_text(jit_text, interp_text)
+  local jit, interp = parse_modes(jit_text, interp_text)
   local rows = {}
   for i = 1, #jit.rows do
     local jrow = jit.rows[i]
     local irow = interp.by_name[jrow.name]
-    if not irow then error("interpreter output missing benchmark " .. jrow.name, 2) end
     rows[#rows + 1] = {
       jrow.name,
       ("%.4f"):format(jrow.total_s),
@@ -103,8 +131,7 @@ function M.baseline_csv_from_text(jit_text, interp_text)
   }, M.baseline_rows_from_text(jit_text, interp_text))
 end
 
-function M.ns_rows_from_text(data)
-  local parsed = M.parse_bench_text(data)
+local function ns_csv(parsed, column)
   local rows = {}
   for i = 1, #parsed.rows do
     local row = parsed.rows[i]
@@ -113,20 +140,23 @@ function M.ns_rows_from_text(data)
       ("%.2f"):format(row.ns_per_op)
     }
   end
-  return rows
+  return M.encode_csv({ "benchmark", column }, rows)
 end
 
 function M.ns_csv_from_text(data, column)
-  return M.encode_csv({
-    "benchmark",
-    column or "jit_ns_per_op"
-  }, M.ns_rows_from_text(data))
+  return ns_csv(M.parse_bench_text(data), column or "jit_ns_per_op")
+end
+
+function M.split_baseline_csv(jit_text, interp_text)
+  local jit, interp = parse_modes(jit_text, interp_text)
+  return ns_csv(jit, "jit_ns_per_op"), ns_csv(interp, "interp_ns_per_op")
 end
 
 function M.compare(base_csv, current_csv, opts)
   opts = opts or {}
   local column = opts.column or "jit_ns_per_op"
   local max = tonumber(opts.max or 1.10)
+  assert(positive(max), "invalid geometric mean limit")
   local base = M.parse_csv(base_csv)
   local current = M.parse_csv(current_csv)
   local result = {
@@ -165,9 +195,11 @@ function M.compare(base_csv, current_csv, opts)
     else
       local bval = tonumber(row_value(brow, base.header, column))
       local cval = tonumber(row_value(crow, current.header, column))
-      if not bval or not cval or bval <= 0 or cval <= 0 then
+      if not positive(bval) or not positive(cval) then
         result.errors[#result.errors + 1] =
-          "non-positive benchmark value for " .. name
+          "non-finite or non-positive benchmark value for " .. name
+      elseif not positive(cval / bval) then
+        result.errors[#result.errors + 1] = "invalid benchmark ratio for " .. name
       else
         local ratio = cval / bval
         result.rows[#result.rows + 1] = {

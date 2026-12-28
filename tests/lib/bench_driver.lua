@@ -46,14 +46,6 @@ function M.command_output(argv, opts)
   return utils.capture_command(cmd)
 end
 
-function M.write_file(path, data)
-  local f, err = io.open(path, "wb")
-  if not f then error(path .. ": " .. tostring(err), 2) end
-  local ok, werr = f:write(data)
-  f:close()
-  if not ok then error(path .. ": " .. tostring(werr), 2) end
-end
-
 function M.assert_file(path, what)
   local f = io.open(path, "rb")
   if f then f:close(); return end
@@ -81,67 +73,49 @@ function M.bench_text(bin, bench_lua, jitflag, opts)
   })
 end
 
-local function sample_count(opts)
-  local n = tonumber(opts and opts.samples or 1) or 1
-  if n < 1 then return 1 end
-  return math.floor(n)
-end
-
 function M.best_bench_text(bin, bench_lua, jitflag, opts)
   opts = opts or {}
-  local n = sample_count(opts)
-  if n == 1 then return M.bench_text(bin, bench_lua, jitflag, opts) end
-  local best, order = {}, {}
-  for _ = 1, n do
-    local parsed = bench_csv.parse_bench_text(M.bench_text(bin, bench_lua,
-                                                           jitflag, opts))
-    for i = 1, #parsed.rows do
-      local row = parsed.rows[i]
-      local cur = best[row.name]
-      if not cur then
-        order[#order + 1] = row.name
-        best[row.name] = {
-          total_s = row.total_s,
-          ns_per_op = row.ns_per_op
-        }
-      elseif row.ns_per_op < cur.ns_per_op then
-        cur.total_s = row.total_s
-        cur.ns_per_op = row.ns_per_op
+  local n = tonumber(opts.samples or 1)
+  assert(n and n >= 1 and n < math.huge and n == math.floor(n),
+         "expected a positive integer sample count")
+  local first = M.bench_text(bin, bench_lua, jitflag, opts)
+  if n == 1 then return first end
+  local best = bench_csv.parse_bench_text(first)
+  for sample = 2, n do
+    local next_run = M.bench_text(bin, bench_lua, jitflag, opts)
+    local parsed = bench_csv.parse_bench_text(next_run)
+    bench_csv.check_same_cases(best, parsed, "sample " .. sample)
+    for _, row in ipairs(parsed.rows) do
+      local cur = best.by_name[row.name]
+      if row.ns_per_op < cur.ns_per_op then
+        cur.total_s, cur.ns_per_op = row.total_s, row.ns_per_op
       end
     end
   end
   local out = {}
-  for i = 1, #order do
-    local name = order[i]
-    local row = best[name]
-    out[#out + 1] = ("%s %.6f %.6f"):format(name, row.total_s,
-                                            row.ns_per_op)
+  for _, row in ipairs(best.rows) do
+    out[#out + 1] = ("%s %.6f %.6f"):format(row.name, row.total_s, row.ns_per_op)
   end
   return table.concat(out, "\n") .. "\n"
 end
 
-function M.baseline_csv(bin, bench_lua, opts)
-  opts = opts or {}
-  local jit_text = M.bench_text(bin, bench_lua, nil, opts)
+local function run_modes(bin, bench_lua, opts)
+  M.assert_executable(bin, "benchmark LuaJIT binary")
+  M.assert_file(bench_lua, "benchmark harness")
+  local jit_text = M.bench_text(bin, bench_lua, "-jon", opts)
   local interp_text = M.bench_text(bin, bench_lua, "-joff", opts)
-  return bench_csv.baseline_csv_from_text(jit_text, interp_text)
+  return jit_text, interp_text
 end
 
 function M.write_baseline_csv(bin, bench_lua, out, opts)
-  M.assert_executable(bin, "baseline LuaJIT binary")
-  M.assert_file(bench_lua, "benchmark harness")
-  M.write_file(out, M.baseline_csv(bin, bench_lua, opts))
+  local data = bench_csv.baseline_csv_from_text(run_modes(bin, bench_lua, opts))
+  utils.write_file(out, data)
 end
 
-function M.write_aux_baselines(bin, bench_lua, jit_out, interp_out, opts)
-  opts = opts or {}
-  M.assert_executable(bin, "benchmark LuaJIT binary")
-  M.assert_file(bench_lua, "benchmark harness")
-  local jit_text = M.bench_text(bin, bench_lua, nil, opts)
-  local interp_text = M.bench_text(bin, bench_lua, "-joff", opts)
-  M.write_file(jit_out, bench_csv.ns_csv_from_text(jit_text, "jit_ns_per_op"))
-  M.write_file(interp_out,
-               bench_csv.ns_csv_from_text(interp_text, "interp_ns_per_op"))
+function M.write_split_baselines(bin, bench_lua, jit_out, interp_out, opts)
+  local jit, interp = bench_csv.split_baseline_csv(run_modes(bin, bench_lua, opts))
+  utils.write_file(jit_out, jit)
+  utils.write_file(interp_out, interp)
 end
 
 function M.compare_bins(old_bin, new_bin, bench_lua, opts)
@@ -149,7 +123,10 @@ function M.compare_bins(old_bin, new_bin, bench_lua, opts)
   M.assert_executable(old_bin, "old benchmark LuaJIT binary")
   M.assert_executable(new_bin, "new benchmark LuaJIT binary")
   M.assert_file(bench_lua, "benchmark harness")
-  local mode = opts.column == "interp_ns_per_op" and "-joff" or "-jon"
+  local column = opts.column or "jit_ns_per_op"
+  assert(column == "jit_ns_per_op" or column == "interp_ns_per_op",
+         "unknown benchmark column " .. column)
+  local mode = column == "interp_ns_per_op" and "-joff" or "-jon"
   return bench_csv.compare_bench_text(
     M.best_bench_text(old_bin, bench_lua, mode, opts),
     M.best_bench_text(new_bin, bench_lua, mode, opts),
