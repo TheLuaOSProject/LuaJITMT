@@ -73,9 +73,6 @@ LJ_FUNCA GCfunc *lj_func_newL_gc_forjit(lua_State *L, TValue *base,
 LJ_FUNCA GCfunc *lj_func_newL_gc1num_forjit(lua_State *L, TValue *base,
 					    GCproto *pt, GCfuncL *parent,
 					    int32_t slot, lua_Number n);
-#if defined(LJ_GC2_TEST_HELPERS) || defined(LJ_FUNC_TEST_HELPERS)
-LJ_FUNC GCupval *lj_func_test_openuv(lua_State *L, TValue *slot);
-#endif
 #ifdef LJ_FUNC_TEST_HELPERS
 typedef void (*LJFuncCapturedHook)(lua_State *L, GCfuncL *parent, uint32_t uv);
 LJ_FUNC void lj_func_test_set_captured_hook(LJFuncCapturedHook hook);
@@ -101,9 +98,8 @@ LJ_FUNC uint32_t lj_func_test_uvcell_bump_calls(void);
 LJ_FUNC void lj_func_test_reset_uvcell_bump_calls(void);
 LJ_FUNC void lj_func_test_fail_empty_uv_after(uint32_t nth);
 LJ_FUNC uint32_t lj_func_test_empty_uv_fail_remaining(void);
-LJ_FUNC void lj_func_test_fail_finduv_after(uint32_t nth);
-LJ_FUNC uint32_t lj_func_test_finduv_fail_remaining(void);
-LJ_FUNC void lj_func_test_collect_after_finduv(uint32_t nth);
+LJ_FUNC void lj_func_test_fail_capture_after(uint32_t nth);
+LJ_FUNC uint32_t lj_func_test_capture_fail_remaining(void);
 #endif
 LJ_FUNC void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *c);
 

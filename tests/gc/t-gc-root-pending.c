@@ -68,55 +68,6 @@ static int after_main_contains(global_State *g, GCobj *needle)
   return 0;
 }
 
-static const char legacy_probe_src[] =
-  "return function()\n"
-  "  local x = 0\n"
-  "  return function() return x end\n"
-  "end\n";
-
-static GCproto *first_child_proto(GCproto *pt)
-{
-  MSize i;
-  assert((pt->flags & PROTO_CHILD) != 0);
-  for (i = 0; i < pt->sizekgc; i++) {
-    GCobj *o = proto_kgc(pt, ~(ptrdiff_t)i);
-    if (o->gch.gct == ~LJ_TPROTO)
-      return gco2pt(o);
-  }
-  assert(0 && "missing child proto");
-  return NULL;
-}
-
-static GCfunc *top_lfunc(lua_State *L)
-{
-  GCfunc *fn;
-  assert(tvisfunc(L->top - 1));
-  fn = funcV(L->top - 1);
-  assert(isluafunc(fn));
-  return fn;
-}
-
-static GCproto *load_legacy_child_proto(lua_State *L)
-{
-  GCproto *child;
-  assert(luaL_loadstring(L, legacy_probe_src) == LUA_OK);
-  assert(lua_pcall(L, 0, 1, 0) == LUA_OK);
-  child = first_child_proto(funcproto(top_lfunc(L)));
-  child->flags2 &= ~(uint32_t)PROTO2_CELLUV;
-  proto_setlegacyuv(child);
-  assert(proto_legacyuv(child));
-  assert(!proto_celluv(child));
-  return child;
-}
-
-static GCupval *new_legacy_capture(lua_State *L, GCproto *pt, TValue *base)
-{
-  GCfunc *parent = top_lfunc(L);
-  GCfunc *fn = lj_func_newL_gc_forjit(L, base, pt, &parent->l);
-  assert(lj_funcL_nupvalues(&fn->l) == 1);
-  return func_uv_acq(&fn->l, 0);
-}
-
 static void test_explicit_flush(lua_State *L)
 {
   global_State *g = G(L);
@@ -383,51 +334,26 @@ static void test_attach_flushes_pending(lua_State *L)
   lj_tg_fini_thread(g, &extra);
 }
 
-static void test_closed_upvalue_relink_pending(lua_State *L)
+static void test_closed_upvalue_pending(lua_State *L)
 {
   global_State *g = G(L);
   TGState *tg = L2TG(L);
-  GCproto *child;
-  TValue slots[256];
-  TValue *slot;
+  GCfunc *read, *write;
   GCupval *uv;
-  GCupval *same;
-  uint32_t uvdesc;
-  uint8_t deadwhite;
+
   assert(tg != NULL);
+  lua_gc(L, LUA_GCSTOP, 0);
   (void)lj_gc_flush_root_pending(g);
-
-  child = load_legacy_child_proto(L);
-  (void)lj_gc_flush_root_pending(g);
-  child->flags2 &= ~(uint32_t)PROTO2_CELLUV;
-  proto_setlegacyuv(child);
-  uvdesc = proto_uv(child)[0];
-  assert((uvdesc & PROTO_UV_LOCAL) != 0);
-  slot = &slots[uvdesc & 0xffu];
-
-  setintV(slot, 17);
-  uv = new_legacy_capture(L, child, slots);
-  assert(!uv->closed);
-  assert(uvval(uv) == slot);
-  assert(!pending_contains(tg, obj2gco(uv)));
-  assert(!root_contains(g, obj2gco(uv)));
-  (void)lj_gc_flush_root_pending(g);
-
-  /* Legacy lookup recolored this cell and legacy close used the same header
-  ** color as a liveness verdict. GC2 owns both decisions, so an adversarial
-  ** stale other-white value must be observationally irrelevant. */
-  deadwhite = (uint8_t)(otherwhite(g) & LJ_GC_WHITES);
-  lj_obj_masksetgcflags(obj2gco(uv), LJ_GC_COLORS, deadwhite);
-  assert(isdead(g, obj2gco(uv)));
-  same = new_legacy_capture(L, child, slots);
-  assert(same == uv);
-  assert((lj_obj_gcflags(obj2gco(uv)) & LJ_GC_COLORS) == deadwhite);
-
-  lj_func_closeuv(L, slot);
-  assert(uv->closed);
-  assert(uvval(uv) == &uv->tv);
-  assert((lj_obj_gcflags(obj2gco(uv)) & LJ_GC_COLORS) == deadwhite);
-  assert(lj_gcroot_pending_hint_acq(g) != 0);
+  assert(luaL_loadstring(L,
+    "local x = {}\n"
+    "local function read() return x end\n"
+    "return read, function(v) x = v end\n") == LUA_OK);
+  assert(lua_pcall(L, 0, 2, 0) == LUA_OK);
+  read = funcV(L->top-2);
+  write = funcV(L->top-1);
+  uv = func_uv_acq(&read->l, 0);
+  assert(uv == func_uv_acq(&write->l, 0));
+  assert(uv->closed && uvval(uv) == &uv->tv);
   assert(pending_contains(tg, obj2gco(uv)));
   assert(!root_contains(g, obj2gco(uv)));
 
@@ -435,6 +361,13 @@ static void test_closed_upvalue_relink_pending(lua_State *L)
   assert(lj_tg_gcroot_pending_acq(tg) == NULL);
   assert(lj_gcroot_pending_hint_acq(g) == 0);
   assert(root_contains(g, obj2gco(uv)));
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  lua_pushvalue(L, -1);
+  lua_pushinteger(L, 42);
+  assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
+  lua_pushvalue(L, -2);
+  assert(lua_pcall(L, 0, 1, 0) == LUA_OK);
+  assert(lua_tointeger(L, -1) == 42);
   lua_settop(L, 0);
 }
 
@@ -450,7 +383,7 @@ int main(void)
   test_fullgc_flush(L);
   test_tls_only_tg_flush(L);
   test_attach_flushes_pending(L);
-  test_closed_upvalue_relink_pending(L);
+  test_closed_upvalue_pending(L);
   lua_close(L);
   return 0;
 }

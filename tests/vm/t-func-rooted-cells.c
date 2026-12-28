@@ -205,48 +205,6 @@ static void check_native_base(lua_State *L, uint32_t slot)
   lj_tg_store_jit_base(tg, old);
 }
 
-static void check_open_cell_refusal(lua_State *L, uint32_t slot)
-{
-#ifdef LJ_FUNC_TEST_HELPERS
-  GCobj *closed;
-  GCupval *open;
-  TValue *source, *out;
-  ptrdiff_t sourceoff;
-  uint64_t before;
-  uint32_t anchors = lj_tg_root_anchor_top_acq(L2TG(L));
-  uint32_t readers = gc2_smr_readers_acq(G(L));
-  uint64_t scratch1 = L2TG(L)->tmptv.u64;
-  uint64_t scratch2 = L2TG(L)->tmptv2.u64;
-  uint64_t scratch3 = L2TG(L)->tmptv3.u64;
-  lua_pushnumber(L, 777.25);
-  closed = gcV(L->base+slot);
-  sourceoff = savestack(L, L->top-1);
-  source = stackoff(L, sourceoff);
-  open = lj_func_test_openuv(L, source);
-  assert(open != NULL && mref_acq(open->v, TValue) == source);
-  setgcV(L, L->base+slot, obj2gco(open), LJ_TUPVAL);
-  lj_state_stack_pubtv(L, L, L->base+slot);
-  lua_pushliteral(L, "open-cell-output");
-  out = L->top-1;
-  before = tv_rawload_acq(out);
-  assert(!lj_func_getcell_rooted_try(L, L->base, slot, out));
-  assert(tv_rawload_acq(out) == before);
-  lua_pop(L, 1);
-  lua_pushnumber(L, 888.5);
-  before = tv_rawload_acq(L->base+slot);
-  assert(!lj_func_storecell_rooted_try(L, L->base, slot, L->top-1));
-  assert(tv_rawload_acq(L->base+slot) == before);
-  lua_pop(L, 1);
-  assert_clean(L, anchors, readers, scratch1, scratch2, scratch3);
-  lj_func_closeuv(L, source);
-  setgcV(L, L->base+slot, closed, LJ_TUPVAL);
-  lj_state_stack_pubtv(L, L, L->base+slot);
-  lua_pop(L, 1);
-#else
-  UNUSED(L); UNUSED(slot);
-#endif
-}
-
 int main(int argc, char **argv)
 {
   lua_State *L = luaL_newstate();
@@ -267,7 +225,6 @@ int main(int argc, char **argv)
   readers = gc2_smr_readers_acq(G(L));
   check_cell_values(L, slotno, read_off);
   check_rejections(L, slotno, anchors, readers);
-  check_open_cell_refusal(L, slotno);
   check_native_base(L, slotno);
   setnilV(L->base+slotno);
   lj_state_stack_pubtv(L, L, L->base+slotno);

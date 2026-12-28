@@ -1,5 +1,5 @@
 /*
-** Deterministic terminal lua_State preparation and open-upvalue regression.
+** Deterministic terminal lua_State preparation and escaped-cell regression.
 */
 
 #include <assert.h>
@@ -221,14 +221,13 @@ static void test_late_rescue_cancel(void)
   lua_close(L);
 }
 
-static void test_terminal_queue_open_upvalue(void)
+static void test_terminal_queue_escaped_cell(void)
 {
   lua_State *L = ljt_lua_newstate_openlibs();
   global_State *g = G(L);
   lua_State *co;
   GCfunc *fn;
   GCupval *uv;
-  TValue *slot;
   GCArena *a;
   uint32_t cell;
   ReclaimCtx ctx;
@@ -237,10 +236,11 @@ static void test_terminal_queue_open_upvalue(void)
   ljt_lua_dostring(L,
     "collectgarbage('stop')\n"
     "hold_co = coroutine.create(function()\n"
+    "  local x = 41\n"
+    "  hold_fn = function() return x + 1 end\n"
     "  coroutine.yield()\n"
     "end)\n"
-    "assert(coroutine.resume(hold_co))\n"
-    "hold_fn = (function(x) return function() return x + 1 end end)(0)\n");
+    "assert(coroutine.resume(hold_co))\n");
   lua_getglobal(L, "hold_co");
   co = lua_tothread(L, -1);
   assert(co != NULL && co != L);
@@ -249,20 +249,9 @@ static void test_terminal_queue_open_upvalue(void)
   assert(tvisfunc(L->top-1));
   fn = funcV(L->top-1);
   assert(isluafunc(fn) && lj_funcL_nupvalues(&fn->l) == 1);
+  uv = func_uv_acq(&fn->l, 0);
+  assert(uv->closed && uvval(uv) == &uv->tv);
   lua_pop(L, 1);
-
-  /* New bytecode promotes ordinary captures to closed cells. Build one exact
-  ** legacy open-upvalue edge explicitly so this fixture covers the destructor
-  ** obligation retained for API/old-bytecode compatibility. */
-  assert(co->top < tvref(co->maxstack));
-  slot = co->top++;
-  setintV(slot, 41);
-  uv = lj_func_test_openuv(co, slot);
-  assert(uv != NULL && !uv->closed && uvval(uv) == slot);
-  assert(la_load32_acq(&g->mt_openuv) == 2);
-  assert(!mt_openuv_activate(g));
-  setgcrefrel(fn->l.uvptr[0], obj2gco(uv));
-  lj_gc_pubobjobj(L, fn, uv);
 
   lua_pushnil(L);
   lua_setglobal(L, "hold_co");
@@ -271,7 +260,6 @@ static void test_terminal_queue_open_upvalue(void)
   cell = lj_arena_cellof(co);
   assert(!lj_arena_ishuge(a));
   assert(lj_arena_bm_get(a->block, cell));
-  assert(lj_state_openupval_acq(co) != NULL);
   assert(lj_gc_unlink_root_obj(g, obj2gco(co)) == LJ_GC_ROOT_UNLINKED);
   assert(lj_arena_root_state_acq(a, cell) == LJ_ARENA_ROOT_NONE);
 
@@ -307,10 +295,9 @@ static void test_terminal_queue_open_upvalue(void)
   ** unique pop and must retag GCPREP to its actor before destructing co. */
   assert(lj_state_gcprep_drain(g, LJ_GC2_ROOT_SCAN_LIMIT) == 1);
   assert(lj_state_gcprep_pending_acq(g) == 0);
-  assert(la_load32_acq(&g->mt_openuv) == 0);
+  assert(func_uv_acq(&fn->l, 0) == uv && uvval(uv) == &uv->tv);
 
-  /* Preparation copied the stack cell into the escaped upvalue before the
-  ** stack vector was released. Later collections may reuse the state body. */
+  /* The escaped closure owns the same cell after the stack is released. */
   ljt_lua_dostring(L,
     "collectgarbage('restart')\n"
     "for _ = 1, 3 do collectgarbage('collect') end\n"
@@ -470,13 +457,13 @@ static void test_callback_owner_veto(void)
 int main(void)
 {
   test_late_rescue_cancel();
-  test_terminal_queue_open_upvalue();
+  test_terminal_queue_escaped_cell();
   test_close_drains_terminal_queue();
   test_registry_membership_veto();
   test_stale_global_cur_mirror_is_not_root();
 #if LJ_HASFFI
   test_callback_owner_veto();
 #endif
-  puts("t-thread-gcprep OK: terminal queue pins and closes open upvalues");
+  puts("t-thread-gcprep OK: terminal queue preserves escaped closure cells");
   return 0;
 }

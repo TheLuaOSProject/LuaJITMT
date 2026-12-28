@@ -289,7 +289,7 @@ return function(add)
     },
     {
       name = "m4_thread_gcprep",
-      description = "terminal coroutine preparation and open-upvalue fixture",
+      description = "terminal coroutine preparation and escaped-cell fixture",
       output = "lj_t-thread-gcprep",
       cfile = "threading/t-thread-gcprep.c",
       opts = build.gc2_test_helper_opts({ timeout = "20s" }),

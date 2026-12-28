@@ -26,14 +26,6 @@
 #include "lj_thr.h"
 #include "lj_vm.h"
 
-#ifdef LJ_FUNC_TEST_HELPERS
-static int func_test_finduv_should_fail(void);
-static int func_test_finduv_should_collect(void);
-#else
-#define func_test_finduv_should_fail()	0
-#define func_test_finduv_should_collect()	0
-#endif
-
 /* -- Prototypes ---------------------------------------------------------- */
 
 void LJ_FASTCALL lj_func_freeproto(global_State *g, GCproto *pt)
@@ -561,77 +553,6 @@ int lj_func_storecell_rooted_try(lua_State *L, TValue *base, uint32_t slot,
   return func_rooted_cell_try_common(L, base, slot, valueroot, NULL, 1);
 }
 
-static GCupval *func_snapshotuv_unlinked_nothrow(lua_State *L,
-					  const TValue *slot);
-
-/* Find existing open upvalue for a stack slot or create a new one. */
-static GCupval *func_finduv_nothrow(lua_State *L, TValue *slot)
-{
-  global_State *g = G(L);
-  GCRef *pp = lj_state_openupval_ref(L);
-  GCupval *p;
-  GCupval *uv;
-  GCobj *next;
-  int reserved;
-  /* Search the sorted list of open upvalues. */
-  while ((next = gcref_acq(*pp)) != NULL &&
-	 uvval((p = gco2uv(next))) >= slot) {
-    lj_assertG(!p->closed && uvval(p) != &p->tv, "closed upvalue in chain");
-    if (uvval(p) == slot) {  /* Found open upvalue pointing to same slot? */
-      /* Header whites are compatibility metadata, not a resurrection gate.
-      ** The GC2 arena mark is the complete liveness action for this lookup. */
-      lj_gc_arena_markobj(g, obj2gco(p));
-      return p;
-    }
-    pp = lj_obj_gcwref(obj2gco(p));
-  }
-  /* No matching upvalue found. Create a new one. */
-  if (func_test_finduv_should_fail())
-    return NULL;
-  reserved = mt_openuv_reserve(g);
-  if (reserved < 0)
-    return NULL;
-  if (!reserved) {
-    uv = func_snapshotuv_unlinked_nothrow(L, slot);
-    if (uv)
-      lj_gc_linkobj_new(g, obj2gco(uv));
-    return uv;
-  }
-  uv = (GCupval *)lj_mem_newgco_raw_nothrow(L, sizeof(GCupval),
-					    LJ_AF_TRAVERSABLE);
-  if (LJ_UNLIKELY(uv == NULL)) {
-    mt_openuv_release(g);
-    return NULL;
-  }
-  newwhite(g, uv);
-  uv->gct = ~LJ_TUPVAL;
-  uv->gc2_visit_cycle = 0;
-  uv->closed = 0;  /* Still open. */
-  setmref(uv->v, slot);  /* Pointing to the stack slot. */
-  /* The legacy global doubly-linked ring is retired. Keep its overlapping
-  ** compatibility fields inert while the per-state nextgc chain owns this
-  ** open upvalue. */
-  setgcrefnullrel(uv->prev);
-  setgcrefnullrel(uv->next);
-  /* NOBARRIER: The GCupval is new (marked white) and open. */
-  lj_obj_setgcwrel(obj2gco(uv), next);  /* Insert into open-upvalue list. */
-  lj_gc_publishobj_header(g, obj2gco(uv));
-  setgcrefrel(*pp, obj2gco(uv));
-  /* The header became READY after a root snapshot may have rejected it as an
-  ** opaque allocation. Publish the now-durable per-state open-list root. */
-  lj_gc_pubobjroot(L, obj2gco(uv));
-  if (func_test_finduv_should_collect())
-    (void)lj_gc2_collect_active(L);
-  return uv;
-}
-
-#if defined(LJ_GC2_TEST_HELPERS) || defined(LJ_FUNC_TEST_HELPERS)
-GCupval *lj_func_test_openuv(lua_State *L, TValue *slot)
-{
-  return func_finduv_nothrow(L, slot);
-}
-#endif
-
 #if LJ_HASJIT
 static GCupval *func_newuvclosed_bump(lua_State *L, global_State *g,
 				      TGState *tg);
@@ -919,16 +840,6 @@ static void func_uvmeta(GCupval *uv, GCfuncL *parent, uint32_t v)
   uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
 }
 
-static LJ_AINLINE int func_legacyuv_snapshot(global_State *g, const GCproto *pt)
-{
-  /*
-  ** A secondary VM can already be entering before the one-way mt_active latch
-  ** is visible. Legacy-loaded protos do not have source cell-upvalue bytecode,
-  ** so local captures must snapshot across that handoff window too.
-  */
-  return proto_legacyuv(pt) && mt_active_or_entering_acq(g);
-}
-
 /* Close all open upvalues pointing to some stack level or above. */
 void LJ_FASTCALL lj_func_closeuv(lua_State *L, TValue *level)
 {
@@ -944,7 +855,6 @@ void LJ_FASTCALL lj_func_closeuv(lua_State *L, TValue *level)
     ** cell from the per-state open chain to GC2's ownership/publication path;
     ** GC2's mark domain decides whether the closed cell remains live. */
     lj_gc_closeuv(g, uv);
-    mt_openuv_release(g);
   }
 }
 
@@ -985,8 +895,7 @@ FUNC_TEST_COUNTER(gc0_bump_interp_calls, gc0_bump_interp_call)
 FUNC_TEST_COUNTER(gc0_bump_trace_calls, gc0_bump_trace_call)
 FUNC_TEST_COUNTER(uvcell_bump_calls, uvcell_bump_call)
 static uint32_t func_test_empty_uv_fail_after;
-static uint32_t func_test_finduv_fail_after;
-static uint32_t func_test_finduv_collect_after;
+static uint32_t func_test_capture_fail_after;
 static LJFuncCapturedHook func_test_captured_hook;
 
 void lj_func_test_set_captured_hook(LJFuncCapturedHook hook)
@@ -1006,31 +915,18 @@ uint32_t lj_func_test_empty_uv_fail_remaining(void)
 {
   return la_load32_acq(&func_test_empty_uv_fail_after);
 }
-void lj_func_test_fail_finduv_after(uint32_t nth)
+void lj_func_test_fail_capture_after(uint32_t nth)
 {
-  la_store32_rel(&func_test_finduv_fail_after, nth);
+  la_store32_rel(&func_test_capture_fail_after, nth);
 }
-uint32_t lj_func_test_finduv_fail_remaining(void)
+uint32_t lj_func_test_capture_fail_remaining(void)
 {
-  return la_load32_acq(&func_test_finduv_fail_after);
+  return la_load32_acq(&func_test_capture_fail_after);
 }
-void lj_func_test_collect_after_finduv(uint32_t nth)
+static int func_test_capture_should_fail(void)
 {
-  la_store32_rel(&func_test_finduv_collect_after, nth);
-}
-static int func_test_finduv_should_fail(void)
-{
-  uint32_t n = la_load32_acq(&func_test_finduv_fail_after);
-  if (n == 0)
-    return 0;
-  return la_sub32_acqrel(&func_test_finduv_fail_after, 1) == 1;
-}
-static int func_test_finduv_should_collect(void)
-{
-  uint32_t n = la_load32_acq(&func_test_finduv_collect_after);
-  if (n == 0)
-    return 0;
-  return la_sub32_acqrel(&func_test_finduv_collect_after, 1) == 1;
+  return la_load32_acq(&func_test_capture_fail_after) != 0 &&
+    la_sub32_acqrel(&func_test_capture_fail_after, 1) == 1;
 }
 static int func_test_empty_uv_should_fail(void)
 {
@@ -1046,6 +942,7 @@ static int func_test_empty_uv_should_fail(void)
 #define func_test_gc1num_bump_interp_call()	((void)0)
 #define func_test_gc1uv_chain_call()		((void)0)
 #define func_test_uv_afterfn_call()		((void)0)
+#define func_test_capture_should_fail()		0
 #define func_test_gc0_bump_interp_call()	((void)0)
 #define func_test_gc0_bump_trace_call()		((void)0)
 #define func_test_uvcell_bump_call()		((void)0)
@@ -1697,36 +1594,24 @@ static GCfunc *func_newL_gc_base(lua_State *L, TValue *base, GCproto *pt,
     if ((v & PROTO_UV_LOCAL)) {
       uint32_t slotno = v & 0xffu;
       TValue *slot = base + slotno;
-      if (proto_celluv(pt)) {
-	if (itype(slot) == LJ_TUPVAL) {
-	  uv = gco2uv(gcV(slot));
-	  lj_assertL(uv->closed && uvval(uv) == &uv->tv,
-		     "bad local cell upvalue");
-	} else if (promoted[slotno]) {
-	  uv = gco2uv(func_uvptr_acq(&fn->l, promoted[slotno] - 1u));
-	} else {
-	  uv = func_snapshotuv_unlinked_nothrow(L, slot);
-	  if (LJ_UNLIKELY(uv == NULL))
-	    goto oom;
-	  func_pending_chain_add(&tail, obj2gco(uv));
-	  func_test_uv_afterfn_call();
-	  promoted[slotno] = (uint8_t)(i + 1u);
-	}
-	func_uvmeta(uv, parent, v);
+      /* The parser and bytecode reader normalize all local captures before
+      ** the prototype can execute. A capture always shares a closed cell. */
+      lj_assertL(proto_celluv(pt), "unnormalized local capture");
+      if (itype(slot) == LJ_TUPVAL) {
+	uv = gco2uv(gcV(slot));
+	lj_assertL(uv->closed && uvval(uv) == &uv->tv, "bad local cell upvalue");
+      } else if (promoted[slotno]) {
+	uv = gco2uv(func_uvptr_acq(&fn->l, promoted[slotno] - 1u));
       } else {
-	if (func_legacyuv_snapshot(G(L), pt)) {
-	  uv = func_snapshotuv_unlinked_nothrow(L, slot);
-	  if (LJ_UNLIKELY(uv == NULL))
-	    goto oom;
-	  func_pending_chain_add(&tail, obj2gco(uv));
-	  func_test_uv_afterfn_call();
-	} else {
-	  uv = func_finduv_nothrow(L, slot);
-	  if (LJ_UNLIKELY(uv == NULL))
-	    goto oom;
-	}
-	func_uvmeta(uv, parent, v);
+	uv = func_test_capture_should_fail() ? NULL :
+	  func_snapshotuv_unlinked_nothrow(L, slot);
+	if (LJ_UNLIKELY(uv == NULL))
+	  goto oom;
+	func_pending_chain_add(&tail, obj2gco(uv));
+	func_test_uv_afterfn_call();
+	promoted[slotno] = (uint8_t)(i + 1u);
       }
+      func_uvmeta(uv, parent, v);
     } else {
       TValue *capture = lj_tg_root_anchor_slot_acq(tg, inherited++);
       uv = gco2uv(gcV(capture));

@@ -289,45 +289,6 @@ static void check_root_aliases(lua_State *L)
   lua_pop(L, 4);
 }
 
-static void check_open_refusal(lua_State *L, ptrdiff_t fn_off)
-{
-#ifdef LJ_FUNC_TEST_HELPERS
-  GCfuncL *fn = &funcV(stackoff(L, fn_off))->l;
-  GCobj *old = func_uvptr_acq(fn, 0);
-  GCupval *uv;
-  TValue *slot, *out;
-  ptrdiff_t slot_off;
-  uint64_t before;
-  lua_pushnumber(L, 777.25);
-  slot_off = savestack(L, L->top-1);
-  slot = stackoff(L, slot_off);
-  uv = lj_func_test_openuv(L, slot);
-  assert(uv != NULL && mref_acq(uv->v, TValue) == slot);
-  setgcrefrel(fn->uvptr[0], obj2gco(uv));
-  lua_pushliteral(L, "open-output");
-  out = L->top-1;
-  before = tv_rawload_acq(out);
-  assert(!lj_func_getuv_rooted_try(L, stackoff(L, fn_off), 0, out));
-  assert(tv_rawload_acq(out) == before);
-  lua_pop(L, 1);
-  lua_pushnumber(L, 888.5);
-  slot = stackoff(L, slot_off);
-  before = tv_rawload_acq(slot);
-  errno = 1117;
-  assert(!lj_func_storeuv_rooted_try(L, stackoff(L, fn_off), 0,
-                                      L->top-1));
-  assert(errno == 1117);
-  assert(tv_rawload_acq(slot) == before);
-  lua_pop(L, 1);
-  setgcrefrel(fn->uvptr[0], old);
-  slot = stackoff(L, slot_off);
-  lj_func_closeuv(L, slot);
-  lua_pop(L, 1);
-#else
-  UNUSED(L); UNUSED(fn_off);
-#endif
-}
-
 int main(int argc, char **argv)
 {
   lua_State *L = luaL_newstate();
@@ -351,14 +312,11 @@ int main(int argc, char **argv)
   readers = gc2_smr_readers_acq(G(L));
   check_values(L, read_off, write_off);
   check_refusals(L, read_off, write_off);
-  check_open_refusal(L, read_off);
   check_join(L, read_off, write_off);
   check_root_aliases(L);
   assert_clean(L, anchors, readers);
   lua_pop(L, 2);
 
-  /* Run the optional Lua fixture only after the direct open-cell contract
-  ** checks, before its active peer can affect open-upvalue creation. */
   if (argc >= 2 && luaL_dofile(L, argv[1]) != LUA_OK) {
     fprintf(stderr, "rooted upvalue Lua fixture: %s\n", lua_tostring(L, -1));
     abort();

@@ -103,6 +103,12 @@ their root payload before trying the GC gate. Concurrent stores can reopen
 that gate to pending by CAS. A held weak-write token can still defer GC
 closure while other writers continue.
 
+The parser and bytecode loader normalize local captures before the prototype
+can execute. Lua closures share a closed heap cell with the owner frame,
+including while that frame is live during the first secondary admission.
+First admission still retires traces compiled before the shared-runtime
+guards were active.
+
 ## Operations that deliberately serialize
 
 | Operation | Reason | Implementation |
@@ -154,6 +160,10 @@ Useful checks include the following.
   retiring. It covers Lua and FFI metamethod lookup while the resize
   initiator is stopped, shrinking a table without an old hash, and a key
   reservation that becomes visible late.
+* `tests/bytecode/t-legacy-upvalue-entering.c` checks first foreign attach
+  with live source captures and first spawn with stock v2 bytecode in both
+  byte orders. `tests/vm/t-func-construction-anchor.c` checks closed-cell
+  publication and rollback when closure allocation fails partway.
 * `tests/jit/t-jit-token.c` and `tests/threading/t-safepoint-handshake.c`
   exercise a stopped recorder and owner-local dispatch repair.
 * `tests/string/t-strtab-cas.c` exercises an intern miss while a copier and

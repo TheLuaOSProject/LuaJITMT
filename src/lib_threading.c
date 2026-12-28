@@ -751,13 +751,9 @@ static int threading_gc_enter_counted(lua_State *L, int retain_entering)
 	threading_entering_leave(g);
       return 0;
     }
+    /* Executable closures already use closed cells. Retire pre-shared traces
+    ** before enabling concurrent execution of the heap. */
     token = mt_active_acq(g) == 0 ? threading_mt_active_prepare_traces(L) : 0;
-    if (!mt_openuv_activate(g)) {
-      threading_mt_active_finish_traces(L, token);
-      if (!retain_entering)
-	threading_entering_leave(g);
-      return -1;  /* Legacy captures still point into an owner stack. */
-    }
     expect = 0;
     (void)mt_active_cas(g, &expect, 1);
     threading_mt_active_finish_traces(L, token);
@@ -1149,7 +1145,7 @@ static TValue *threading_attach_cp(lua_State *L, lua_CFunction dummy,
   ** protected failure cleanup. The successful path transitions to mt_live;
   ** the failed path must remain visible to lua_close until its final access to
   ** L, g and the private TG has completed. */
-  if (threading_gc_enter_counted(L, 1) <= 0) {
+  if (!threading_gc_enter_counted(L, 1)) {
     return NULL;
   }
   ctx->gc_entered = 1;
@@ -1999,12 +1995,9 @@ static lua_State *threading_spawn_core(lua_State *L, GCtab *env, TValue *base,
   /* The parent stack roots both Lua objects during construction. Shutdown
   ** may traverse a live handle as soon as its node becomes visible. */
   threading_live_publish(L, ud, live);
-  rc = threading_gc_enter(L);
-  if (rc <= 0) {
+  if (!threading_gc_enter(L)) {
     threading_unstarted_tg_finish(L, th, tg);
-    lj_err_callermsg(L, rc < 0 ?
-	"cannot activate threading with open legacy upvalues" :
-	"VM shutdown in progress");
+    lj_err_callermsg(L, "VM shutdown in progress");
   }
   {
     int had_stopreq = lj_safepoint_had_stopreq(L);

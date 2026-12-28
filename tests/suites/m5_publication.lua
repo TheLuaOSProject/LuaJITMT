@@ -607,7 +607,9 @@ return function(add)
       build_and_run_luajit_script(t, "threading/t-threading-upvalue.lua", nil,
                                   { joff = true })
       build_and_run_c(t, t:tmp("lj_t-legacy-upvalue-entering"),
-                      "bytecode/t-legacy-upvalue-entering.c")
+                      "bytecode/t-legacy-upvalue-entering.c", {
+        args = { t:path("tests", "fixtures") }
+      })
       build_and_run_c(t, t:tmp("lj_t-cclosure-upvalue-snapshot"),
                       "vm/t-cclosure-upvalue-snapshot.c")
       build_and_run_c(t, t:tmp("lj_t-cclosure-upvalue-race"),
