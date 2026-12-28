@@ -97,13 +97,13 @@ LJ_FUNC uint32_t lj_safepoint_test_signal_clean_before_leaves(void);
 /* Owner-side VM/C admission must treat the counted request, its dispatch
 ** signal and the independent SIGPROF publication as three distinct words.
 ** reqmask remains authoritative if a consumed-poll race temporarily clears
-** poll; profile_request deliberately has no handshake count at all. */
+** poll. Profiling and grace notifications have no handshake count. */
 static LJ_AINLINE int lj_safepoint_owner_poll_pending(lua_State *L)
 {
   TGState *tg = L ? L2TG(L) : NULL;
   return tg && (lj_tg_poll_acq(tg) != 0 ||
 		lj_tg_reqmask_acq(tg) != 0 ||
-		lj_tg_profile_request_acq(tg) != 0 ||
+		lj_tg_vm_events_acq(tg) != 0 ||
                 lj_tg_dispatch_events_pending(tg));
 }
 

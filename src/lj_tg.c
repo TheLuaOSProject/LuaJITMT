@@ -1187,6 +1187,8 @@ static int tg_detached_storage_empty(TGState *tg)
     lj_arena_hugetab_is_empty(&tg->huge);
 }
 
+enum { TG_REAP_BATCH = 8 };
+
 static int tg_unlink_empty_dead(global_State *g, TGState *main_tg)
 {
   TGState *tg, *prev = NULL;
@@ -1198,7 +1200,7 @@ static int tg_unlink_empty_dead(global_State *g, TGState *main_tg)
   if (!lj_gc2_tg_unlink_try(g))
     return 1;
   epoch++;
-  for (tg = gc2_tg_list_acq(g); tg && unlinked < 8;) {
+  for (tg = gc2_tg_list_acq(g); tg && unlinked < TG_REAP_BATCH;) {
     TGState *next = lj_tg_next_acq(tg);
     LJTGRegistryKey key;
     if (next == tg)
@@ -1233,6 +1235,15 @@ static int tg_unlink_empty_dead(global_State *g, TGState *main_tg)
     ** durable wake request published before exposing that acknowledgment. */
     la_store32_rel(&main_tg->dead_tg_debt, 1);
     la_store64_rel(&main_tg->dead_tg_epoch, epoch);
+    /* An executing peer may have no string or GC work to bring it back to
+    ** a rooted checkpoint. Request a dispatch turn, never a synchronous
+    ** handshake. Only the peer can certify that its C cursors are gone. */
+    for (tg = gc2_tg_list_acq(g); tg; tg = lj_tg_next_acq(tg)) {
+      uint8_t flags = lj_tg_flags_acq(tg);
+      if (tg != main_tg && !(flags & TGF_DEAD) &&
+          (flags & (TGF_LUA_ALLOC|TGF_HEAP)))
+        lj_tg_grace_request(tg);
+    }
   }
   lj_gc2_tg_unlink_end(g, unlinked != 0);
   if (unlinked && gc2_n_threads_acq(g) == 1)
@@ -1275,9 +1286,8 @@ static void tg_worker_control_leave(global_State *g)
 static uint32_t tg_finish_empty_dead(global_State *g, int terminal)
 {
   TGState *main_tg = g->main_tg, *tg = main_tg->dead_tg_head;
-  LJTGRegistryKey key;
-  LJTGRegistryBodySnap body;
-  uint32_t expect = 0;
+  TGState *batch[TG_REAP_BATCH];
+  uint32_t expect = 0, n = 0, i;
   if (!tg || (!terminal && !tg_dead_grace_done(g, main_tg,
 					tg->dead_tg_unlinked_epoch)) ||
       !gc2_worker_control_cas(g, &expect, 1))
@@ -1302,23 +1312,34 @@ static uint32_t tg_finish_empty_dead(global_State *g, int terminal)
     tg_reclaim_writer_leave(g);
     goto held;
   }
-  key = tg->registry_key;
-  body = lj_tgregistry_slot_body_snapshot(key.slot);
-  if (!lj_tgregistry_body_snap_is(&body, tg, key.incarnation) ||
-      !lj_tgregistry_body_cas(key.slot, &body, NULL, key.incarnation))
-    abort();
-  main_tg->dead_tg_head = lj_tg_worker_retire_next_acq(tg);
+  /* All slots unlinked together have the same grace certificate. Withdraw
+  ** one bounded batch under this admission, with no destructor or allocator
+  ** work inside the gates. Never extend the certificate to a later epoch. */
+  do {
+    LJTGRegistryKey key = tg->registry_key;
+    LJTGRegistryBodySnap body = lj_tgregistry_slot_body_snapshot(key.slot);
+    if (!lj_tgregistry_body_snap_is(&body, tg, key.incarnation) ||
+        !lj_tgregistry_body_cas(key.slot, &body, NULL, key.incarnation))
+      abort();
+    batch[n++] = tg;
+    tg = lj_tg_worker_retire_next_acq(tg);
+  } while (tg && n < TG_REAP_BATCH &&
+           tg->dead_tg_unlinked_epoch == batch[0]->dead_tg_unlinked_epoch);
+  main_tg->dead_tg_head = tg;
   if (!main_tg->dead_tg_head)
     main_tg->dead_tg_tail = NULL;
   tg_reclaim_writer_leave(g);
   tg_worker_control_leave(g);
   /* Both discovery paths are gone. No reader from the old list or the stable
   ** slot can still acquire the body, and its allocators contain no mappings. */
-  if (!lj_tg_fini_thread(g, tg))
-    abort();
-  lj_mem_freet(g, tg);
-  tg_registry_reclaim_finish(g, &key);
-  return 1;
+  for (i = 0; i < n; i++) {
+    LJTGRegistryKey key = batch[i]->registry_key;
+    if (!lj_tg_fini_thread(g, batch[i]))
+      abort();
+    lj_mem_freet(g, batch[i]);
+    tg_registry_reclaim_finish(g, &key);
+  }
+  return n;
 held:
   tg_worker_control_leave(g);
   return 0;
@@ -1466,8 +1487,7 @@ uint32_t lj_tg_reclaim_empty_dead(global_State *g)
   TGState *main_tg;
   if (g && (main_tg = g->main_tg) != NULL && G2TG(g) == main_tg &&
       !mt_shutdown_acq(g) && gc2_phase_acq(g) == LJ_GC2_IDLE) {
-    while (n < 8 && tg_finish_empty_dead(g, 0))
-      n++;
+    n = tg_finish_empty_dead(g, 0);
     if (!main_tg->dead_tg_head) {
       /* Consume prior debt before scanning. A concurrent handle finalizer
       ** can publish fresh debt behind this observation. A retained grace
@@ -1488,9 +1508,11 @@ uint32_t lj_tg_reclaim_dead_terminal(global_State *g)
   ** has already closed attach admission and joined every mutator/GC worker;
   ** the counter checks and writer CAS above are the terminal ownership proof.
   ** Keep the ordinary runtime path main-TLS-only. */
-  if (tg_reclaim_dead_admissible(g, 1) && g->main_tg)
-    while (tg_finish_empty_dead(g, 1))
-      n++;
+  if (tg_reclaim_dead_admissible(g, 1) && g->main_tg) {
+    uint32_t batch;
+    while ((batch = tg_finish_empty_dead(g, 1)) != 0)
+      n += batch;
+  }
   return n + tg_reclaim_dead(g, 1, 0);
 }
 

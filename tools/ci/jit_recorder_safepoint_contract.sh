@@ -217,9 +217,12 @@ fill=$(line_of "$hotcall" 'call_fill_missing(L, missing)' 1)
 call_ack=$(line_of "$hotcall" 'lj_safepoint_ack_check(L)' 1)
 test -n "$fill" && test -n "$call_ack" && test "$fill" -lt "$call_ack"
 
-for field in poll reqmask profile_request; do
+for field in poll reqmask vm_events; do
   grep -F "lj_tg_${field}_acq(tg)" "$root/src/lj_safepoint.h" >/dev/null
 done
+grep -F 'return la_load32_acq(&tg->profile_request);' "$root/src/lj_tg.h" >/dev/null
+grep -F 'lj_tg_vm_events_acq(tg) & LJ_TG_EVENT_PROFILE' "$root/src/lj_tg.h" >/dev/null
+grep -F 'lj_tg_vm_events_acq(tg) & LJ_TG_EVENT_GRACE' "$root/src/lj_tg.h" >/dev/null
 sed -n '/lj_safepoint_owner_rearm_counted_poll/,/^}/p' \
   "$root/src/lj_safepoint.h" >"$tmpdir/rearm.c"
 grep -F 'lj_tg_reqmask_acq(tg)' "$tmpdir/rearm.c" >/dev/null

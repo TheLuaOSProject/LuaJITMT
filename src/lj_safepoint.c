@@ -990,6 +990,7 @@ void lj_safepoint_channel_park_checkpoint(lua_State *L, TGState *tg)
   uint32_t ffid;
   if (!L || !tg || !safepoint_str_vm_frame(L, tg))
     return;
+  lj_tg_grace_consume(tg);
   lj_tg_dead_read_checkpoint(tg);
   ffid = lj_func_ffid_acq(curr_func(L));
   if (ffid != FF_threading_channel_recv && ffid != FF_threading_channel_send)
@@ -1040,6 +1041,9 @@ void lj_safepoint_vm_checkpoint(lua_State *L, int trace_exit)
   global_State *g = G(L);
   TGState *tg = L2TG(L);
   uint32_t pending, reap;
+  /* Clear the interrupt before checking the durable epoch. Nested frames
+  ** may consume a wake but can never certify their caller's raw cursors. */
+  lj_tg_grace_consume(tg);
   safepoint_vm_scan(L, trace_exit);
   /* An outer dispatch checkpoint has returned from any prior C operation
   ** with a raw TG cursor. A nested FFI/C callback cannot certify its caller. */

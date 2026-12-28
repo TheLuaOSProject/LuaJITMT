@@ -711,6 +711,20 @@ int main(void)
   assert(tg->mark_active == 0);
   assert(tg->alloc.alloc_black == 0);
 
+#if LJ_TARGET_X64
+  /* A profiler interrupt and a grace request share the high half of the
+  ** same trace poll. Neither producer or consumer can erase the other. */
+  lj_tg_grace_request(tg);
+  assert(!lj_tg_profile_request_acq(tg));
+  lj_tg_profile_request_rel(tg, 1);
+  assert(lj_tg_profile_request_xchg_acqrel(tg, 0) == 1);
+  assert(lj_tg_vm_events_acq(tg) == LJ_TG_EVENT_GRACE);
+  lj_tg_profile_request_rel(tg, 1);
+  lj_tg_grace_consume(tg);
+  assert(lj_tg_vm_events_acq(tg) == LJ_TG_EVENT_PROFILE);
+  lj_tg_profile_request_rel(tg, 0);
+  assert(!lj_tg_vm_events_acq(tg));
+#endif
 #if LJ_PROFILE_TGLOCAL
   /* Signal-cache targets publish profile_request without the handshake poll
   ** word. On ARM64 this fixture validates the real no-JIT interpreter poll;

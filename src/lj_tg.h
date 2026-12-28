@@ -298,7 +298,7 @@ struct TGState {
   ** pair as one aligned qword; ARM64 uses separate naturally sized acquire
   ** loads, but its signal publisher remains disabled until the ARM64 signal
   ** cache is ported. Keep this field immediately after poll. */
-  uint32_t profile_request;
+  uint32_t profile_request;  /* Uncounted VM events in the high poll word. */
   uint32_t mark_active;
 #if LJ_TARGET_X64 && LJ_TARGET_LINUX
   uint32_t dispatch_events;  /* Open native gate plus installed debug events. */
@@ -1367,9 +1367,19 @@ static LJ_AINLINE void lj_tg_poll_futex_wake(TGState *tg, int n)
   la_futex_wake(&tg->poll, n);
 }
 
-static LJ_AINLINE uint32_t lj_tg_profile_request_acq(const TGState *tg)
+/* The x64 loop poll already checks both adjacent words. A detached-worker
+** grace request needs a rooted VM checkpoint, not a counted handshake or a
+** sample. Preserve SIGPROF even if it arrives during a checkpoint. */
+enum { LJ_TG_EVENT_PROFILE = 1, LJ_TG_EVENT_GRACE = 2 };
+
+static LJ_AINLINE uint32_t lj_tg_vm_events_acq(const TGState *tg)
 {
   return la_load32_acq(&tg->profile_request);
+}
+
+static LJ_AINLINE uint32_t lj_tg_profile_request_acq(const TGState *tg)
+{
+  return lj_tg_vm_events_acq(tg) & LJ_TG_EVENT_PROFILE;
 }
 
 static LJ_AINLINE void lj_tg_profile_request_store_rlx(TGState *tg,
@@ -1381,13 +1391,38 @@ static LJ_AINLINE void lj_tg_profile_request_store_rlx(TGState *tg,
 static LJ_AINLINE void lj_tg_profile_request_rel(TGState *tg,
 						 uint32_t request)
 {
-  la_store32_rel(&tg->profile_request, request);
+  if (request)
+    (void)la_or32_acqrel(&tg->profile_request, LJ_TG_EVENT_PROFILE);
+  else
+    (void)la_and32_rel(&tg->profile_request, ~(uint32_t)LJ_TG_EVENT_PROFILE);
 }
 
 static LJ_AINLINE uint32_t lj_tg_profile_request_xchg_acqrel(TGState *tg,
 						     uint32_t request)
 {
-  return la_xchg32_acqrel(&tg->profile_request, request);
+  uint32_t old = request ?
+    la_or32_acqrel(&tg->profile_request, LJ_TG_EVENT_PROFILE) :
+    la_and32_acqrel(&tg->profile_request, ~(uint32_t)LJ_TG_EVENT_PROFILE);
+  return old & LJ_TG_EVENT_PROFILE;
+}
+
+static LJ_AINLINE void lj_tg_grace_request(TGState *tg)
+{
+#if LJ_TARGET_X64
+  (void)la_or32_acqrel(&tg->profile_request, LJ_TG_EVENT_GRACE);
+#else
+  lj_tg_checkpoint_request(tg, LJ_VM_TG_REAP);
+#endif
+}
+
+static LJ_AINLINE void lj_tg_grace_consume(TGState *tg)
+{
+#if LJ_TARGET_X64
+  if (lj_tg_vm_events_acq(tg) & LJ_TG_EVENT_GRACE)
+    (void)la_and32_acqrel(&tg->profile_request, ~(uint32_t)LJ_TG_EVENT_GRACE);
+#else
+  UNUSED(tg);
+#endif
 }
 
 #if LJ_HASJIT

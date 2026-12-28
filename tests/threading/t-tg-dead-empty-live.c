@@ -126,6 +126,43 @@ static int make_target(lua_State *L)
   return 0;
 }
 
+static void check_reap_batch(lua_State *L)
+{
+  global_State *g = G(L);
+  TGState *workers[9];
+  LJTGRegistryKey keys[9];
+  LJTGSlotSnap slot;
+  uint64_t before;
+  int i;
+  for (i = 0; i < 9; i++) {
+    make_target(L);
+    workers[i] = target;
+    keys[i] = target_key;
+  }
+  for (i = 0; i < 9; i++)
+    lj_tg_reclaim_empty_defer(g, workers[i]);
+  /* A held reader vetoes the entire withdrawal. The ninth slot belongs
+  ** to a distinct grace period, even if the first batch completes at once. */
+  before = la_load64_acq(&g->main_tg->dead_tg_epoch);
+  assert(lj_gc2_smr_read_try(g));
+  assert(lj_tg_reclaim_empty_dead(g) == 0);
+  assert(la_load64_acq(&g->main_tg->dead_tg_epoch) == before + 1);
+  assert(lj_tg_reclaim_empty_dead(g) == 0);
+  for (i = 0; i < 9; i++) {
+    LJTGRegistryBodySnap body = lj_tgregistry_slot_body_snapshot(keys[i].slot);
+    assert(lj_tgregistry_body_snap_is(&body, workers[i], keys[i].incarnation));
+  }
+  lj_gc2_smr_read_leave(g);
+  assert(lj_tg_reclaim_empty_dead(g) == 8);
+  assert(la_load64_acq(&g->main_tg->dead_tg_epoch) == before + 2);
+  assert(lj_tg_reclaim_empty_dead(g) == 1);
+  assert(g->main_tg->dead_tg_head == NULL);
+  for (i = 0; i < 9; i++) {
+    assert(lj_tgregistry_key_snapshot(&keys[i], &slot) == LJ_TGSLOT_OK);
+    assert(slot.state == LJ_TGSLOT_EMPTY);
+  }
+}
+
 static int begin_unlink(lua_State *L)
 {
   global_State *g = G(L);
@@ -252,6 +289,7 @@ int main(void)
   assert(lj_tg_reclaim_dead(G(L)) == 1);
   assert(lj_tgregistry_key_snapshot(&target_key, &slot) == LJ_TGSLOT_OK);
   assert(slot.state == LJ_TGSLOT_EMPTY && la_load32_acq(&target_unmapped));
+  check_reap_batch(L);
   ljt_lua_assert_ok(L, luaL_loadstring(L,
     "if jit and os.getenv('JIT') ~= 'on' then jit.off() end\n"
     "collectgarbage('stop')\n"

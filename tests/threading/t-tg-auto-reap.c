@@ -35,7 +35,7 @@ static int worker_census(lua_State *L)
   TGState *main_tg = g->main_tg, *tg;
   uint32_t dead = 0, pending = 0;
   uint64_t epoch, completed, peer_ack = 0;
-  int peer_in_trace = 0;
+  int peer_in_trace = 0, notify = lua_toboolean(L, 1), grace_pending = 0;
   if (!lj_gc2_smr_read_try(g))
     return 0;
   for (tg = gc2_tg_list_acq(g); tg; tg = lj_tg_next_acq(tg)) {
@@ -43,8 +43,12 @@ static int worker_census(lua_State *L)
       dead++;
     else if (lj_tg_flags_test_acq(tg, TGF_LUA_ALLOC)) {
       peer_ack = la_load64_acq(&tg->dead_tg_epoch);
-      peer_in_trace |= lj_tg_load_jit_base(tg) != NULL &&
-		       lj_tg_vmstate_load_acq(tg) > 0;
+      if (lj_tg_load_jit_base(tg) != NULL && lj_tg_vmstate_load_acq(tg) > 0) {
+	peer_in_trace = 1;
+	if (notify)
+	  lj_tg_grace_request(tg);
+      }
+      grace_pending |= (lj_tg_vm_events_acq(tg) & LJ_TG_EVENT_GRACE) != 0;
     }
   }
   for (tg = main_tg->dead_tg_head; tg; tg = lj_tg_worker_retire_next_acq(tg))
@@ -59,7 +63,8 @@ static int worker_census(lua_State *L)
   lua_pushnumber(L, (lua_Number)peer_ack);
   lua_pushnumber(L, gc2_phase_acq(g));
   lua_pushboolean(L, peer_in_trace);
-  return 7;
+  lua_pushboolean(L, grace_pending);
+  return 8;
 }
 
 int main(void)
@@ -74,6 +79,10 @@ int main(void)
     "if os.getenv('JIT') == 'off' then jit.off() end\n"
     "local ready, stop = th.channel(1), th.channel(1)\n"
     "local spin, done = os.getenv('SPIN') == '1', false\n"
+    /* A collection can veto recording for the entire hot loop. Establish
+    ** trace entry before creating any detached workers. All reclamation
+    ** below still depends on automatic cycles under allocation pressure. */
+    "if spin then collectgarbage('collect'); collectgarbage('stop') end\n"
     "local sentinel = assert(th.spawn(function()\n"
     "  assert(ready:send(true, 10))\n"
     "  if spin then\n"
@@ -87,10 +96,10 @@ int main(void)
     "  assert(stop:recv(50))\n"
     "end))\n"
     "assert(ready:recv(10))\n"
-    "local function census()\n"
+    "local function census(notify)\n"
     "  for _ = 1, 1000 do\n"
-    "    local dead, epoch, completed, pending, ack, phase, native = worker_census()\n"
-    "    if dead then return dead, epoch, completed, pending, ack, phase, native end\n"
+    "    local dead, epoch, completed, pending, ack, phase, native, grace = worker_census(notify)\n"
+    "    if dead then return dead, epoch, completed, pending, ack, phase, native, grace end\n"
     "    th.sleep(0)\n"
     "  end\n"
     "  error('worker census admission did not settle')\n"
@@ -106,11 +115,17 @@ int main(void)
     "if spin then\n"
     "  local deadline = th.now() + 10\n"
     "  repeat\n"
-    "    churn()\n"
-    "    local _, _, _, _, _, _, native = census()\n"
+    "    local _, _, _, _, _, _, native = census(true)\n"
     "    if native then break end\n"
     "    assert(th.now() < deadline, 'executing sentinel never entered a trace')\n"
+    "    th.sleep(0)\n"
     "  until false\n"
+    /* No collection, hook or profile signal can force this trace out. */
+    "  while select(8, census()) do\n"
+    "    assert(th.now() < deadline, 'trace ignored detached worker interrupt')\n"
+    "    th.sleep(0)\n"
+    "  end\n"
+    "  collectgarbage('restart')\n"
     "end\n"
     "nested_churn(function()\n"
     "  churn()\n"

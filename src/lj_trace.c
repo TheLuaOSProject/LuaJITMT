@@ -4508,7 +4508,7 @@ static int trace_root_entry_loop_view_equal(const TraceArm64LoopView *a,
 static LJ_AINLINE int trace_root_entry_request_pending(const TGState *tg)
 {
   return lj_tg_poll_acq(tg) != 0 || lj_tg_reqmask_acq(tg) != 0 ||
-	 lj_tg_profile_request_acq(tg) != 0;
+	 lj_tg_vm_events_acq(tg) != 0;
 }
 
 /* Point-in-time input for the first-level side-recording checkpoint. Stable
