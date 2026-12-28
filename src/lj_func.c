@@ -775,14 +775,12 @@ GCupval *lj_func_newuvcell_forjit(lua_State *L, TValue *base, int32_t slot)
 
 static LJ_AINLINE void func_pubuv_payload(lua_State *L, GCupval *uv)
 {
-  /*
-  ** A closed upvalue containing a primitive has no child edge to repair or
-  ** remember. Keep the publication barrier on actual GC payloads, where GC2
-  ** and the incremental collector must see uv->tv before the upvalue is
-  ** linked into the pending root chain.
-  */
+  /* Retain the captured value itself. The upvalue can still be an opaque
+  ** constructor here, and a later allocation failure may discard it. Never
+  ** enqueue that private parent in the generational remembered set. The
+  ** complete cell is published with the pending closure chain. */
   if (tvisgcv(&uv->tv))
-    lj_gc_pubobjtv(L, uv, &uv->tv);
+    lj_gc_pubroot(L, &uv->tv);
 }
 
 #if LJ_HASJIT

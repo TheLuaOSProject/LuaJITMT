@@ -15850,6 +15850,13 @@ static void gc2_remember_obj(global_State *g, GCobj *o)
   int pushed;
   if (!g || !o)
     return;
+  /* The embedded empty string is an immortal leaf. It has no allocation
+  ** identity to enqueue or recover, just as in MARK and SWEEP. */
+  if (o == obj2gco(&g->strempty)) {
+    lj_assertG(la_load8_acq(&o->gch.gct) == (uint8_t)~LJ_TSTR,
+	       "invalid embedded empty-string type");
+    return;
+  }
   if (gc2_observed_obj_valid_scoped(g, o, &gct, &scope)) {
     /* An IDLE observation may precede activation and a delayed publication.
     ** Keep the exact body admission through the unconditional invalidation. */

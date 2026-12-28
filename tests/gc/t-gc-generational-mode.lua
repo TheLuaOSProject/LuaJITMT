@@ -61,6 +61,27 @@ assert(after_collect.major_cycle_starts >= before_collect.major_cycle_starts)
 assert(after_collect.minor_cycle_requests == before_collect.minor_cycle_requests)
 assert(after_collect.minor_cycle_starts == before_collect.minor_cycle_starts)
 
+-- A loader pushes the embedded empty string as its error accumulator.
+-- Remembering this immortal leaf must never veto subsequent collection.
+collectgarbage("stop")
+package.preload.gen_empty = function() return true end
+assert(require("gen_empty"))
+collectgarbage("collect")
+local _, after_empty = stats_mode()
+assert(after_empty.major_cycle_starts > after_collect.major_cycle_starts)
+
+-- Capturing two tables constructs two private upvalues before either
+-- becomes visible. Only their payloads can enter the remembered set here.
+local function capture(a, b)
+  return function() return a[1] + b[1] end
+end
+local get = capture({19}, {23})
+collectgarbage("collect")
+local _, after_capture = stats_mode()
+assert(after_capture.major_cycle_starts > after_empty.major_cycle_starts)
+assert(get() == 42)
+collectgarbage("restart")
+
 local _, before_remember = stats_mode()
 local holder = {}
 local fallback_seen = false
