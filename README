@@ -25,6 +25,15 @@ Use make clean before changing compiler or build flags. See doc/install.html
 for installation and target support. The tests and benchmark guides are in
 tests/README.md and bench/README.md.
 
+Rolling releases
+----------------
+
+Branch pushes and pull requests run the Linux x86-64 checks, including
+ThreadSanitizer. A bX.Y.Z tag also runs native macOS x86-64 and Windows
+UCRT checks. GitHub publishes a prerelease with all three platform archives
+and SHA256SUMS after the platform tests and archive verification pass.
+The body of an annotated tag supplies the release notes.
+
 Experimental Apple Silicon build
 --------------------------------
 

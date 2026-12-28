@@ -47,15 +47,15 @@ if [[ ! "$tag" =~ ^b[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
   exit 2
 fi
 
-git -C "$root" fetch --tags --force >/dev/null 2>&1 || true
-
-tag_commit=$(git -C "$root" rev-parse "${tag}^{}")
+# The release checkout already has full history. Use its exact tag set, even
+# when a newer release is pushed while this one is still being tested.
+tag_commit=$(git -C "$root" rev-parse --verify "refs/tags/${tag}^{commit}")
 prev=""
 while IFS= read -r candidate; do
   [ "$candidate" != "$tag" ] || continue
   history_tag "$candidate" || continue
   tag_lt "$candidate" "$tag" || continue
-  candidate_commit=$(git -C "$root" rev-parse "${candidate}^{}")
+  candidate_commit=$(git -C "$root" rev-parse "refs/tags/${candidate}^{commit}")
   [ "$candidate_commit" != "$tag_commit" ] || continue
   prev=$candidate
   break
@@ -63,8 +63,19 @@ done <<EOF
 $(git -C "$root" tag --list 'b*' --sort=-version:refname)
 EOF
 
-if [ -n "$prev" ]; then
-  git -C "$root" log --format='- %s' "${prev}..${tag}"
+# Prefer the release summary in an annotated tag. For lightweight or
+# subject-only tags, bound the list so a long merge history stays readable.
+notes=$(git -C "$root" tag --list "$tag" \
+  --format='%(if)%(tag)%(then)%(contents:body)%(end)')
+if [ -n "$notes" ]; then
+  printf '%s\n' "$notes"
+elif [ -n "$prev" ]; then
+  git -C "$root" log -20 --format='- %s' "${candidate_commit}..${tag_commit}"
 else
-  git -C "$root" log -1 --format='- %s' "$tag"
+  git -C "$root" log -1 --format='- %s' "$tag_commit"
+fi
+if [ -n "$prev" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+  printf '\n[All changes since %s](%s/%s/compare/%s...%s)\n' \
+    "$prev" "${GITHUB_SERVER_URL:-https://github.com}" \
+    "$GITHUB_REPOSITORY" "$prev" "$tag"
 fi

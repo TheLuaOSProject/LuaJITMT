@@ -12,17 +12,16 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   LJ_RELEASE_RUN_STOCK: "0"
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
   validate:
     name: Validate rolling tag
     runs-on: ubuntu-24.04
-    env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
       - name: Validate bX.Y.Z tag
         run: |
@@ -39,8 +38,6 @@ jobs:
     runs-on: ubuntu-24.04
     needs: validate
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       LUA: luajit
     steps:
       - name: Checkout release automation
@@ -49,14 +46,10 @@ jobs:
           ref: ${{ github.sha }}
           path: automation
           fetch-depth: 0
-      - name: Install verification tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends unzip xz-utils
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           path: source
           fetch-depth: 0
       - name: Install build tools
@@ -81,8 +74,6 @@ jobs:
     runs-on: macos-26-intel
     needs: validate
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       LUA: luajit
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -95,7 +86,7 @@ jobs:
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           path: source
           fetch-depth: 0
       - name: Install packaging tools
@@ -106,6 +97,9 @@ jobs:
           if ! command -v xz >/dev/null 2>&1; then
             brew install xz
           fi
+      - name: Test native macOS build
+        working-directory: source
+        run: tools/ci/platform_build.sh macos-x86_64
       - name: Build, install, test, and archive macOS binary
         run: |
           LJ_RELEASE_ROOT="$PWD/source" \
@@ -118,14 +112,36 @@ jobs:
             source/release-artifacts/${{ env.RELEASE_TAG }}/LuaJITMT-${{ env.RELEASE_TAG }}-macos-x86_64.tar.xz
             source/release-artifacts/${{ env.RELEASE_TAG }}/LuaJITMT-${{ env.RELEASE_TAG }}-macos-x86_64.tar.xz.sha256
 
+  windows-native:
+    name: Windows x86_64 UCRT build/run
+    runs-on: windows-latest
+    needs: validate
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            make
+            mingw-w64-ucrt-x86_64-gcc
+      - name: Build, run, and test Windows UCRT platform
+        run: |
+          tools/ci/platform_build.sh windows-x86_64-ucrt
+
   windows-ucrt:
     name: Windows x86_64 UCRT artifact
     runs-on: ubuntu-24.04
     container: debian:trixie
     needs: validate
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       LUA: luajit
     steps:
       - name: Install build tools
@@ -144,7 +160,7 @@ jobs:
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           path: source
           fetch-depth: 0
       - name: Build, install, test, and archive Windows UCRT binary
@@ -165,16 +181,17 @@ jobs:
 
   publish:
     name: Publish GitHub release
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     needs:
       - linux
       - macos
       - windows-ucrt
+      - windows-native
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
     steps:
       - name: Checkout release automation
         uses: actions/checkout@v4
@@ -185,13 +202,17 @@ jobs:
       - name: Checkout release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           path: source
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Install verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unzip xz-utils
       - name: Generate release notes and checksums
         run: |
           automation/tools/release/verify_artifacts.sh "$RELEASE_TAG" dist
@@ -209,7 +230,7 @@ jobs:
               --notes-file RELEASE_NOTES.md \
               --prerelease
           else
-            gh release create "$RELEASE_TAG" \
+            gh release create "$RELEASE_TAG" --verify-tag \
               --title "$RELEASE_TAG" \
               --notes-file RELEASE_NOTES.md \
               --prerelease
