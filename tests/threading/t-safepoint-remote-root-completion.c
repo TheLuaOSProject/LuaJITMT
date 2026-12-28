@@ -141,9 +141,23 @@ static void *leader(void *arg)
   signaled = lj_safepoint_handshake(p->g,
     LJ_GC2_HS_SCAN_OWNER_ROOTS|LJ_GC2_HS_FLUSH_SSB);
   assert(signaled == 2);
-  epoch = gc2_hs_epoch_acq(p->g);
-  assert(gc2_hs_pending_acq(p->g) == 0);
-  assert(gc2_hs_leader_acq(p->g) == 0);
+  epoch = p->epoch;
+  if (p->mode == 5) {
+    /* The abort already competes for leadership. It can publish the next
+    ** epoch before our call returns. Force this overlap and check the old
+    ** ACK against the new request while this peer is still running. */
+    while (!lj_tg_reqmask_acq(&p->peer) || !lj_tg_poll_acq(&p->peer))
+      la_cpu_pause();
+    assert(gc2_hs_epoch_acq(p->g) == epoch + 1);
+    assert(lj_tg_hs_epoch_ack_acq(&p->peer) == epoch);
+    assert(gc2_hs_pending_acq(p->g) != 0);
+    assert(gc2_hs_leader_acq(p->g) == lj_tg_tid_acq(&p->late));
+    assert(lj_tg_reqmask_acq(&p->peer) & LJ_GC2_HS_ALLOC_WHITE);
+  } else {
+    assert(gc2_hs_epoch_acq(p->g) == epoch);
+    assert(gc2_hs_pending_acq(p->g) == 0);
+    assert(gc2_hs_leader_acq(p->g) == 0);
+  }
   if (p->mode == 2 || p->mode == 3) {
     uint32_t actions = p->mode == 2 ? LJ_GC2_HS_FLUSH_SSB : LJ_GC2_HS_STOPREQ;
     assert(lj_safepoint_handshake(p->g, actions) >= 2);
@@ -338,7 +352,8 @@ static int native_probe(lua_State *L)
       assert(lj_tg_ssb_next_acq(p->owner) == lj_tg_ssb_base_acq(p->owner));
   }
   if (p->mode == 5) {
-    while (lj_tg_reqmask_acq(p->owner) == 0) la_cpu_pause();
+    while (!lj_tg_reqmask_acq(p->owner) || !lj_tg_poll_acq(p->owner))
+      la_cpu_pause();
     assert(gc2_hs_epoch_acq(p->g) == p->epoch + 1);
     assert(lj_tg_poll_acq(p->owner) == 1);
     assert(lj_tg_hs_epoch_ack_acq(p->owner) == p->epoch);

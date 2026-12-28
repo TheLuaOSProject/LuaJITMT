@@ -23,7 +23,8 @@ introducing a shared field or changing its ownership or memory ordering.
 | g->gc2.tg_registry_incomplete / TG.registry_shadow_missed | sticky universe veto + exact per-body legacy-only marker | failure store rel; readers acq; universe bit never clears; future stable authority must reject an incomplete spine |
 | LJTGRegistrySlot.token / body_value | shadow TG lifecycle + tagged body lease | exact CX16 lifecycle/lease CAS; tagged body exact-CAS; negative reclaim veto only while legacy raw-list/SMR gates remain positive authority |
 | TG.registry_key | owner lifecycle key | owner-private before slot head release; immutable while attached; cleared only by the legacy reclaimer after RECLAIMING admission |
-| TG.poll / TG.reqmask | signal word | store rel by GC; load rlx by owner; ack CAS acq_rel |
+| TG.hs_request_epoch | last counted request | single epoch publisher stores release before counting. Rescans use acquire and skip consumed requests even before the ACK. |
+| TG.poll / TG.reqmask | safepoint signal and actions | release stores, acquire loads and acq_rel exchange on consumption. A refused remote executor requeues its original request. |
 | Node.key | write-once | CAS rlx claim; read rlx and re-check |
 | Node.next | chain link | CAS rel insert; load acq walk |
 | strtab bucket head | chain link | CAS rel insert; load acq walk; bit0 = Harris mark, bit1 = secondary hash |

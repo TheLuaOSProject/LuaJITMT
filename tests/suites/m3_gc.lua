@@ -725,10 +725,10 @@ return function(add)
         }, { cflags = flags, link_luajit = true,
              libs = { "-lm", "-ldl", "-pthread" } })
         for mode = 0, 5 do t:run({ exe, tostring(mode) }, { timeout = "25s" }) end
-        compile_and_run_c(t, t:tmp("lj_t-native-duplicate-darwin"), {
-          t:path("tests", "threading/t-safepoint-local-native-duplicate.c"),
+        compile_and_run_c(t, t:tmp("lj_t-native-detach-darwin"), {
+          t:path("tests", "threading/t-safepoint-native-detach.c"),
           t:path("tests", "lib", "safepoint_completion_darwin.c"),
-          t:path("tests", "lib", "gc2_native_duplicate_darwin.c")
+          t:path("tests", "lib", "gc2_native_detach_darwin.c")
         }, { cflags = flags, timeout = "25s" })
         exe = t:tmp("lj_t-native-root-hold-darwin")
         t:cc(exe, {
@@ -757,7 +757,7 @@ return function(add)
           { name = "threading/t-safepoint-consumed-wake", modes = { false, "clear" }, wraps = {} },
           { name = "threading/t-safepoint-remote-root-completion", modes = { "0", "1", "2", "3", "4", "5" },
             wraps = { "lj_gc2_scan_cycle_owner_tg_roots_native_parked" } },
-          { name = "threading/t-safepoint-local-native-duplicate", modes = { false },
+          { name = "threading/t-safepoint-native-detach", modes = { false },
             wraps = { "lj_gc2_scan_cycle_owner_tg_roots_native_parked", "lj_lex_gc2_markroots" } },
           { name = "threading/t-safepoint-native-root-hold", modes = { "0", "1", "2", "3" },
             wraps = { "lj_gc2_scan_cycle_owner_tg_roots_native_parked",

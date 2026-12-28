@@ -24,7 +24,7 @@
 typedef struct Probe {
   global_State *g;
   TGState owner;
-  uint32_t ready, armed, refused, consumed, remote_scan;
+  uint32_t ready, armed, refused, consumed, counted, remote_scan;
   uint32_t release_scan, detached, teardown_overlap, observed_wait;
   uint32_t local_clear, real_remote_scan, owner_scan;
 #if defined(__APPLE__)
@@ -54,32 +54,17 @@ static void completion_hook(global_State *g, TGState *tg,
 {
   Probe *p = &ctx;
   if (g != p->g || tg != &p->owner || !la_load32_acq(&p->armed)) return;
-  if (point == LJ_SAFEPOINT_COMPLETION_TEST_CONSUMED &&
-      lj_thr_get_tg() == tg && lj_tg_hs_epoch_ack_acq(tg) != epoch) {
+  if (point == LJ_SAFEPOINT_COMPLETION_TEST_COUNTED)
+    assert(la_add32_acqrel(&p->counted, 1) == 0);
+  if (point == LJ_SAFEPOINT_COMPLETION_TEST_CONSUMED) {
+    assert(lj_thr_get_tg() != tg);
+    assert(lj_tg_hs_epoch_ack_acq(tg) != epoch);
     assert(lj_tg_in_native_acq(tg) == 1);
-    {
-      /* A late signal or remote refusal can republish this same counted
-      ** request after our consume and before its epoch claim. Observe only
-      ** valid masks here; the original owner/remote overlap and final pending
-      ** assertions below prove completion of every admitted action. */
-      uint32_t mask = lj_tg_reqmask_acq(tg);
-      if (mask != 0) {
-        uint32_t expected = LJ_GC2_HS_SCAN_OWNER_ROOTS|LJ_GC2_HS_FLUSH_SSB;
-        assert(mask == expected);
-        assert(gc2_hs_epoch_acq(g) == epoch);
-        assert(gc2_hs_actions_acq(g) == expected);
-      }
-    }
-    la_store32_rel(&p->consumed, 1);
-    until(&p->remote_scan, 1);
-  }
-  if (point == LJ_SAFEPOINT_COMPLETION_TEST_CLEARED && lj_thr_get_tg() == tg) {
-    assert(la_load32_acq(&p->remote_scan));
-    assert(!la_load32_acq(&p->release_scan));
     assert(lj_tg_reqmask_acq(tg) == 0);
-    assert(lj_tg_poll_acq(tg) == 0);
-    la_store32_rel(&p->local_clear, 1);
+    (void)la_add32_rlx(&p->consumed, 1);
   }
+  if (point == LJ_SAFEPOINT_COMPLETION_TEST_CLEARED && lj_thr_get_tg() == tg)
+    la_store32_rel(&p->local_clear, 1);
 }
 #if defined(__APPLE__)
 #define __real_lj_gc2_scan_cycle_owner_tg_roots_native_parked \
@@ -101,10 +86,8 @@ extern int __real_lj_gc2_scan_cycle_owner_tg_roots_native_parked(global_State *,
 int __wrap_lj_gc2_scan_cycle_owner_tg_roots_native_parked(global_State *g, TGState *tg)
 {
   if (g == ctx.g && tg == &ctx.owner && la_load32_acq(&ctx.armed) &&
-      !la_load32_acq(&ctx.consumed)) {
-    /* Keep legitimate remote refusal until the owner actually consumes its
-    ** requeued request; scheduling may make the leader retry first. The target
-    ** performs its real local acknowledgement from lj_tg_detach below. */
+      !la_load32_acq(&ctx.refused)) {
+    /* A refusal must requeue the same slot, without a second count. */
     la_store32_rel(&ctx.refused, 1);
     return 0;
   }
@@ -144,14 +127,12 @@ static void *owner(void *arg)
 #else
   p->owner_sysid = (pid_t)syscall(SYS_gettid);
 #endif
-  /* Exercise an attached native owner whose detach services an outstanding
-  ** TG-only acknowledgement. GC workers now close their startup native scope
-  ** first; this fixture retains the local pre-claim duplicate-action hold. */
+  /* Detach after the remote executor consumed its requeued request
+  ** and entered the actual root walk, before its epoch acknowledgement. */
   lj_native_enter(tg);
   lj_tg_attach(p->g, tg);
   la_store32_rel(&p->ready, 1);
-  until(&p->refused, 1);
-  while (lj_tg_reqmask_acq(tg) == 0) la_cpu_pause();
+  until(&p->remote_scan, 1);
   lj_tg_detach(p->g, tg);
   if (!la_load32_acq(&p->release_scan))
     la_store32_rel(&p->teardown_overlap, 1);
@@ -198,8 +179,8 @@ static void *observer(void *arg)
         assert(lj_tg_poll_acq(&p->owner) == 1);
         assert(lj_tg_in_native_acq(&p->owner) == 1);
         assert(lj_tg_reqmask_acq(&p->owner) == 0);
-        assert(lj_tg_hs_epoch_ack_acq(&p->owner) == gc2_hs_epoch_acq(p->g));
-        puts("local native winner remains in exact consumed-poll Darwin wait");
+        assert(lj_tg_hs_epoch_ack_acq(&p->owner) != gc2_hs_epoch_acq(p->g));
+        puts("native detach waits for the remote scan in Darwin wait");
         la_store32_rel(&p->observed_wait, 1);
         break;
       }
@@ -218,8 +199,8 @@ static void *observer(void *arg)
         assert(lj_tg_poll_acq(&p->owner) == 1);
         assert(lj_tg_in_native_acq(&p->owner) == 1);
         assert(lj_tg_reqmask_acq(&p->owner) == 0);
-        assert(lj_tg_hs_epoch_ack_acq(&p->owner) == gc2_hs_epoch_acq(p->g));
-        printf("local native winner remains in exact consumed-poll wait: %s", line);
+        assert(lj_tg_hs_epoch_ack_acq(&p->owner) != gc2_hs_epoch_acq(p->g));
+        printf("native detach waits for the remote scan in wait: %s", line);
         la_store32_rel(&p->observed_wait, 1);
         break;
       }
@@ -256,11 +237,13 @@ int main(void)
   printf("signaled=%u real-remote-scan=%u owner-scan=%u local-clear=%u teardown-during-scan=%u exact-owner-wait=%u pending=%u\n",
       signaled,ctx.real_remote_scan,ctx.owner_scan,ctx.local_clear,
       ctx.teardown_overlap,ctx.observed_wait,gc2_hs_pending_acq(ctx.g));
-  assert(ctx.real_remote_scan == 1 && ctx.owner_scan == 1);
+  assert(signaled == 2 && ctx.counted == 1 && ctx.consumed == 2);
+  assert(ctx.refused && !ctx.local_clear);
+  assert(ctx.real_remote_scan == 1 && ctx.owner_scan == 0);
   assert(gc2_hs_pending_acq(ctx.g) == 0 && gc2_hs_leader_acq(ctx.g) == 0);
   assert(!ctx.teardown_overlap && ctx.observed_wait);
   lua_gc(L, LUA_GCCOLLECT, 0);
   lua_close(L);
-  puts("local native duplicate scan hold PASS");
+  puts("native detach after remote scan retry PASS");
   return 0;
 }

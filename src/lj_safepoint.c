@@ -1182,14 +1182,13 @@ static uint32_t safepoint_signal_late(global_State *g, uint32_t actions,
       continue;  /* 09 section 9.3: attach self-caught this epoch. */
     if (lj_tg_reqmask_acq(tg) != 0)
       continue;  /* Already counted by this handshake. */
-    if (resumable || (actions & LJ_GC2_HS_STOPREQ)) {
-      /* A native executor can consume reqmask before its scan. A stopped
-      ** Lua owner may never return to drain a second counted interrupt.
-      ** If an executor cannot apply a request it requeues its original slot. */
-      if (la_load64_acq(&tg->hs_request_epoch) == epoch)
-	continue;
-      la_store64_rel(&tg->hs_request_epoch, epoch);
-    }
+    /* A zero mask can mean an executor already took the request and has
+    ** yet to publish its ACK. Counting it again can strand the leader after
+    ** the owner returns from its last poll. Every epoch has a single signal
+    ** publisher at a time. A refused executor requeues its original slot. */
+    if (la_load64_acq(&tg->hs_request_epoch) == epoch)
+      continue;
+    la_store64_rel(&tg->hs_request_epoch, epoch);
     (void)gc2_hs_pending_add_rlx(g, 1);
     signaled++;
     safepoint_completion_test_pause(g, tg, epoch,
