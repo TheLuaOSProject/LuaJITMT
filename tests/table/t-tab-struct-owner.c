@@ -49,6 +49,7 @@ typedef struct ResizeCtx {
   int weak_mode_change;
   int check_inline_split;
   int expect_empty;
+  const char *probe;
   int status;
 } ResizeCtx;
 
@@ -326,7 +327,11 @@ static void *resize_worker(void *arg)
   while (!load_flag(ctx->start))
     sched_yield();
 
-  if (ctx->clear)
+  if (ctx->probe) {
+    assert_lua_ok(L, luaL_loadstring(L, ctx->probe));
+    lua_pushvalue(L, 1);
+    assert_lua_ok(L, lua_pcall(L, 1, 0, 0));
+  } else if (ctx->clear)
     lj_tab_clear(L, t);
   else if (ctx->mutate == 3 || ctx->mutate == 5) {
     if (ctx->check_inline_split)
@@ -626,6 +631,69 @@ static void exercise_resize_waits_for_owner(lua_State *L)
   lua_pop(L, 1);
 }
 
+static void exercise_resize_waits_for_retiring_owner(void)
+{
+  const MSize initial_size = LJ_MAX_COLOSIZE + 16;
+  volatile int ready = 0, owner_start = 0, owner_done = 0;
+  volatile int peer_start = 0, peer_done = 0, copying = 0, release = 0;
+  ResizeCtx owner = { 0 }, peer = { 0 };
+  pthread_t peer_thread;
+  lua_State *L = luaL_newstate();
+  GCtab *t;
+  TValue *source;
+
+  assert(L);
+  lua_gc(L, LUA_GCSTOP, 0);
+  lua_createtable(L, (int)initial_size, 0);
+  t = tabV(L->top - 1);
+  source = lj_tab_array_acq(t);
+  assert(source && !lj_tab_array_is_colocated(t, source));
+  lua_pushinteger(L, 11);
+  lua_rawseti(L, 1, 1);
+  /* Exhaust marker IDs in this separate universe to select the owner copy. */
+  la_store64_rel(&G(L)->tab_resize.resize_next_id, LJ_TAB_RESIZE_MARK_ID_MAX);
+  owner.L = new_child_with_table(L, 1);
+  owner.ready = &ready;
+  owner.start = &owner_start;
+  owner.done = &owner_done;
+  owner.asize = initial_size * 2u;
+  peer.L = new_child_with_table(L, 1);
+  peer.ready = &ready;
+  peer.start = &peer_start;
+  peer.done = &peer_done;
+  peer.asize = initial_size * 3u;
+  resize_hook_tab = t;
+  resize_hook_entered = &copying;
+  resize_hook_release = &release;
+  lj_tab_test_set_array_copy_hook(array_copy_hold_hook);
+  assert(pthread_create(&copy_owner, NULL, resize_worker, &owner) == 0);
+  assert(pthread_create(&peer_thread, NULL, resize_worker, &peer) == 0);
+  assert(wait_for_flag(&ready, 2, 1000000));
+  store_flag(&owner_start, 1);
+  assert(wait_for_flag(&copying, 1, 1000000));
+  assert(lj_tab_array_acq(t) == source && lj_tab_array_is_retiring(t, source));
+  assert(!lj_tab_struct_control_is_desc(lj_tab_struct_control_acq(t)));
+
+  lj_tab_test_reset_struct_owner_l_waits();
+  lj_tab_test_set_wait_l_after_yield_hook(assert_resize_wait_unpinned);
+  store_flag(&peer_start, 1);
+  assert(wait_for_count(lj_tab_test_struct_owner_l_waits, 1, 1000000));
+  assert(!load_flag(&peer_done) && !load_flag(&owner_done));
+
+  store_flag(&release, 1);
+  assert(pthread_join(copy_owner, NULL) == 0 && owner.status == 0);
+  assert(pthread_join(peer_thread, NULL) == 0 && peer.status == 0);
+  lj_tab_test_set_wait_l_after_yield_hook(NULL);
+  lj_tab_test_set_array_copy_hook(NULL);
+  resize_hook_tab = NULL;
+  resize_hook_entered = NULL;
+  resize_hook_release = NULL;
+  assert(lj_tab_asize_acq(t) == peer.asize && lj_tab_array_acq(t) != source);
+  lua_rawgeti(L, 1, 1);
+  assert(lua_tointeger(L, -1) == 11);
+  lua_close(L);
+}
+
 static void assert_hash_cutover_values(lua_State *L)
 {
   unsigned seen = 0;
@@ -709,6 +777,65 @@ static void exercise_hash_cutover_owner(lua_State *L, int read_first)
   resize_hook_entered = NULL;
   resize_hook_release = NULL;
   assert_hash_cutover_values(L);
+}
+
+static void exercise_metatable_cutover_owner(lua_State *L, const char *probe)
+{
+  volatile int ready = 0, owner_start = 0, peer_start = 0;
+  volatile int owner_done = 0, peer_done = 0, copying = 0, release = 0;
+  ResizeCtx owner = { 0 }, peer = { 0 };
+  pthread_t owner_thread, peer_thread;
+  GCtab *metatable;
+  Node *oldnode;
+
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 4);
+  metatable = tabV(L->top - 1);
+  lua_pushliteral(L, "protected");
+  lua_setfield(L, 1, "__metatable");
+  lua_newtable(L);
+  lua_pushinteger(L, 73);
+  lua_setfield(L, -2, "answer");
+  lua_setfield(L, 1, "__index");
+  lua_newtable(L);
+  lua_pushvalue(L, 1);
+  assert(lua_setmetatable(L, 2));
+  oldnode = lj_tab_node_acq(metatable);
+  owner.L = new_child_with_table(L, 1);
+  owner.ready = &ready;
+  owner.start = &owner_start;
+  owner.done = &owner_done;
+  owner.hbits = 6;
+  peer.L = new_child_with_table(L, 2);
+  peer.ready = &ready;
+  peer.start = &peer_start;
+  peer.done = &peer_done;
+  peer.probe = probe;
+
+  resize_hook_tab = metatable;
+  resize_hook_entered = &copying;
+  resize_hook_release = &release;
+  lj_tab_test_set_resize_hash_cutover_hook(resize_hold_hook);
+  assert(pthread_create(&owner_thread, NULL, resize_worker, &owner) == 0);
+  assert(pthread_create(&peer_thread, NULL, resize_worker, &peer) == 0);
+  assert(wait_for_flag(&ready, 2, 1000000));
+  store_flag(&owner_start, 1);
+  assert(wait_for_flag(&copying, 1, 1000000));
+  assert(lj_tab_node_acq(metatable) == oldnode && lj_tab_node_is_retiring(oldnode));
+  assert(lj_tab_resize_desc_control_acq(metatable) != NULL);
+  store_flag(&peer_start, 1);
+  assert(wait_for_flag(&peer_done, 1, 1000000));
+  assert(!load_flag(&owner_done));
+  assert(lj_tab_node_acq(metatable) != oldnode);
+  assert(lj_tab_resize_desc_control_acq(metatable) == NULL);
+
+  store_flag(&release, 1);
+  assert(pthread_join(owner_thread, NULL) == 0 && owner.status == 0);
+  assert(pthread_join(peer_thread, NULL) == 0 && peer.status == 0);
+  lj_tab_test_set_resize_hash_cutover_hook(NULL);
+  resize_hook_tab = NULL;
+  resize_hook_entered = NULL;
+  resize_hook_release = NULL;
 }
 
 static void exercise_hash_cutover_weak_value(lua_State *L)
@@ -1692,6 +1819,10 @@ int main(void)
   exercise_resize_owner(L, 1);
   exercise_hash_cutover_owner(L, 0);
   exercise_hash_cutover_owner(L, 1);
+  exercise_metatable_cutover_owner(L,
+    "assert(getmetatable(...) == 'protected')");
+  exercise_metatable_cutover_owner(L,
+    "local t = ...; assert(t.answer == 73)");
   exercise_hash_cutover_weak_value(L);
   exercise_array_migration_owner(L, 0, 0, 0, 0);
   exercise_array_migration_owner(L, 1, 0, 0, 0);
@@ -1739,6 +1870,7 @@ int main(void)
 
   exercise_first_attach_cutover();
   exercise_owner_reserved_key();
+  exercise_resize_waits_for_retiring_owner();
   printf("t-tab-struct-owner OK: table structure ownership is per-table\n");
   return 0;
 }

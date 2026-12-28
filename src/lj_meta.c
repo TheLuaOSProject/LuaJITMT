@@ -516,6 +516,7 @@ static TValue *meta_lookup_rooted(lua_State *L, TValue *out, cTValue *obj,
     int edge = lj_gc2_root_lease_acquire(g, meta_source_current(L, &source),
                                  &osnap, &receiver, smr);
     int lookup = LJ_TAB_GC_LOOKUP_ABSENT;
+    int helped = 0;
     if (edge == LJ_GC2_TV_EDGE_VALID)
       edge = meta_table_lease(g, &osnap, &mtv, &table, smr);
     if (smr)
@@ -524,6 +525,10 @@ static TValue *meta_lookup_rooted(lua_State *L, TValue *out, cTValue *obj,
       if (view != META_LOOKUP_RAW)
         lookup = lj_tab_getstr_leased_try(g, tabV(&mtv), mmname_str(g, mm),
                                           &result, &method);
+      /* Block only after giving the retained metatable's resize a chance to
+      ** complete. Re-resolve the receiver's metatable on the next attempt. */
+      if (lookup == LJ_TAB_GC_LOOKUP_RETRY)
+        helped = lj_tab_resize_help(L, tabV(&mtv));
       if (lookup == LJ_TAB_GC_LOOKUP_ABSENT && view != META_LOOKUP_METHOD)
         result = mtv;
     }
@@ -542,7 +547,8 @@ static TValue *meta_lookup_rooted(lua_State *L, TValue *out, cTValue *obj,
     }
     lj_gc2_lease_release(&table);
     lj_gc2_lease_release(&receiver);
-    lj_tab_wait_l(L);
+    if (!helped)
+      lj_tab_wait_l(L);
   }
 }
 

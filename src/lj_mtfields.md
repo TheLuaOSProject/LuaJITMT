@@ -8,7 +8,7 @@ and the reasons for retaining them.
 | field | class | ordering |
 |---|---|---|
 | TValue in table array/hash, upvalue cell, registry, gcroot | shared slot | rlx (store: rlx; structural publish: rel) |
-| GCtab.array / node | RCU pointer | load acq / store rel; readers pair with header snapshots |
+| GCtab.array / node | RCU pointer | load acq / store rel or exact acq_rel CAS. Resize and rehash sample both roots and reject retiring vectors under a read epoch. A blocked resize contender drops its pins before waiting. |
 | GCtab.arrayhdr / nodehdr (MRefs) | side-vector header | load acq / store rel; flags CAS acq_rel |
 | GCtab.asize / hmask / acap | size/capacity mirrors | load acq / store rel; snapshot against array/node headers where needed |
 | GCtab.freetop | hash free-cursor hint | load acq / store rel on GC64; correctness revalidates nodes or scans |
@@ -32,7 +32,8 @@ and the reasons for retaining them.
 | TG.registry_key | owner lifecycle key | owner-private before slot head release; immutable while attached; cleared only by the legacy reclaimer after RECLAIMING admission |
 | TG.hs_request_epoch | last counted request | single epoch publisher stores release before counting. Rescans use acquire and skip consumed requests even before the ACK. |
 | TG.poll / TG.reqmask | safepoint signal and actions | release stores, acquire loads and acq_rel exchange on consumption. A refused remote executor requeues its original request. |
-| Node.key | write-once | CAS rlx claim; read rlx and re-check |
+| TabNodeHdr.flags | free-slot count and generation flags | acquire loads and exact acq_rel CAS. Shared insertion debits one free-slot credit before publishing a key. Retirement forbids new debits, and a rebuild counts the successor's own empty slots. |
+| Node.key | write-once within a shared generation | publish the canonical key with a nil-to-key acq_rel CAS; readers acquire it and validate the generation. A nil value leaves the key semantically absent. |
 | Node.next | chain link | CAS rel insert; load acq walk |
 | strtab bucket head | chain link | CAS rel insert; load acq walk; bit0 = Harris mark, bit1 = secondary hash |
 | g->str.mask | compatibility mirror | bootstrap store rlx; resize publish rel; diagnostic readers acq |

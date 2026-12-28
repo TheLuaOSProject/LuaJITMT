@@ -1733,16 +1733,21 @@ static void build_subroutines(BuildCtx *ctx)
   |  x64_vm_gcref_acq TAB:RB, TAB:RB->metatable
   |2:
   |  test TAB:RB, TAB:RB
-  |  mov aword [BASE-16], LJ_TNIL
-  |  jz ->fff_res1
-  |  settp TAB:RC, TAB:RB, LJ_TTAB
-  |  mov [BASE-16], TAB:RC		// Store metatable as default result.
+  |  jz >8
   |  load_G TMPR
-  |  x64_vm_gcroot_acq STR:RC, TMPR, (GCROOT_MMNAME+MM_metatable)
+  |  cmp dword GL:TMPR->mt_active, 0
+  |  jne >9
+  |  cmp dword GL:TMPR->mt_entering, 0
+  |  jne >9
+  |  cmp dword GL:TMPR->gc2.n_workers, 0
+  |  jne >9
   |  x64_vm_tab_node_acq r8, TAB:RB
   |  x64_vm_tab_node_flags_acq r9d, r8
   |  test r9d, TABNODE_FLAG_RETIRING
-  |  jnz ->fff_fallback
+  |  jnz >9
+  |  settp TAB:RC, TAB:RB, LJ_TTAB
+  |  mov [BASE-16], TAB:RC		// Store metatable as default result.
+  |  x64_vm_gcroot_acq STR:RC, TMPR, (GCROOT_MMNAME+MM_metatable)
   |  x64_vm_tab_node_hmask_acq RAd, r8
   |  and RAd, STR:RC->sid
   |  settp STR:RC, LJ_TSTR
@@ -1771,6 +1776,23 @@ static void build_subroutines(BuildCtx *ctx)
   |  load_G TMPR
   |  x64_vm_basemt_acq TAB:RB, TMPR, ITYPE
   |  jmp <2
+  |8:
+  |  mov aword [BASE-16], LJ_TNIL
+  |  jmp ->fff_res1
+  |9:
+  |  // Keep the callable and all arguments rooted through a possible wait.
+  |  mov L:RB, SAVE_L
+  |  mov L:RB->base, BASE
+  |  mov SAVE_PC, PC
+  |  lea RD, [BASE+NARGS:RD*8-8]
+  |  mov L:RB->top, RD
+  |  mov CARG1, L:RB
+  |  mov CARG2, BASE
+  |  lea CARG3, [BASE-16]
+  |  call extern lj_meta_getmt_protected_rooted
+  |  mov BASE, L:RB->base
+  |  mov PC, [BASE-8]
+  |  jmp ->fff_res1
   |
   |.ffunc_2 setmetatable
   |  mov TAB:RB, [BASE]

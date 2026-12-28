@@ -361,6 +361,9 @@ struct LJGC2Lease;
 LJ_FUNC int lj_tab_getstr_leased_try(global_State *g, GCtab *t,
                                      const GCstr *key, TValue *out,
                                      struct LJGC2Lease *result);
+/* The caller retains the table. Try to finish its published resize without
+** waiting for a private owner. Returns true if the sampled control changed. */
+LJ_FUNC int lj_tab_resize_help(lua_State *L, GCtab *t);
 /* Long C-side generation scans publish an owner-written epoch pin before
 ** acquiring any raw array/node pointer and drop it after the final dereference.
 ** Nested scopes retain the epoch of the outermost reader. */
