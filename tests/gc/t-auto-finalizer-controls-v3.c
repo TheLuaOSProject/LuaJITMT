@@ -21,6 +21,7 @@
 typedef struct Probe {
   lua_State *L, *child;
   global_State *g;
+  GCSize resume_threshold;
   uint32_t main_tid, depth, calls, nested, attached, go, done, leave;
   int peer, inner_throw, outer_throw, outer_stop, exact;
 } Probe;
@@ -130,6 +131,10 @@ static int finalizer(lua_State *L)
     if (probe.outer_stop) {
       assert(lua_gc(L, LUA_GCSTOP, 0) == 0);
       check_paused(L, 3);
+    } else {
+      probe.resume_threshold = lj_gc_total_load(g);
+      assert(lua_gc(L, LUA_GCRESTART, 0) == 0);
+      check_paused(L, 2);
     }
     (void)la_sub32_rlx(&probe.depth, 1);
     if (probe.outer_throw) {
@@ -198,7 +203,11 @@ int main(int argc, char **argv)
   assert(hookmask_load(g) == oldhook);
   assert(lua_gettop(L) == 0);
   assert(lua_gc(L, LUA_GCISRUNNING, 0) == !probe.outer_stop);
-  if (probe.exact) assert(auto_flags(g) == (unsigned)probe.outer_stop);
+  if (probe.exact) {
+    assert(auto_flags(g) == (unsigned)probe.outer_stop);
+    if (!probe.outer_stop && !probe.outer_throw)
+      assert(lj_gc_threshold_load(g) == probe.resume_threshold);
+  }
   snapshot(L, "after_owned_pause_cleanup");
   if (probe.peer) {
     la_store32_rel(&probe.leave, 1);

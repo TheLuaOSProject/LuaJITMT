@@ -510,9 +510,7 @@ LJ_STATIC_ASSERT(FRAME_TYPEP == 7);
 |  arm64_vm_gl_acq tmp1w, g, gc2.phase
 |  cmp tmp1w, #LJ_GC2_IDLE
 |  bne >6
-|  add ATMP, g, #(GL_OFS(gc.auto_flags)&0xfff000)
-|  add ATMP, ATMP, #(GL_OFS(gc.auto_flags)&0xfff)
-|  ldarb tmp1w, [ATMP]
+|  lsr tmp1, tmp2, #LJ_GC_AUTO_SHIFT
 |  cbz tmp1w, target
 |6:
 |  arm64_vm_gl_acq tmp1, g, gc2.alloc_since_trigger

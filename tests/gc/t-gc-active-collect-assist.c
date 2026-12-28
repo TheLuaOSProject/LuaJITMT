@@ -43,19 +43,13 @@ static void store_flag(volatile int *p, int v)
 
 static void enter_synthetic_active_peer(global_State *g)
 {
-  GCSize threshold = lj_gc_threshold_load(g);
-  assert(mt_live_acq(g) == 0);
-  if (mt_live_add_rlx(g, 1) == 0) {
-    lj_gc_mt_threshold_store(g, threshold);
-    lj_gc_threshold_store(g, LJ_MAX_MEM);
-  }
+  assert(mt_live_add_rlx(g, 1) == 0);
   assert(mt_live_acq(g) == 1);
 }
 
 static void leave_synthetic_active_peer(global_State *g)
 {
   assert(mt_live_sub_acqrel(g, 1) == 1);
-  lj_gc_threshold_store(g, lj_gc_mt_threshold_load(g));
   lj_gc2_finalizer_spawn_release(g);
   mt_live_futex_wake(g, INT_MAX);
   assert(mt_live_acq(g) == 0);

@@ -60,6 +60,7 @@ operations contend or let a stale wake authorize a new operation.
 | Lua stacks and coroutines, `lj_thr.c` | Independent states run concurrently. A conflicting public claim can return busy. | A stack has one execution owner. GC needs a stable stack or an acknowledged native snapshot. State handoff and teardown can wait. |
 | JIT engine and options, `lj_dispatch.c`, `lj_trace.c` | Hot recording tries the recorder once and falls back to the VM. Options are snapshotted for compilation. Engine changes, hotcount resets and re-enabling a prototype bypass the recorder. | A heap has one compiler scratch area. Disabling a function, explicit trace removal, first shared admission and GC worker setup can wait for ownership. An empty trace selection normally skips the peer handshake. Retiring live code protects native users and their dependencies. |
 | Collection, `lj_gc2.c`, `lj_safepoint.c` | Automatic assists can decline a busy worker and leave work due. Other owners can service a pending cycle. Native threads can be scanned where permitted. | Explicit collection and pool changes can park. A counted phase transition needs the required acknowledgements. An owner in a nonpolling region or a retained lifetime lease can delay completion. |
+| GC pacing, `lj_gc.h`, `lj_api.c` | The automatic threshold, public STOP and temporary finalizer pause share one word. Changing the live thread count never saves or restores pacing. A finalizer clears only its own pause. | Sole-mutator physical reclamation can exclude a new attachment. Shutdown waits for attached threads and in-flight admissions before freeing the heap. |
 | Allocation and retirement, `lj_arena.c`, `lj_tg.c` | Thread-local allocation, atomic bitmap transitions, sparse directory scans and batched thread retirement avoid one shared allocator lock. | Safe reuse needs readers to leave and active owners to pass a grace boundary. OS allocation, thread creation and deallocation have their own progress limits. |
 
 ## Operations that deliberately serialize
@@ -91,6 +92,13 @@ Useful checks include the following.
   values and holds the child scan claim through a repeated join.
 * `tests/gc/t-gc2-worker-scheduler.c` covers release before registration,
   several sleepers and a timeout on the same word.
+* `tests/gc/t-auto-control-peer-transitions.c` pauses a first attach or
+  last detach while another thread changes automatic collection. It also
+  checks that native startup storage alone cannot start a shared cycle
+  while allocation debt is below the trigger. An explicit pressure request
+  can still start collection at zero debt.
+* `tests/gc/t-gc2-auto-mark-activation.c` crosses the shared trigger with
+  bytecode allocations while a managed peer cannot acknowledge MARK.
 * `tests/jit/t-jit-token.c` and `tests/threading/t-safepoint-handshake.c`
   exercise a stopped recorder and owner-local dispatch repair.
 * `tests/threading/t-lockless-progress-metrics.c` and the Linux CI

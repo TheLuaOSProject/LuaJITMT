@@ -1770,7 +1770,6 @@ int lj_gc2_init(global_State *g)
 {
   uint32_t i;
   int registry_ready;
-  lj_gc_auto_init(g);
   gc2_gcpause_pct_store_rlx(g, (uint32_t)lj_gc_pause_load(g));
   gc2_assist_shift_store_rlx(g,
     lj_gc2_assist_shift_from_stepmul(lj_gc_stepmul_load(g)));
@@ -1891,7 +1890,6 @@ int lj_gc2_init(global_State *g)
   lj_gc2_cycle_alloc_store(g, 0);
   lj_gc2_trigger_store(g, 0);
   lj_gc2_hard_store(g, 0);
-  lj_gc2_helper_soft_limit_store(g, LJ_GC2_HELPER_IDLE_STEP);
   gc2_assist_runs_store_rlx(g, 0);
   gc2_assist_grey_drained_store_rlx(g, 0);
   gc2_assist_ssb_converted_store_rlx(g, 0);
@@ -2989,27 +2987,11 @@ uint64_t lj_gc2_flush_alloc(global_State *g, TGState *tg)
   return bytes;
 }
 
-static int gc2_logical_stopped(global_State *g)
-{
-  return !lj_gc_auto_running(g);
-}
-
-static void gc2_request_threshold(global_State *g)
-{
-  GCSize total = lj_gc_total_load(g);
-  if (mt_live_acq(g) != 0) {
-    lj_gc_mt_threshold_store(g, total);
-    if (mt_live_acq(g) == 0)
-      lj_gc_threshold_store(g, total);
-  } else {
-    lj_gc_threshold_store(g, total);
-  }
-}
-
 static int gc2_request_cycle_start(global_State *g, TGState *tg,
 				   int honor_stop)
 {
   LJGC2ActivationSnap activation;
+  GCSize threshold;
   uint32_t tid = tg ? lj_tg_tid_acq(tg) : 0;
   if (!g)
     return 0;
@@ -3020,14 +3002,15 @@ static int gc2_request_cycle_start(global_State *g, TGState *tg,
     return 0;  /* Saturated exact authority is absorbing by construction. */
   if (gc2_phase_acq(g) != LJ_GC2_IDLE)
     return 0;
-  if (honor_stop && gc2_logical_stopped(g))
+  threshold = lj_gc_threshold_load(g);
+  if (honor_stop && threshold > LJ_GC_THRESHOLD_MAX)
     return 0;  /* Honor collectgarbage("stop"). */
   /* Never roll back a published tid. A helper can already be holding it
   ** across a resumable MARK handshake when the requester next runs. */
   if (!gc2_request_idle_cas(g, tid))
     return 0;
   gc2_cycle_requests_add(g, 1);  /* 05 section 5.11 telemetry. */
-  gc2_request_threshold(g);  /* Color cycle-driver bridge. */
+  lj_gc_threshold_update(g, threshold, lj_gc_total_load(g));
   return 1;
 }
 
@@ -3610,13 +3593,6 @@ uint32_t lj_gc2_assist_shift_from_stepmul(uint32_t stepmul)
   return shift;
 }
 
-static uint64_t gc2_helper_soft_next(GCSize total)
-{
-  uint64_t max = ~(uint64_t)0;
-  return (uint64_t)total > max - LJ_GC2_HELPER_IDLE_STEP ?
-	 max : (uint64_t)total + LJ_GC2_HELPER_IDLE_STEP;
-}
-
 static uint64_t gc2_hard_check_next(global_State *g, uint64_t since)
 {
   uint64_t hard, max = ~(uint64_t)0;
@@ -3680,23 +3656,24 @@ void lj_gc2_update_pacing(global_State *g)
 void lj_gc2_publish_idle_threshold(global_State *g)
 {
   uint64_t trigger, since, remain, total, limit;
+  GCSize threshold;
   if (!g)
     return;
   if (la_load8_acq(&g->gc.state) != GCSpause ||
       gc2_phase_acq(g) != LJ_GC2_IDLE)
     return;
-  if (lj_gc_threshold_load(g) == LJ_MAX_MEM)
-    return;  /* Honor collectgarbage("stop") and MT stop-the-world gates. */
+  threshold = lj_gc_threshold_load(g);
+  if (threshold > LJ_GC_THRESHOLD_MAX)
+    return;  /* Honor public STOP and finalizer suppression. */
   trigger = lj_gc2_trigger_load(g);
   since = lj_gc2_alloc_since_load(g);
   remain = since >= trigger ? 0 : trigger - since;
   total = (uint64_t)lj_gc_total_load(g);
-  lj_gc2_helper_soft_limit_store(g, gc2_helper_soft_next((GCSize)total));
   limit = (uint64_t)LJ_MAX_MEM - 1u;
   if (remain > limit || total > limit - remain)
-    lj_gc_threshold_store(g, (GCSize)limit);
+    lj_gc_threshold_update(g, threshold, (GCSize)limit);
   else
-    lj_gc_threshold_store(g, (GCSize)(total + remain));
+    lj_gc_threshold_update(g, threshold, (GCSize)(total + remain));
 }
 
 static void gc2_reset_alloc_trigger(global_State *g)
@@ -3708,7 +3685,6 @@ static void gc2_reset_alloc_trigger(global_State *g)
     (void)lj_gc2_flush_alloc(g, tg);
   lj_gc2_cycle_alloc_store(g, lj_gc2_alloc_since_xchg(g, 0));
   lj_gc2_hard_check_store(g, lj_gc2_hard_load(g));
-  lj_gc2_helper_soft_limit_store(g, ~(uint64_t)0);
 }
 
 static int gc2_arena_list_contains(GCArena *a, GCArena *want)
@@ -5908,31 +5884,6 @@ static int gc2_finalizer_sweep_pending(global_State *g)
 static int gc2_finalizer_mt_release_exclusive(global_State *g);
 static int gc2_finalizer_mt_reclaim_exclusive(global_State *g);
 
-static GCSize gc2_finalizer_pause_threshold(global_State *g)
-{
-  GCSize oldt;
-  if (!g)
-    return 0;
-  oldt = mt_live_acq(g) != 0 ? lj_gc_mt_threshold_load(g) :
-	 lj_gc_threshold_load(g);
-  lj_gc_mt_threshold_store(g, oldt);
-  lj_gc_threshold_store(g, LJ_MAX_MEM);
-  return oldt;
-}
-
-static void gc2_finalizer_restore_threshold(global_State *g, GCSize oldt)
-{
-  if (!g)
-    return;
-  lj_gc_threshold_store(g, oldt);
-  if (mt_live_acq(g) != 0) {
-    lj_gc_mt_threshold_store(g, oldt);
-    lj_gc_threshold_store(g, LJ_MAX_MEM);
-    if (mt_live_acq(g) == 0)
-      lj_gc_threshold_store(g, oldt);
-  }
-}
-
 static int gc2_finalizer_mt_release_exclusive(global_State *g)
 {
   if (!g || mt_gc_exclusive_acq(g) == 0)
@@ -6101,7 +6052,6 @@ static int gc2_call_finalizer(global_State *g, lua_State *L,
   int rooted;
   uint8_t oldh;
   uint8_t oldauto;
-  GCSize oldt;
   int continue_gc = 1;
   int errcode;
   ptrdiff_t oldbase;
@@ -6130,7 +6080,6 @@ static int gc2_call_finalizer(global_State *g, lua_State *L,
   lj_assertG(lj_gc2_finalizer_owned_by_current(g),
 	     "automatic GC pause requires finalizer owner");
   oldauto = lj_gc_auto_finalizer_pause(g);
-  oldt = gc2_finalizer_pause_threshold(g);
   lj_trace_abort(g);
   hook_entergc(g);  /* Disable hooks and new traces during __gc. */
   if (LJ_HASPROFILE && (oldh & HOOK_PROFILE)) lj_dispatch_update(g, 0);
@@ -6158,7 +6107,6 @@ static int gc2_call_finalizer(global_State *g, lua_State *L,
   }
   hook_restore(g, oldh);
   if (LJ_HASPROFILE && (oldh & HOOK_PROFILE)) lj_dispatch_update(g, 0);
-  gc2_finalizer_restore_threshold(g, oldt);
   lj_gc_auto_finalizer_resume(g, oldauto);
   if (errcode) {
     ptrdiff_t errslot = savestack(cbL, cbL->top-1);

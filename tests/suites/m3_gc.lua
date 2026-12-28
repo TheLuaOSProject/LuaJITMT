@@ -591,24 +591,11 @@ return function(add)
         })
         return out
       end
-      local stop = compile("gc/t-stop-first-attach", "lj_vm_cpcall")
-      t:run({ stop }, { env = env, timeout = "25s" })
+      local peer_transitions = compile("gc/t-auto-control-peer-transitions",
+                                       "lj_vm_cpcall")
+      t:run({ peer_transitions }, { env = env, timeout = "25s" })
       local numeric = compile("gc/t-auto-restart-numeric-max")
       t:run({ numeric }, { env = env, timeout = "25s" })
-
-      -- These two schedules single-step the GCC threshold-store paths.
-      -- Clang retains the first-live STOP and sequential attachment coverage.
-      local macros = t:tmp("lj_auto-control-compiler-macros.txt")
-      t:run(t.compiler .. " -dM -E -x c /dev/null > " ..
-            utils.shell_quote(macros), { quiet = true, timeout = "25s" })
-      local definitions = utils.read_file(macros)
-      if definitions:find("#define __GNUC__ ", 1, true) and
-         not definitions:find("#define __clang__ ", 1, true) then
-        local first = compile("gc/t-restart-first-attach", "lj_vm_cpcall")
-        local last = compile("gc/t-restart-last-detach")
-        t:run({ first }, { env = env, timeout = "25s" })
-        t:run({ last }, { env = env, timeout = "25s" })
-      end
 
       local finalizers = compile("gc/t-auto-finalizer-controls-v3")
       for peer = 0, 1 do
@@ -635,9 +622,9 @@ return function(add)
       end
 
       local control = compile("gc/t-auto-controls-v2", "lj_native_enter")
-      local function run_control(mode, boundary, peer)
+      local function run_control(mode, boundary, peer, workers)
         t:run({ control, tostring(mode), tostring(boundary), tostring(peer),
-                "0", t:path("tests", "gc/peer-control.lua"),
+                tostring(workers or 0), t:path("tests", "gc/peer-control.lua"),
                 t:path("tests", "gc/control-boundaries.lua") }, {
           env = env, timeout = "50s"
         })
@@ -647,6 +634,8 @@ return function(add)
         for peer = 0, 1 do run_control(mode, 0, peer) end
       end
       run_control(2, 0, 1)
+      run_control(1, 0, 1, 1)
+      run_control(2, 0, 1, 1)
       print("M3 automatic GC control and finalizer query passed")
     end
   })

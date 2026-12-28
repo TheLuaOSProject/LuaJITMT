@@ -98,13 +98,19 @@ static int prepare_mark(lua_State *L)
       assert(gc2_phase_acq(g) == LJ_GC2_WEAK && gc2_weak_root_scanned_acq(g) == 1);
     }
   }
+  /* STEP resumes automatic collection. Keep the prepared phase stable
+  ** through the peer's channel receive and stack setup. */
+  lua_gc(L, LUA_GCSTOP, 0);
   return 0;
 }
 
 static int start_allocation(lua_State *L)
 {
   assert(atomic_load(&owner_parked));
+  assert(gc2_phase_acq(G(L)) == (uint32_t)initial_phase);
+  assert(!lj_gc_auto_running(G(L)));
   atomic_store(&allocation_started, 1);
+  lua_gc(L, LUA_GCRESTART, 0);
   if (trace_exit) {
     global_State *g = G(L);
     unsigned i;
@@ -123,7 +129,6 @@ static int start_allocation(lua_State *L)
       assert(lua_gc(L, LUA_GCSTEP, 1) == 0 || atomic_load(&timed_out));
     assert(gc2_hs_pending_acq(G(L)) || atomic_load(&timed_out));
   }
-  lj_gc_threshold_store(G(L), 0);
   return 0;
 }
 
@@ -226,7 +231,7 @@ static int run_case(int phase)
     "if jit then jit.off() end\n"
     "local threading = require('threading')\n"
     "local keep = {answer = 7391}\n"
-    "if prepare then collectgarbage('stop') end\n"
+    "collectgarbage('stop')\n"
     "local go = threading.channel(1)\n"
     "local peer = assert(threading.spawn(function(hold, resumed, go, keep)\n"
     "  assert(select(2, go:recv(5)) == true); hold(keep)\n"
@@ -236,7 +241,9 @@ static int run_case(int phase)
     "if prepare then prepare() end; assert(go:send(true, 5))\n"
     "while not held() do threading.sleep(0.001) end\n"
     "start()\n"
-    "for i = 1, 150 do local t = {i}; assert(t[1] == i); end\n"
+    /* The shared IDLE path needs enough real allocation to flush local
+    ** debt and cross the trigger. Other cases already have an active cycle. */
+    "for i = 1, prepare and 150 or 2048 do local t = {i}; assert(t[1] == i); end\n"
     "finish()\n"
     "assert(peer:join(5))\n"
     "if not closing then collectgarbage('collect') end\n"

@@ -1908,11 +1908,10 @@ typedef enum {
 /* Garbage collector state. */
 typedef struct GCState {
   GCSize total;		/* Memory currently allocated. */
-  GCSize threshold;	/* Memory threshold. */
+  GCSize threshold;	/* Memory threshold with automatic-GC control bits. */
   uint8_t currentwhite;	/* Current white color. */
   uint8_t state;	/* GC state. */
-  uint8_t auto_flags;  /* Automatic-GC control, independent of pacing thresholds. */
-  uint8_t unused1;
+  uint16_t unused1;
   MSize sweepstr;	/* Sweep position in string table. */
   GCRef root;		/* List of all collectable objects. */
   MRef sweep;		/* Sweep position in root list. */
@@ -2121,7 +2120,6 @@ typedef struct GC2State {
   uint64_t trigger_bytes;  /* Allocation bytes before next GC2 trigger. */
   uint64_t hard_bytes;	/* Allocation bytes before mutator assists. */
   uint64_t hard_check_bytes;  /* Next trace-side hard assist check. */
-  uint64_t helper_soft_limit;  /* Next helper-side idle totalbytes GC step. */
   uint64_t assist_runs;  /* Mutator assist attempts past hard limit. */
   uint64_t assist_grey_drained;  /* Grey objects traced by assists. */
   uint64_t assist_ssb_converted;  /* SSB entries converted by assists. */
@@ -2406,7 +2404,6 @@ typedef struct global_State {
   uint32_t mt_entering;	/* Attach and final release reservations. */
   uint32_t mt_gc_exclusive;  /* Explicit color GC excludes secondary entry. */
   uint32_t mt_shutdown;	/* VM teardown is rejecting new secondary threads. */
-  GCSize mt_gc_threshold;  /* Saved automatic-GC threshold. */
   TabResizeState tab_resize;  /* Cold persistent table-resize state. */
   uint32_t mt_openuv;  /* Bit 0: activated; bits 1..31: open upvalue count. */
 #if LJ_HASJIT

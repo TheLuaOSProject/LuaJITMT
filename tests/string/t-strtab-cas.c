@@ -1409,7 +1409,7 @@ int main(void)
 	 gc2_cycle_leader_acq(g) == 0 &&
 	 gc2_jit_phase_gate_acq(g) != 0);
   (void)lua_gc(L, LUA_GCSTOP, 0);
-  assert(lj_gc_threshold_load(g) == LJ_MAX_MEM);
+  assert(!lj_gc_auto_enabled(g));
   retire_epoch = gc2_hs_epoch_acq(g);
   (void)lj_gc2_reclaim_retired(g, retire_epoch + 1u);
   assert(lj_str_retired_head_acq(g) == NULL);

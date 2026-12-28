@@ -70,9 +70,8 @@ static int gc_logical_running(global_State *g)
 }
 
 /* Allocation checkpoints can publish a request and consume the local debt
-** before an interpreter GC check. The MT threshold bridge must not hide that
-** durable request. Only a normal GC-safe caller may admit it to the existing
-** driver; raw allocation accounting does not have a complete Lua stack. */
+** before an interpreter GC check. Only a GC-safe caller can drive that
+** request. Raw allocation accounting lacks a complete Lua stack. */
 int lj_gc_pending_auto_request(global_State *g)
 {
   return gc2_cycle_leader_acq(g) != 0 &&
@@ -4220,7 +4219,7 @@ int lj_gc2_jit_needs_exit(global_State *g)
 static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
 {
   global_State *g = G(L);
-  GCSize quantum;
+  GCSize threshold = lj_gc_threshold_load(g), quantum;
   int32_t ostate = vmstate_load_acq(g);
   uint64_t sweep_arenas0 = gc2_sweep_owner_arenas_acq(g);
   uint64_t work0 = gc2_worker_runs_acq(g);
@@ -4254,8 +4253,14 @@ static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
           break;
       }
     }
+    /* Starting peers allocates native thread and stack storage. That can
+    ** cross the byte threshold while published allocation debt is below
+    ** the trigger. Keep the shared heap on GC2's request cadence then.
+    ** check_trigger above and explicit pressure requests take precedence.
+    ** The IDLE path below rearms the threshold from remaining debt. */
     if (phase == LJ_GC2_IDLE && gc2_cycle_leader_acq(g) == 0 &&
-	!threshold_step)
+	(!threshold_step || (mt_live_acq(g) &&
+	  lj_gc2_alloc_since_load(g) < lj_gc2_trigger_load(g))))
       break;
     drove = 1;
     done = lj_gc2_step_automatic(L, sweep_limit);
@@ -4295,7 +4300,7 @@ static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
       gc2_worker_runs_acq(g) == work0)
     keep_due = 1;
   quantum = keep_due ? 0 : gc_step_debt_quantum(g);
-  lj_gc_threshold_store(g, lj_gc_total_load(g) + quantum);
+  lj_gc_threshold_update(g, threshold, lj_gc_total_load(g) + quantum);
   vmstate_store_rel(g, ostate);
   return -1;
 }
@@ -4534,6 +4539,7 @@ int LJ_FASTCALL lj_gc_step_jit(global_State *g, MSize steps)
   ERRNO_SAVE
   lua_State *L = lj_tg_cur_L(g);
   TValue *jbase = lj_tg_jit_base(g);
+  GCSize threshold;
   int threshold_step, hard_step, needs_exit;
   TGState *tg;
   if (!L || !jbase) {
@@ -4550,7 +4556,8 @@ int LJ_FASTCALL lj_gc_step_jit(global_State *g, MSize steps)
   hard_step = gc_hard_assist_due_jit(g);
   if (!needs_exit && !hard_step)
     lj_gc2_check_trigger(g, tg);
-  threshold_step = lj_gc_total_load(g) >= lj_gc_threshold_load(g);
+  threshold = lj_gc_threshold_load(g);
+  threshold_step = lj_gc_total_load(g) >= threshold;
   hard_step = gc_hard_assist_due_jit(g);
   if (hard_step) {
     /* A phase/threshold exit owns progress from the interpreter. Service the
@@ -4596,7 +4603,7 @@ int LJ_FASTCALL lj_gc_step_jit(global_State *g, MSize steps)
     ** Phase-aware root/store barriers publish old-generation rescues. Merely
     ** move the active-cycle scheduling threshold; SWEEP->IDLE recomputes final
     ** pacing from live bytes and total allocation. */
-    lj_gc_threshold_store(g,
+    lj_gc_threshold_update(g, threshold,
 	lj_gc_total_load(g) + gc_step_debt_quantum(g));
     if (gc2_n_workers_acq(g) != 0)
       lj_gc2_sweep_publish_wake(g);

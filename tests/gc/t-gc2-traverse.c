@@ -8042,7 +8042,7 @@ static void test_finalizer_spawn_deferred_state(lua_State *L, global_State *g)
 	  LJ_GC2_FINSPAWN_DEFERRED) != 0);
   assert(mt_live_acq(g) != 0);
   assert(mt_gc_exclusive_acq(g) == 0);
-  assert(lj_gc_threshold_load(g) == LJ_MAX_MEM);
+  assert(lj_gc_auto_running(g));
   assert(gc2_finalizer_spawn_deferrals_acq(g) > deferrals0);
 
   assert(luaL_dostring(L,

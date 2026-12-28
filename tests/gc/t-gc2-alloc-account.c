@@ -1047,16 +1047,20 @@ int main(void)
   test_jit_generational_table_store_remembered(L, g, tg);
 #endif
 
-  lj_gc_threshold_store(g, LJ_MAX_MEM);
-  lj_gc2_publish_idle_threshold(g);
-  assert(lj_gc_threshold_load(g) == LJ_MAX_MEM);
-  (void)la_xchg64_acqrel(&g->gc2.alloc_since_trigger, 0);
-  cycle_requests0 = gc2_cycle_requests_acq(g);
-  lj_gc2_account_alloc(g, tg, LJ_GC2_ACCT_FLUSH);
-  assert(la_load64_acq(&tg->local_total) == 0);
-  assert(lj_gc_threshold_load(g) == LJ_MAX_MEM);
-  assert(gc2_cycle_leader_acq(g) == 0);
-  assert(gc2_cycle_requests_acq(g) == cycle_requests0);
+  lua_gc(L, LUA_GCSTOP, 0);
+  {
+    GCSize stopped = lj_gc_threshold_load(g);
+    lj_gc2_publish_idle_threshold(g);
+    assert(lj_gc_threshold_load(g) == stopped);
+    (void)la_xchg64_acqrel(&g->gc2.alloc_since_trigger, 0);
+    cycle_requests0 = gc2_cycle_requests_acq(g);
+    lj_gc2_account_alloc(g, tg, LJ_GC2_ACCT_FLUSH);
+    assert(la_load64_acq(&tg->local_total) == 0);
+    assert(lj_gc_threshold_load(g) == stopped);
+    assert(gc2_cycle_leader_acq(g) == 0);
+    assert(gc2_cycle_requests_acq(g) == cycle_requests0);
+  }
+  lua_gc(L, LUA_GCRESTART, -1);
   lj_gc_threshold_store(g, g->gc.total + 4u * LJ_GC2_ACCT_FLUSH);
   lj_gc2_update_pacing(g);
 

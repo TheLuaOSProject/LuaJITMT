@@ -301,7 +301,8 @@ static void test_pending_idle_request(lua_State *L, global_State *g)
       la_store64_rel(&g->gc2.alloc_since_trigger, 0);
       lj_tg_local_total_xchg_acqrel(L2TG(L), 0);
       /* Synthetic flag state isolates both independent suppression bits. */
-      la_store8_rel(&g->gc.auto_flags, paused[j]);
+      lj_gcsize_store_rel(&g->gc.threshold,
+        LJ_MAX_MEM | ((GCSize)paused[j] << LJ_GC_AUTO_SHIFT));
       lj_gc_test_reset_step_fixtop_calls();
       ljt_lua_pcall(L, 0, 0, "pending IDLE request");
       if (paused[j]) {
@@ -317,7 +318,7 @@ static void test_pending_idle_request(lua_State *L, global_State *g)
         }
         if (i < 2) assert(lj_gc_test_step_fixtop_calls() != 0);
       }
-      la_store8_rel(&g->gc.auto_flags, 0);
+      lj_gcsize_store_rel(&g->gc.threshold, LJ_MAX_MEM);
       finish_gc2_mark(L, g);
     }
   }

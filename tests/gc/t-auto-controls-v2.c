@@ -120,18 +120,16 @@ int main(int argc, char **argv)
   completed = published.completed;
   requests = gc2_cycle_requests_acq(g);
   leader = gc2_cycle_leader_acq(g);
-  if (with_peer) assert(lj_gc_threshold_load(g) == LJ_MAX_MEM);
   assert(lua_gc(L, LUA_GCISRUNNING, 0));
   if (mode == 1 || mode == 2) {
     assert(lua_gc(L, LUA_GCSTOP, 0) == 0);
     if (mode == 2) {
       call(L, stop, 0, 0);
       la_store32_rel(&peer_credit, 0);
-      assert(mt_live_acq(g) == 0 && lj_gc_threshold_load(g) == LJ_MAX_MEM);
+      assert(mt_live_acq(g) == 0 && !lua_gc(L, LUA_GCISRUNNING, 0));
       snapshot(L, "last_detach_stopped", 0, 0);
       call(L, start, 1, 1);
-      assert(mt_live_acq(g) == 1 && lj_gc_threshold_load(g) == LJ_MAX_MEM);
-      assert(lj_gc_mt_threshold_load(g) == LJ_MAX_MEM);
+      assert(mt_live_acq(g) == 1 && !lua_gc(L, LUA_GCISRUNNING, 0));
       snapshot(L, "first_attach_stopped", 0, 0);
     }
     named(L, "control_stopped_alloc");
@@ -186,14 +184,11 @@ int main(int argc, char **argv)
   lua_pop(L, 1);
   call(L, ping, 1, 1);
   call(L, workers, 0, 1);
-  {
-    GCSize restored = lj_gc_mt_threshold_load(g);
-    call(L, stop, 0, 0);
-    if (with_peer) assert(lj_gc_threshold_load(g) == restored);
-  }
+  call(L, stop, 0, 0);
+  assert(lua_gc(L, LUA_GCISRUNNING, 0));
   la_store32_rel(&peer_credit, 0);
   assert(mt_live_acq(g) == 0 && gc2_n_workers_acq(g) == 0);
-  snapshot(L, "last_detach_running_restored", 0, filler);
+  snapshot(L, "last_detach_running", 0, filler);
   full_cycles(L);
   cleanup = snapshot(L, "sole_main_recovered", 0, filler);
   assert(cleanup.strings <= base.strings && cleanup.reclaimed >= base.reclaimed + nstrings);

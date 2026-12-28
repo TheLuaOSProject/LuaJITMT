@@ -294,36 +294,54 @@ static LJ_AINLINE void lj_gc_total_adjust(global_State *g, GCSize osz,
     lj_gc_total_sub(g, osz - nsz);
 }
 
+/* One scheduling word is shared by both the sole mutator and attached peers.
+** The two high bits suppress the VM/JIT's unsigned threshold comparison while
+** retaining the byte threshold. Public control and callback suppression can
+** change independently, including during a reentrant finalizer. */
+#define LJ_GC_AUTO_SHIFT	62
+#define LJ_GC_AUTO_STOPPED	0x01u
+#define LJ_GC_AUTO_FINPAUSE	0x02u
+#define LJ_GC_THRESHOLD_MAX	(((GCSize)1 << LJ_GC_AUTO_SHIFT) - 1)
+#define LJ_GC_AUTO_STOPPED_BIT	((GCSize)LJ_GC_AUTO_STOPPED << LJ_GC_AUTO_SHIFT)
+#define LJ_GC_AUTO_FINPAUSE_BIT	((GCSize)LJ_GC_AUTO_FINPAUSE << LJ_GC_AUTO_SHIFT)
+
+LJ_STATIC_ASSERT(LJ_MAX_MEM <= LJ_GC_THRESHOLD_MAX);
+
 static LJ_AINLINE GCSize lj_gc_threshold_load(global_State *g)
 {
   return lj_gcsize_load_acq(&g->gc.threshold);
 }
 
-static LJ_AINLINE void lj_gc_threshold_store(global_State *g, GCSize threshold)
+static LJ_AINLINE GCSize lj_gc_threshold_clamp(GCSize threshold)
 {
-  lj_gcsize_store_rel(&g->gc.threshold, threshold);
+  return threshold > LJ_GC_THRESHOLD_MAX ? LJ_GC_THRESHOLD_MAX : threshold;
 }
 
-#define LJ_GC_AUTO_STOPPED	0x01u
-#define LJ_GC_AUTO_FINPAUSE	0x02u
+/* Pacing is advisory. An intervening control change or newer pacing update
+** wins the publication; the ordinary allocation checks can retry later. */
+static LJ_AINLINE void lj_gc_threshold_update(global_State *g, GCSize old,
+					      GCSize threshold)
+{
+  if (old <= LJ_GC_THRESHOLD_MAX)
+    (void)la_cas64(&g->gc.threshold, &old, lj_gc_threshold_clamp(threshold),
+		   LA_ACQ_REL, LA_ACQ);
+}
+
+static LJ_AINLINE void lj_gc_threshold_store(global_State *g, GCSize threshold)
+{
+  lj_gc_threshold_update(g, lj_gc_threshold_load(g), threshold);
+}
 
 static LJ_AINLINE uint8_t lj_gc_auto_flags_load(global_State *g)
 {
-  return la_load8_acq(&g->gc.auto_flags);
+  return (uint8_t)(lj_gc_threshold_load(g) >> LJ_GC_AUTO_SHIFT);
 }
 
-static LJ_AINLINE void lj_gc_auto_init(global_State *g)
-{
-  la_store8_rel(&g->gc.auto_flags, 0);
-}
-
-/* Public logical control is independent of temporary finalizer suppression. */
 static LJ_AINLINE int lj_gc_auto_enabled(global_State *g)
 {
   return !(lj_gc_auto_flags_load(g) & LJ_GC_AUTO_STOPPED);
 }
 
-/* Automatic admission also honors the pause owned by an active finalizer. */
 static LJ_AINLINE int lj_gc_auto_running(global_State *g)
 {
   return lj_gc_auto_flags_load(g) == 0;
@@ -331,26 +349,32 @@ static LJ_AINLINE int lj_gc_auto_running(global_State *g)
 
 static LJ_AINLINE void lj_gc_auto_stop(global_State *g)
 {
-  (void)la_or8_acqrel(&g->gc.auto_flags, LJ_GC_AUTO_STOPPED);
+  (void)la_or64_acqrel(&g->gc.threshold, LJ_GC_AUTO_STOPPED_BIT);
 }
 
-static LJ_AINLINE void lj_gc_auto_restart(global_State *g)
+static LJ_AINLINE void lj_gc_auto_restart(global_State *g, GCSize threshold)
 {
-  (void)la_and8_acqrel(&g->gc.auto_flags, (uint8_t)~LJ_GC_AUTO_STOPPED);
+  GCSize old = lj_gc_threshold_load(g);
+  threshold = lj_gc_threshold_clamp(threshold);
+  while (!la_cas64(&g->gc.threshold, &old,
+		   threshold | (old & LJ_GC_AUTO_FINPAUSE_BIT),
+		   LA_ACQ_REL, LA_ACQ))
+    ;
 }
 
 /* Finalizer ownership serializes foreign callbacks and permits same-owner
-** recursion. Only the outer scope clears its pause, retaining any public STOP
-** that was published by the callback or another mutator in the meantime. */
+** recursion. Only the outer scope clears its pause. Its cleanup leaves any
+** public control and pacing published by the callback or a peer intact. */
 static LJ_AINLINE uint8_t lj_gc_auto_finalizer_pause(global_State *g)
 {
-  return la_or8_acqrel(&g->gc.auto_flags, LJ_GC_AUTO_FINPAUSE);
+  GCSize old = la_or64_acqrel(&g->gc.threshold, LJ_GC_AUTO_FINPAUSE_BIT);
+  return (uint8_t)(old >> LJ_GC_AUTO_SHIFT);
 }
 
 static LJ_AINLINE void lj_gc_auto_finalizer_resume(global_State *g, uint8_t old)
 {
   if (!(old & LJ_GC_AUTO_FINPAUSE))
-    (void)la_and8_acqrel(&g->gc.auto_flags, (uint8_t)~LJ_GC_AUTO_FINPAUSE);
+    (void)la_and64_acqrel(&g->gc.threshold, ~LJ_GC_AUTO_FINPAUSE_BIT);
 }
 
 static LJ_AINLINE MSize lj_gc_pause_load(global_State *g)
@@ -381,17 +405,6 @@ static LJ_AINLINE void lj_gc_stepmul_store(global_State *g, MSize stepmul)
 static LJ_AINLINE MSize lj_gc_stepmul_xchg(global_State *g, MSize stepmul)
 {
   return (MSize)la_xchg32_acqrel(&g->gc.stepmul, (uint32_t)stepmul);
-}
-
-static LJ_AINLINE GCSize lj_gc_mt_threshold_load(global_State *g)
-{
-  return lj_gcsize_load_acq(&g->mt_gc_threshold);
-}
-
-static LJ_AINLINE void lj_gc_mt_threshold_store(global_State *g,
-						GCSize threshold)
-{
-  lj_gcsize_store_rel(&g->mt_gc_threshold, threshold);
 }
 
 static LJ_AINLINE uint64_t lj_gc2_alloc_since_load(global_State *g)
@@ -465,17 +478,6 @@ static LJ_AINLINE int lj_gc2_hard_check_cas(global_State *g, uint64_t *oldp,
 {
   return la_cas64(&g->gc2.hard_check_bytes, oldp, bytes,
 		  LA_ACQ_REL, LA_ACQ);
-}
-
-static LJ_AINLINE uint64_t lj_gc2_helper_soft_limit_load(global_State *g)
-{
-  return la_load64_acq(&g->gc2.helper_soft_limit);
-}
-
-static LJ_AINLINE void lj_gc2_helper_soft_limit_store(global_State *g,
-						      uint64_t bytes)
-{
-  la_store64_rel(&g->gc2.helper_soft_limit, bytes);
 }
 
 static LJ_AINLINE int lj_gc2_hard_limit_reached(global_State *g)

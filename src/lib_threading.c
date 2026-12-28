@@ -774,6 +774,8 @@ static int threading_gc_enter_counted(lua_State *L, GCudata *rootud,
     uint32_t expect;
     uint32_t exclusive;
     int token;
+    /* A sole-mutator sweep can have claimed a body for physical destruction.
+    ** This admission must wait for the pass to release its exclusive proof. */
     while ((exclusive = mt_gc_exclusive_acq(g)) != 0) {
       if (mt_shutdown_acq(g) != 0) {
 	if (!retain_entering)
@@ -799,19 +801,7 @@ static int threading_gc_enter_counted(lua_State *L, GCudata *rootud,
     threading_mt_active_finish_traces(L, token);
     if (rootud)
       threading_spawn_gc_handoff(L, rootud);
-    if (mt_live_add_rlx(g, 1) == 0) {
-      GCSize threshold = lj_gc_threshold_load(g);
-      /* A finalizer temporarily suppresses automatic collection while its
-      ** callback runs. The callback latch is nested-safe and excludes GC2's
-      ** queue-drain owner scope; legacy g->gc.state is unrelated here. */
-      if (threshold == LJ_MAX_MEM &&
-	  (gc2_finalizer_spawn_latch_acq(g) &
-	   LJ_GC2_FINSPAWN_CALLBACK_ACTIVE) != 0)
-	threshold = lj_gc_mt_threshold_load(g);
-      lj_gc_mt_threshold_store(g, threshold);
-      /* Disable the legacy threshold while workers use GC2. */
-      lj_gc_threshold_store(g, LJ_MAX_MEM);
-    }
+    (void)mt_live_add_rlx(g, 1);
     /* Pair live publication with the string collector's post-gate recheck.
     ** mt_entering remains held until after this test, so either counter also
     ** independently closes the transition window. */
@@ -845,7 +835,6 @@ static void threading_gc_leave(global_State *g)
   ** publishing the decrement, including on provisional attach rollback. */
   (void)mt_entering_add_acqrel(g, 1);
   if (mt_live_sub_acqrel(g, 1) == 1) {
-    lj_gc_threshold_store(g, lj_gc_mt_threshold_load(g));
     lj_gc2_finalizer_spawn_release(g);
     mt_live_futex_wake(g, INT_MAX);
   }

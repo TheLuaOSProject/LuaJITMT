@@ -285,8 +285,6 @@ static int begin(lua_State *L)
   }
   lua_gc(L, LUA_GCRESTART, 0);
   lj_gc_threshold_store(G(L), 0);
-  if (terminal)
-    lj_gc_mt_threshold_store(G(L), 0);
   lua_pushboolean(L, 1);
   return 1;
 }

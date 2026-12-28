@@ -20,8 +20,7 @@ for required in \
   'arm64_vm_gl_acq tmp1w, g, gc2.cycle_leader' \
   'arm64_vm_gl_acq tmp1w, g, gc2.phase' \
   'cmp tmp1w, #LJ_GC2_IDLE' \
-  'GL_OFS(gc.auto_flags)&0xfff000' \
-  'ldarb tmp1w, [ATMP]' \
+  'lsr tmp1, tmp2, #LJ_GC_AUTO_SHIFT' \
   'cbz tmp1w, target' \
   'arm64_vm_gl_acq tmp1, g, gc2.alloc_since_trigger' \
   'arm64_vm_gl_acq tmp2, g, gc2.hard_bytes' \
@@ -51,7 +50,7 @@ total_line=$(line_of "$predicate" 'GL_OFS(gc.total)')
 threshold_line=$(line_of "$predicate" 'GL_OFS(gc.threshold)')
 leader_line=$(line_of "$predicate" 'gc2.cycle_leader')
 phase_line=$(line_of "$predicate" 'gc2.phase')
-flags_line=$(line_of "$predicate" 'gc.auto_flags')
+flags_line=$(line_of "$predicate" 'LJ_GC_AUTO_SHIFT')
 since_line=$(line_of "$predicate" 'gc2.alloc_since_trigger')
 hard1_line=$(printf '%s\n' "$predicate" | \
   grep -nF 'gc2.hard_bytes' | sed -n '1s/:.*//p')
@@ -196,16 +195,14 @@ check_predicate_object() {
   }
   nldarw=$(printf '%s\n' "$region" | \
     grep -Ec '[[:space:]]ldar[[:space:]]+w[0-9]+, [[]x14[]]' || true)
-  nldarb=$(printf '%s\n' "$region" | \
-    grep -Ec '[[:space:]]ldarb[[:space:]]+w[0-9]+, [[]x14[]]' || true)
-  test "$nldarw" -eq 2 && test "$nldarb" -eq 1 || {
-    echo "$symbol lost request/phase/auto-flags acquire widths" >&2
+  test "$nldarw" -eq 2 || {
+    echo "$symbol lost request/phase acquire widths" >&2
     exit 1
   }
   nglobal=$(printf '%s\n' "$region" | \
     grep -Ec '[[:space:]]add[[:space:]]+x14, x22, #0x' || true)
-  test "$nglobal" -eq 8 || {
-    echo "$symbol emitted $nglobal global predicate addresses, expected 8" >&2
+  test "$nglobal" -eq 7 || {
+    echo "$symbol emitted $nglobal global predicate addresses, expected 7" >&2
     exit 1
   }
   printf '%s\n' "$region" | \

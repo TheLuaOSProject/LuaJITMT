@@ -122,7 +122,7 @@ static Snapshot snapshot(lua_State *L, const char *stage, unsigned round,
          s.peers, s.workers, s.worker_async, s.worker_runs,
          la_load32_acq(&peer_checks), filler);
   printf("{\"diagnostic\":\"%s\",\"round\":%u,\"threshold\":%" PRIu64
-         ",\"mt_threshold\":%" PRIu64 ",\"alloc_since\":%" PRIu64
+         ",\"auto_flags\":%u,\"alloc_since\":%" PRIu64
          ",\"trigger\":%" PRIu64 ",\"hard\":%" PRIu64
          ",\"hard_check\":%" PRIu64 ",\"local_total\":%" PRIu64
          ",\"cycle_leader\":%u,\"worker_active\":%u,\"worker_busy\":%" PRIu64
@@ -131,7 +131,7 @@ static Snapshot snapshot(lua_State *L, const char *stage, unsigned round,
          ",\"cycle_requests\":%" PRIu64 ",\"major_roots\":%" PRIu64
          ",\"worker_started\":%u,\"worker_exited\":%u,\"worker_stop\":%u}\n",
          stage, round, (uint64_t)lj_gc_threshold_load(g),
-         (uint64_t)lj_gc_mt_threshold_load(g), lj_gc2_alloc_since_load(g),
+         (unsigned)lj_gc_auto_flags_load(g), lj_gc2_alloc_since_load(g),
          lj_gc2_trigger_load(g), lj_gc2_hard_load(g), lj_gc2_hard_check_load(g),
          lj_tg_local_total_acq(L2TG(L)), gc2_cycle_leader_acq(g),
          gc2_worker_active_acq(g), gc2_worker_busy_retries_acq(g),
