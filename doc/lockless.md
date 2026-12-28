@@ -1,0 +1,95 @@
+# Synchronization review for Linux x86-64
+
+This review covers the shared-heap runtime, including C entry points and
+compiled traces. The runtime still has blocking paths. A single atomic
+instruction, a successful stress test or the absence of a pthread mutex
+does not prove lock freedom.
+
+The useful test for each path is to stop one participant indefinitely.
+Can another caller complete the same operation on the same object?
+Can it run unrelated Lua code? Can it reclaim memory? These answers often
+differ. A successful CAS by a rival shows progress. Retrying until a
+particular thread clears a flag is a wait, even if it only calls
+`lj_thr_retry_yield`.
+
+## Shared mechanisms
+
+* **Publication and reclamation.** Publish initialized values and immutable
+  records with release operations. Readers acquire the publication and
+  protect the body with its existing root, epoch or lease. A retired pointer
+  needs a lifetime guarantee even if the pointer load was atomic.
+* **Exclusive ownership.** `la_lock_try` in `src/lj_atomic.h` claims one
+  32-bit word. A loser can leave immediately. A caller that must wait marks
+  the same word contended before sleeping. `la_lock_release` wakes all only
+  if it observes that marker. A timeout never removes another waiter's
+  registration. This is a sleeping mutex with no FIFO guarantee.
+* **Notifications.** `lj_thr_wait_u32` in `src/lj_thr.c` parks on an exact
+  32-bit value. It publishes the caller as native so GC can still scan its
+  roots and returns pending safepoint actions. The caller keeps the word
+  alive and rechecks its predicate after every return. Use
+  `lj_thr_lock_wait` for the exclusive word. Low-level waits are also
+  needed before thread registration, during native teardown and inside the
+  handshake implementation itself. Entering the VM there could recurse.
+* **Stopping an owner.** A Lua call that can block on another worker must
+  first release any detachable recorder that worker could need. Check for
+  shutdown after returning from native code. Avoid throwing while a
+  partial resize, a stack claim or teardown still needs cleanup.
+
+The lock word is for a single exclusive owner with no identity. Other
+words carry information the consumer needs, including a module completion
+epoch, a parser generation and pending handshake actions. The OS wait
+primitive is shared. Combining these predicates would make unrelated
+operations contend or let a stale wake authorize a new operation.
+
+## Data and execution paths
+
+| Path | What another thread can do | Remaining dependency |
+| --- | --- | --- |
+| Buffered channels, `lj_chan.c` | A 16-byte CAS publishes or removes the value and sequence together. Either side can advance lagging cursors and finish a close. | A full or empty queue can park by API contract. An unbuffered send needs a receiver. Returning a collectable value also needs a GC lease and a rooted destination. |
+| Completed joins, `lib_threading.c` | The worker publishes one immutable tuple. Readers can finish with another joiner or a GC scanner stopped on the child stack. | Waiting for completion is explicit. One joiner reaps the native thread and removes the live root. The handle keeps results alive until collection. |
+| Tables, `lj_tab.c` | Atomic slot updates and helping on published resize descriptors let peers continue. Read epochs protect old storage. Idle VM hits revalidate before exposing a result. | A structural owner with no helpable descriptor, an unfinished array retirement or a GC store gate can still delay access. A stalled reader can defer reclamation. |
+| Strings, `lj_str.c` | Interners can race to publish one canonical identity. Speculative growth can back off if readers are active. | Interning can retry a retiring generation or wait for a lease on a quarantined string during sweep. Reusing a string being reclaimed would break identity and memory safety. |
+| Lua stacks and coroutines, `lj_thr.c` | Independent states run concurrently. A conflicting public claim can return busy. | A stack has one execution owner. GC needs a stable stack or an acknowledged native snapshot. State handoff and teardown can wait. |
+| JIT engine and options, `lj_dispatch.c`, `lj_trace.c` | Hot recording tries the recorder once and falls back to the VM. Options are snapshotted for compilation. Engine changes and hotcount resets publish for consumption by each owner. | A heap has one compiler scratch area. Explicit trace removal, prototype changes, first shared admission and GC worker setup can wait for ownership. Trace retirement protects active native code and its dependencies. |
+| Collection, `lj_gc2.c`, `lj_safepoint.c` | Automatic assists can decline a busy worker and leave work due. Other owners can service a pending cycle. Native threads can be scanned where permitted. | Explicit collection and pool changes can park. A counted phase transition needs the required acknowledgements. An owner in a nonpolling region or a retained lifetime lease can delay completion. |
+| Allocation and retirement, `lj_arena.c`, `lj_tg.c` | Thread-local allocation, atomic bitmap transitions, sparse directory scans and batched thread retirement avoid one shared allocator lock. | Safe reuse needs readers to leave and active owners to pass a grace boundary. OS allocation, thread creation and deallocation have their own progress limits. |
+
+## Operations that deliberately serialize
+
+| Operation | Reason | Implementation |
+| --- | --- | --- |
+| Lua mutex | The caller requests exclusion across several Lua operations. | `threading_mutex_lock` parks only on contention. `trylock` never waits. |
+| Module loading | A loader can run arbitrary Lua and native side effects. A second loader for the same name must observe the first result or failure. | `package_claim_wait` checks a per-name claim and sleeps on a completion epoch. Recursive require observes the owner. |
+| FFI declaration changes | A declaration can complete a previously visible type and update related fields. Exposing a partial layout is unsafe. | `lj_ctype_parse_lock` publishes an odd generation. Readers that need a stable snapshot can wait for the generation to change. |
+| Locale | libc owns a process-wide locale and may reuse the returned string. Heap registration, checking for active participants, mutation and copying the result must agree. | `lib_os.c` uses a process lock and a temporary writer flag observed by entrants. The lock is released before handing a Lua string to the caller. |
+| Profiling and optional GDB JIT support | Signal and timer state and the debugger descriptor are process resources. Stopping a session must respect callbacks and descriptor lifetimes. | `lj_profile.c` waits on lifecycle changes and active callbacks. `lj_gdbjit.c` uses try-only live updates. Teardown waits to unregister surviving entries. |
+| Startup, shutdown and finalization | A worker needs a published state before entry. A closing heap cannot free storage reachable by a worker. A finalizer must run once and can call Lua. | `lib_threading.c` tracks entrants and live workers. GC2 and FFI retain finalizer records until the corresponding generation is finished. |
+
+## Checking a change
+
+Start with the field rules in [lj_mtfields.md](../src/lj_mtfields.md).
+For each wait, document the protected resource, the actor that can wake
+it and the exit path on timeout, shutdown or error. Prefer avoiding the
+claim, publishing a complete value or helping an existing operation when
+that preserves semantics. Keep the reason for necessary waiting next to
+the code.
+
+Use [the test launcher](../tests/README.md) in separate build directories.
+Useful checks include the following.
+
+* `tests/threading/t-chan-stress.c` stops participants between a slot
+  commit and a cursor update.
+* `tests/threading/t-thread-live-slots.c` removes the original stack
+  values and holds the child scan claim through a repeated join.
+* `tests/gc/t-gc2-worker-scheduler.c` covers release before registration,
+  several sleepers and a timeout on the same word.
+* `tests/jit/t-jit-token.c` and `tests/threading/t-safepoint-handshake.c`
+  exercise a stopped recorder and owner-local dispatch repair.
+* `tests/threading/t-lockless-progress-metrics.c` and the Linux CI
+  sanitizer jobs check additional schedules. Also test with the JIT off.
+
+Application code still needs synchronization for compound invariants.
+For instance, a read, addition and write to one table field can lose an
+update. Use a channel or an explicit Lua mutex when every increment must
+be counted. FFI pointers and user-supplied native code require their own
+lifetime and synchronization rules.

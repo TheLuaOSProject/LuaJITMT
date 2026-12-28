@@ -141,7 +141,7 @@ int main(void)
   assert_rooted_identity(L, &root, ud);
 
   mutex = (LJMutex *)uddata(ud);
-  mutex->state = LJ_MUTEX_UNLOCKED;
+  mutex->state = LA_LOCK_FREE;
   lj_udata_specialize(L, ud, UDTYPE_MUTEX);
   full_cycle(L);
   assert_rooted_identity(L, &root, ud);

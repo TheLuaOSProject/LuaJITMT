@@ -153,9 +153,6 @@ static LJ_AINLINE uint32_t lj_thr_id_alloc(uint32_t *counter)
   }
 }
 
-#define LJ_MUTEX_UNLOCKED	0u
-#define LJ_MUTEX_LOCKED		1u
-
 typedef struct LJMutex {
   uint32_t state;
 } LJMutex;
@@ -436,6 +433,16 @@ LJ_FUNC void lj_thr_fence(void);
 LJ_FUNC void lj_thr_sched_yield(void);
 LJ_FUNC uint32_t lj_thr_yield(lua_State *L);
 LJ_FUNC uint32_t lj_thr_retry_yield(lua_State *L);
+/* Bounded VM parks return the actions observed on reentry. */
+#define LJ_THR_WAIT_NS 1000000
+LJ_FUNC uint32_t lj_thr_wait_u32(lua_State *L, uint32_t *word,
+                                uint32_t expected, int64_t ns);
+static LJ_AINLINE uint32_t lj_thr_lock_wait(lua_State *L, uint32_t *word,
+                                          int64_t ns)
+{
+  return la_lock_prepare_wait(word) ?
+    lj_thr_wait_u32(L, word, LA_LOCK_CONTENDED, ns) : 0;
+}
 LJ_FUNC uint32_t lj_thr_sleep_ns(lua_State *L, int64_t ns);
 LJ_FUNC void lj_threading_shutdown(lua_State *L);
 LJ_FUNC int lj_threading_live_retry_tgs_terminal(global_State *g);

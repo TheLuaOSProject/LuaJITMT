@@ -2129,9 +2129,8 @@ void lj_state_dropresumeclaim(LJStateClaim *claim)
 uint32_t lj_state_owner_wait(lua_State *L, lua_State *target, uint32_t owner,
 			     int64_t ns)
 {
-  TGState *tg = L ? L2TG(L) : lj_thr_tls_get();
   LJStateOwner expected;
-  uint32_t seq, actions = 0;
+  uint32_t seq;
   if (!target || owner == 0)
     return 0;
   if (owner == LJ_THREAD_GCSCAN || owner == LJ_THREAD_GCPREP)
@@ -2152,19 +2151,22 @@ uint32_t lj_state_owner_wait(lua_State *L, lua_State *target, uint32_t owner,
   ** even if the numeric owner id remains the same. */
   if (!lj_state_owner_word_cas(target, &expected, expected))
     return 0;
-  /*
-  ** State-owner waits are native waits, not VM stalls. Mark the TG native so
-  ** safepoint/STOPREQ handshakes can observe it while the futex wait blocks.
-  */
+  return lj_thr_wait_u32(L, &target->owner_wait_seq, seq, ns);
+}
+
+/* A parked mutator must stay visible to stack scans and shutdown. The
+** caller keeps the word alive, decides whether its recorder may be detached
+** and checks its own STOPREQ policy on return. A wake is only a reason to
+** recheck the predicate. In particular the kernel may observe a newer word
+** before it puts this thread to sleep. */
+uint32_t lj_thr_wait_u32(lua_State *L, uint32_t *word, uint32_t expected,
+                          int64_t ns)
+{
+  TGState *tg = L ? L2TG(L) : lj_thr_tls_get();
   if (tg)
     lj_native_enter(tg);
-  (void)la_futex_wait(&target->owner_wait_seq, seq, ns);
-  if (L) {
-    actions = lj_native_leave(L);
-  } else if (tg) {
-    actions = lj_native_leave_tg(tg);
-  }
-  return actions;
+  (void)la_futex_wait(word, expected, ns);
+  return L ? lj_native_leave(L) : tg ? lj_native_leave_tg(tg) : 0;
 }
 
 void lj_state_release(lua_State *L, uint32_t tid)

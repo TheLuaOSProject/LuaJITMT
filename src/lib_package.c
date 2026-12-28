@@ -39,7 +39,6 @@
 #define SYMPREFIX_CF		"luaopen_%s"
 #define SYMPREFIX_BC		"luaJIT_BC_%s"
 
-#define PACKAGE_CLAIM_WAIT_NS	1000000
 
 #define PACKAGE_CLAIM_PEER	0
 #define PACKAGE_CLAIM_ACQUIRED	1
@@ -721,23 +720,19 @@ static int package_claim_peer(GCtab *claims, GCstr *key, uint32_t tid)
 	 !package_claim_is_owner(&claim, tid);
 }
 
-static uint32_t package_claim_epoch_wait(lua_State *L, uint32_t *epochp,
-					 uint32_t epoch)
-{
-  uint32_t actions;
-  lj_native_enter(L2TG(L));
-  (void)la_futex_wait(epochp, epoch, PACKAGE_CLAIM_WAIT_NS);
-  actions = lj_native_leave(L);
-  return actions;
-}
-
+/* Only one loader for the same module may run its side effects. Other
+** names can proceed. Sample the completion epoch before rechecking the
+** claim, so a release in this window also defeats the kernel wait. */
 static void package_claim_wait(lua_State *L, GCtab *claims, GCstr *key,
 			       uint32_t tid, uint32_t *epochp)
 {
-  while (package_claim_peer(claims, key, tid)) {
+  for (;;) {
     uint32_t epoch = la_load32_acq(epochp);
-    int had_stopreq = lj_safepoint_had_stopreq(L);
-    uint32_t actions = package_claim_epoch_wait(L, epochp, epoch);
+    int had_stopreq;
+    uint32_t actions;
+    if (!package_claim_peer(claims, key, tid)) return;
+    had_stopreq = lj_safepoint_had_stopreq(L);
+    actions = lj_thr_wait_u32(L, epochp, epoch, LJ_THR_WAIT_NS);
     lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
   }
 }

@@ -904,36 +904,24 @@ static int gdbjit_test_take_prepare_alloc_omit(void)
 #define gdbjit_test_take_prepare_alloc_omit() 0
 #endif
 
-static void gdbjit_lock_wait(lua_State *L)
+/* The GDB ABI exposes one process-wide linked list and one notification
+** record. Live runtimes skip a contested registration. Only VM close waits,
+** since every remaining descriptor must be unlinked before freeing its
+** storage. Acknowledge STOPREQ without unwinding teardown. */
+static int gdbjit_lock_try(void)
 {
-  /*
-  ** Keep descriptor contention as native time for the owning TG. Runtime
-  ** add/delete paths are try-only; VM close must finish outstanding unregister
-  ** cleanup, so STOPREQ is acknowledged but not thrown from this wait.
-  */
-  (void)lj_thr_retry_yield(L);
+  return la_lock_try(&gdbjit_lock);
 }
 
 static void gdbjit_lock_acquire(lua_State *L)
 {
-  uint32_t expect;
-  do {
-    expect = 0;
-    if (la_cas32(&gdbjit_lock, &expect, 1, LA_ACQ_REL, LA_ACQ))
-      return;  /* 08 section 8.3: opt-in GDBJIT descriptor lock. */
-    gdbjit_lock_wait(L);
-  } while (1);
+  while (!gdbjit_lock_try())
+    (void)lj_thr_lock_wait(L, &gdbjit_lock, LJ_THR_WAIT_NS);
 }
 
-static int gdbjit_lock_try(void)
+static void gdbjit_lock_release(void)
 {
-  uint32_t expect = 0;
-  return la_cas32(&gdbjit_lock, &expect, 1, LA_ACQ_REL, LA_ACQ);
-}
-
-static void gdbjit_lock_release()
-{
-  la_store32_rel(&gdbjit_lock, 0);  /* 08 section 8.3: descriptor unlock. */
+  (void)la_lock_release(&gdbjit_lock);
 }
 
 #ifdef LJ_GDBJIT_TEST_HELPERS

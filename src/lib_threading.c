@@ -481,19 +481,17 @@ static int64_t threading_remaining_ns(int64_t deadline)
   return deadline > now ? deadline - now : 0;
 }
 
-#define THREADING_NATIVE_WAIT_SLICE_NS 1000000ll
 
 static int64_t threading_native_wait_slice(int has_timeout, int64_t ns)
 {
-  if (has_timeout && ns < THREADING_NATIVE_WAIT_SLICE_NS)
+  if (has_timeout && ns < LJ_THR_WAIT_NS)
     return ns;
-  return THREADING_NATIVE_WAIT_SLICE_NS;
+  return LJ_THR_WAIT_NS;
 }
 
 static uint32_t threading_futex_wait_l(lua_State *L, uint32_t *addr,
 				       uint32_t expect, int64_t ns)
 {
-  uint32_t actions;
   /*
   ** Public blocking waits are native parks, but the waiting TG must still be
   ** visible to soft handshakes while parked. A C library call can be entered
@@ -503,10 +501,7 @@ static uint32_t threading_futex_wait_l(lua_State *L, uint32_t *addr,
   ** side left to finish recorder cleanup.
   */
   lj_trace_abort_owner_before_park(L);
-  lj_native_enter(L2TG(L));
-  (void)la_futex_wait(addr, expect, ns);
-  actions = lj_native_leave(L);
-  return actions;
+  return lj_thr_wait_u32(L, addr, expect, ns);
 }
 
 static void threading_wake_thread(LJThread *th)
@@ -558,7 +553,7 @@ static int threading_worker_wait_start(lua_State *L, LJThread *th)
       lj_native_enter(L2TG(L));
       native = 1;
     }
-    (void)la_futex_wait(&th->state, state, 1000000);
+    (void)la_futex_wait(&th->state, state, LJ_THR_WAIT_NS);
   }
 }
 
@@ -640,7 +635,7 @@ static void threading_wait_entering(lua_State *L, global_State *g)
     uint32_t entering = mt_entering_acq(g);
     if (entering == 0)
       break;
-    (void)threading_futex_wait_l(L, &g->mt_entering, entering, 1000000);
+    (void)threading_futex_wait_l(L, &g->mt_entering, entering, LJ_THR_WAIT_NS);
   }
 }
 
@@ -688,7 +683,7 @@ void lj_threading_shutdown(lua_State *L)
       uint32_t live = mt_live_acq(g);
       if (live == 0)
 	break;
-      (void)threading_futex_wait_l(L, &g->mt_live, live, 1000000);
+      (void)threading_futex_wait_l(L, &g->mt_live, live, LJ_THR_WAIT_NS);
     }
   }
   /* A live foreign TG can start its final release after the first admission
@@ -710,7 +705,7 @@ void lj_threading_shutdown(lua_State *L)
       uint32_t futex = la_load32_acq(&th->futex);
       if (la_load32_acq(&th->state) == LJ_THREAD_DONE)
 	break;
-      (void)threading_futex_wait_l(L, &th->futex, futex, 1000000);
+      (void)threading_futex_wait_l(L, &th->futex, futex, LJ_THR_WAIT_NS);
     }
     if (la_load32_acq(&th->joined) == 0) {
       uint32_t expect = 0;
@@ -785,7 +780,7 @@ static int threading_gc_enter_counted(lua_State *L, GCudata *rootud,
 	  threading_entering_leave(g);
 	return 0;
       }
-      mt_gc_exclusive_futex_wait(g, exclusive, 1000000);
+      mt_gc_exclusive_futex_wait(g, exclusive, LJ_THR_WAIT_NS);
     }
     if (mt_shutdown_acq(g) != 0) {
       if (!retain_entering)
@@ -922,7 +917,7 @@ static int threading_worker_claim(ThreadingWorkerCtx *ctx)
     if (owner == LJ_THREAD_GCSCAN || owner == LJ_THREAD_GCPREP) {
       (void)lj_safepoint_poll_tg(ctx->tg);
     }
-    (void)lj_state_owner_wait(NULL, L, owner, 1000000);
+    (void)lj_state_owner_wait(NULL, L, owner, LJ_THR_WAIT_NS);
   }
 }
 
@@ -1515,40 +1510,36 @@ static LJMutex *threading_tomutex(lua_State *L)
 
 #define LJLIB_MODULE_threading_mutex
 
+/* Explicit Lua mutexes protect a user-defined critical section. Only a
+** contended lock parks, leaving the waiting thread visible to GC. */
 LJLIB_CF(threading_mutex_lock)
 {
   LJMutex *m = threading_tomutex(L);
-  for (;;) {
-    uint32_t expect = LJ_MUTEX_UNLOCKED;
-    if (la_cas32(&m->state, &expect, LJ_MUTEX_LOCKED, LA_ACQ_REL, LA_ACQ))
-      return 0;
-    {
+  while (!la_lock_try(&m->state)) {
+    if (la_lock_prepare_wait(&m->state)) {
       uint32_t actions;
       int had_stopreq = lj_safepoint_had_stopreq(L);
       lj_gc2_clear_unused_wait_slots(L);
-      actions = threading_futex_wait_l(L, &m->state, LJ_MUTEX_LOCKED,
-				       THREADING_NATIVE_WAIT_SLICE_NS);
+      actions = threading_futex_wait_l(L, &m->state, LA_LOCK_CONTENDED,
+				       LJ_THR_WAIT_NS);
       lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
     }
   }
+  return 0;
 }
 
 LJLIB_CF(threading_mutex_trylock)
 {
   LJMutex *m = threading_tomutex(L);
-  uint32_t expect = LJ_MUTEX_UNLOCKED;
-  setboolV(L->top++, la_cas32(&m->state, &expect, LJ_MUTEX_LOCKED,
-			      LA_ACQ_REL, LA_ACQ));
+  setboolV(L->top++, la_lock_try(&m->state));
   return 1;
 }
 
 LJLIB_CF(threading_mutex_unlock)
 {
   LJMutex *m = threading_tomutex(L);
-  uint32_t old = la_xchg32_acqrel(&m->state, LJ_MUTEX_UNLOCKED);
-  if (old == LJ_MUTEX_UNLOCKED)
+  if (!la_lock_release(&m->state))
     lj_err_callermsg(L, "unlock of unlocked mutex");
-  la_futex_wake(&m->state, INT_MAX);
   return 0;
 }
 
@@ -2111,7 +2102,7 @@ static lua_State *threading_spawn_core(lua_State *L, GCtab *env, TValue *base,
 	break;
       if (la_load32_acq(&th->start_ready) == 0 &&
 	  la_load32_acq(&th->state) == LJ_THREAD_STARTING)
-	actions |= threading_futex_wait_l(L, &th->futex, futex, 1000000);
+	actions |= threading_futex_wait_l(L, &th->futex, futex, LJ_THR_WAIT_NS);
       if (lj_safepoint_fresh_stopreq(L, actions, had_stopreq)) {
 	threading_join_aborted_start(L, th, &actions);
 	lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
@@ -2138,7 +2129,7 @@ static lua_State *threading_spawn_core(lua_State *L, GCtab *env, TValue *base,
       break;
     if (la_load32_acq(&th->start_ready) < 2 &&
 	la_load32_acq(&th->state) == LJ_THREAD_RUNNING)
-      actions = threading_futex_wait_l(L, &th->futex, futex, 1000000);
+      actions = threading_futex_wait_l(L, &th->futex, futex, LJ_THR_WAIT_NS);
     else
       actions = 0;
     lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
@@ -2217,7 +2208,7 @@ LJLIB_CF(threading_mutex)
   threading_root_table(L, GCROOT_THREADING_MUTEX_MT, env);
   lj_gc_pubobjobj(L, ud, env);
   lj_udata_finreg_mt_rooted(L, ud, env, &root);
-  m->state = LJ_MUTEX_UNLOCKED;
+  m->state = LA_LOCK_FREE;
   lj_udata_specialize(L, ud, UDTYPE_MUTEX);
   lj_udata_pushrooted(L, ud, &root);
   lj_gc_check(L);
@@ -2315,7 +2306,7 @@ static int threading_attach(lua_State *L, int wait)
     {
       uint32_t owner = lj_state_owner_acq(L);
       if (owner != 0)
-	(void)lj_state_owner_wait(NULL, L, owner, 1000000);
+	(void)lj_state_owner_wait(NULL, L, owner, LJ_THR_WAIT_NS);
       else
 	(void)lj_thr_retry_yield(NULL);
     }

@@ -333,15 +333,17 @@ void lj_ctype_parse_wait(CTState *cts, lua_State *L, uint32_t seq)
   {
     uint32_t actions;
     int had_stopreq = lj_safepoint_had_stopreq(L);
+    /* A parser can complete a declaration in place. Wait on its exact
+    ** odd generation before consulting any layout that it can still edit. */
     if (L) {
       lj_state_stack_pubrange(L, L);
-      lj_native_enter(L2TG(L));
+      actions = lj_thr_wait_u32(L, &cts->parse_token, seq, LJ_THR_WAIT_NS);
+    } else {
+      (void)ctype_parse_token_wait(cts, seq, LJ_THR_WAIT_NS);
+      actions = 0;
     }
-    (void)ctype_parse_token_wait(cts, seq, 1000000);
-    actions = L ? lj_native_leave(L) : 0;
     ERRNO_RESTORE
     lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
-    /* 11.2: ctype waits may park in native state. */
   }
 #else
   {

@@ -50,7 +50,7 @@ static void *wait_token_release(void *arg)
   WorkerTokenWait *wait = (WorkerTokenWait *)arg;
   (void)la_add32_acqrel(&wait->ready, 1);
   while (la_load32_acq(wait->word) != 0)
-    gc2_worker_token_wait(wait->word, -1);
+    la_lock_wait(wait->word, -1);
   return NULL;
 }
 
@@ -64,16 +64,16 @@ static void test_worker_token_notifications(global_State *g)
     wait.word = control ? &g->gc2.worker_control : &g->gc2.worker_active;
     wait.ready = 0;
     /* Release before registration must never park, even without a timeout. */
-    gc2_worker_token_wait(wait.word, -1);
+    la_lock_wait(wait.word, -1);
     assert(la_cas32(wait.word, &expected, 1, LA_ACQ_REL, LA_ACQ));
     for (i = 0; i < 3; i++)
       assert(pthread_create(&peer[i], NULL, wait_token_release, &wait) == 0);
     while (la_load32_acq(&wait.ready) != 3 ||
-	   la_load32_acq(wait.word) != LJ_GC2_WORKER_WAITERS)
+	   la_load32_acq(wait.word) != LA_LOCK_CONTENDED)
       lj_thr_sched_yield();
     /* A fourth wait can expire without clearing anyone else's wake. */
-    gc2_worker_token_wait(wait.word, 0);
-    assert(la_load32_acq(wait.word) == LJ_GC2_WORKER_WAITERS);
+    la_lock_wait(wait.word, 0);
+    assert(la_load32_acq(wait.word) == LA_LOCK_CONTENDED);
     if (control) {
       assert(gc2_worker_control_acq(g) == 1);
       assert(!gc2_worker_control_cas(g, &expected, 1));
@@ -230,7 +230,7 @@ static void advance_phase(global_State *g, uint32_t from, uint32_t to,
       return;
     assert(gc2_phase_acq(g) == from);
     if (gc2_worker_active_acq(g))
-      gc2_worker_token_wait(&g->gc2.worker_active, 1000000);
+      la_lock_wait(&g->gc2.worker_active, 1000000);
     else
       lj_thr_sched_yield();
   }

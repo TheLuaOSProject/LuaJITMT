@@ -372,26 +372,30 @@ static uint32_t os_locale_lock;
 static uint32_t os_locale_writer;
 static global_State *os_locale_heaps;
 
-static void os_locale_lock_acquire(void)
+/* Heap registration and locale mutation must agree on the complete list
+** of active heaps. Registration can run before a TG exists. Never hold
+** this process-wide lock across Lua callbacks. */
+static void os_locale_lock_acquire(lua_State *L)
 {
-  for (;;) {
-    uint32_t expect = 0;
-    if (la_cas32(&os_locale_lock, &expect, 1, __ATOMIC_ACQUIRE,
-		 __ATOMIC_RELAXED))
-      return;
-    (void)la_futex_wait(&os_locale_lock, 1, 1000000);
+  while (!la_lock_try(&os_locale_lock)) {
+    if (L) {
+      int had_stopreq = lj_safepoint_had_stopreq(L);
+      uint32_t actions = lj_thr_lock_wait(L, &os_locale_lock, LJ_THR_WAIT_NS);
+      lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
+    } else {
+      la_lock_wait(&os_locale_lock, LJ_THR_WAIT_NS);
+    }
   }
 }
 
 static void os_locale_lock_release(void)
 {
-  la_store32_rel(&os_locale_lock, 0);
-  la_futex_wake(&os_locale_lock, 1);
+  (void)la_lock_release(&os_locale_lock);
 }
 
 void lj_locale_heap_register(global_State *g)
 {
-  os_locale_lock_acquire();
+  os_locale_lock_acquire(NULL);
   g->locale_next = os_locale_heaps;
   os_locale_heaps = g;
   os_locale_lock_release();
@@ -400,7 +404,7 @@ void lj_locale_heap_register(global_State *g)
 void lj_locale_heap_unregister(global_State *g)
 {
   global_State **link;
-  os_locale_lock_acquire();
+  os_locale_lock_acquire(NULL);
   for (link = &os_locale_heaps; *link && *link != g;
        link = &(*link)->locale_next) {}
   if (!*link)
@@ -411,8 +415,10 @@ void lj_locale_heap_unregister(global_State *g)
 
 void lj_locale_wait_attach(void)
 {
-  while (la_load32_acq(&os_locale_writer) != 0)
-    (void)la_futex_wait(&os_locale_writer, 1, 1000000);
+  /* First attach cannot begin while libc is changing the process locale.
+  ** The entrant has reserved mt_entering but has no published TG yet. */
+  while (la_load32_acq(&os_locale_writer) != LA_LOCK_FREE)
+    la_lock_wait(&os_locale_writer, LJ_THR_WAIT_NS);
 }
 
 /* The locale lock stabilizes the heap list. The writer flag excludes entry.
@@ -459,17 +465,16 @@ LJLIB_CF(os_setlocale)
   else if (opt == 3) opt = LC_COLLATE;
   else if (opt == 4) opt = LC_MONETARY;
   else if (opt == 6) opt = LC_ALL;
-  os_locale_lock_acquire();
+  os_locale_lock_acquire(L);
   if (str) {
     /* Pair with the entrant's fence after publishing mt_entering. Either
     ** we see its reservation or it sees the pending write before entry. */
-    la_store32_rel(&os_locale_writer, 1);
+    la_store32_rel(&os_locale_writer, LA_LOCK_HELD);
     la_fence_seq();
     mutation = os_locale_quiescent();
     if (mutation)
       res = setlocale(opt, str);
-    la_store32_rel(&os_locale_writer, 0);
-    la_futex_wake(&os_locale_writer, INT_MAX);
+    (void)la_lock_release(&os_locale_writer);
   }
   if (!mutation) {
     /* An exact name returned by libc requests no change. Do not ask libc

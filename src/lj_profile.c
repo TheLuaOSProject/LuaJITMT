@@ -154,21 +154,14 @@ static LJ_AINLINE void profile_state_store_rel(ProfileState *ps, uintptr_t word)
   la_futex_wake(&ps->changes, INT_MAX);
 }
 
-static uint32_t profile_futex_wait_l(lua_State *L, uint32_t *addr,
-				     uint32_t expect)
-{
-  uint32_t actions;
-  lj_native_enter(L2TG(L));
-  (void)la_futex_wait(addr, expect, 1000000);
-  actions = lj_native_leave(L);
-  return actions;
-}
-
+/* The process profiler owns one timer and signal handler. Installation
+** and teardown wait for the previous operation and its callbacks to leave
+** before reusing their pointers. A callback may stop its own session. */
 static void profile_state_wait_l(lua_State *L, ProfileState *ps, uintptr_t word)
 {
   uint32_t changes = la_load32_acq(&ps->changes);
   if (profile_state_load_acq(ps) == word) {
-    uint32_t actions = profile_futex_wait_l(L, &ps->changes, changes);
+    uint32_t actions = lj_thr_wait_u32(L, &ps->changes, changes, LJ_THR_WAIT_NS);
     if (actions)
       lj_safepoint_checkstop(L, actions);
   }
@@ -261,7 +254,7 @@ static uint32_t profile_callbacks_wait(lua_State *L, ProfileState *ps)
     uint32_t callbacks = la_load32_acq(&ps->callbacks);
     if (callbacks == 0 || la_load32_acq(&ps->callback_tid) == tid)
       return actions;
-    actions |= profile_futex_wait_l(L, &ps->callbacks, callbacks);
+    actions |= lj_thr_wait_u32(L, &ps->callbacks, callbacks, LJ_THR_WAIT_NS);
   }
 }
 

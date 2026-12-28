@@ -2,6 +2,8 @@
 
 Use the accessors in `lj_atomic.h` for shared fields. Update this table when
 introducing a shared field or changing its ownership or memory ordering.
+See the [synchronization review](../doc/lockless.md) for blocking paths
+and the reasons for retaining them.
 
 | field | class | ordering |
 |---|---|---|
@@ -56,7 +58,11 @@ introducing a shared field or changing its ownership or memory ordering.
 | GCproto.jit_startins[i] | immutable original-bytecode recovery sidecar | zero at prototype construction; publish the complete original word rel before the first J* publication; load acq after observing J*; a nonzero slot may only be republished identically and lives with the prototype |
 | GCtrace.exittab / GCtrace.exitstub | per-trace ARM64 exit routing owner | token-private heap table and immutable executable gate base publish with the trace body; root entry acquire-loads both in two equal metadata views and requires heap ownership; final body destruction release-clears both before freeing the exact `nsnap + (root != 0)` ARM64 slot vector |
 | GCtrace.exittab[i] | authenticated retarget word | ARM64 ordinary targets store rel and gates load with `LDAR`; ARM64e stores preserve an IA-function pointer signed with the owning `global_State *`, and immutable gates execute `BRAA target,x22`; PAC is stripped only for identity/lifetime range checks. Reset and side unlink publish the shared `exitstub-4` fallback before child reclamation; no ARM64 retarget mutates published MAP_JIT instructions |
-| L->thr_owner | claim word | CAS acq_rel |
+| L->thr_owner | logical thread and physical actor | one 64-bit acquire snapshot or acq_rel CAS |
+| LJMutex.state, g->gc2.worker_active, g->gc2.worker_control, os_locale_lock, gdbjit_lock | exclusive ownership | `la_lock_try` claims 0 to 1. A waiter marks 1 as 2. The releasing acq_rel exchange wakes all on 2. Both 1 and 2 have one owner. |
+| os_locale_writer | first attach exclusion | the sole writer stores 1 under os_locale_lock and fences before checking heaps. Entrants publish their reservation, fence and wait for 0 with the same lock protocol. |
+| LJChanSlot | queue position and payload | the full 128-bit word changes together. A successful slot transition commits the operation. Another thread may advance a lagging cursor. |
+| LJChan.signal | event generation and waiter count | one 64-bit acq_rel update. The upper half supplies the futex address. |
 | LJThread.results / nresults | immutable join results owned by the thread userdata | the worker initializes the count and values before releasing the pointer, then publishes DONE. GC acquires the pointer before reading the count. Joiners acquire DONE before copying. Up to two results fit inside the handle. Larger arrays use the same lifetime rules as startup roots. |
 | g->str.tabh | RCU pointer | acq / rel |
 | cts->tabh / cts->top | RCU vector + ticket | see `lj_ctype.h` |

@@ -2481,20 +2481,16 @@ static int gc2_worker_control_lock_l(global_State *g, lua_State *L,
     if (expect == 0)
       expect = gc2_worker_control_acq(g);
     if (L) {
-      uint32_t actions;
-      lj_native_enter(L2TG(L));
-      if (expect != 0)
-	gc2_worker_token_wait(&g->gc2.worker_control, 1000000);
-      else
-	gc2_peer_wait_no_l();
-      actions = lj_native_leave(L);
+      uint32_t actions = expect ?
+	lj_thr_lock_wait(L, &g->gc2.worker_control, LJ_THR_WAIT_NS) :
+	lj_thr_retry_yield(L);
       if (actionsp)
 	*actionsp |= actions;
       if (gc2_worker_fresh_stopreq_l(L, actions, had_stopreq))
 	return 0;
     } else {
       if (expect != 0)
-	gc2_worker_token_wait(&g->gc2.worker_control, 1000000);
+	la_lock_wait(&g->gc2.worker_control, LJ_THR_WAIT_NS);
       else
 	gc2_peer_wait_no_l();
     }
@@ -5546,9 +5542,7 @@ static void gc2_peer_wait_l(lua_State *L)
     /* The owner releases after a bounded batch. Sleep on that exact token
     ** instead of burning millions of retry-yields while GC workers and an
     ** explicit collector compete for the zero window. */
-    lj_native_enter(L2TG(L));
-    gc2_worker_token_wait(&g->gc2.worker_active, 1000000);
-    (void)lj_native_leave(L);
+    (void)lj_thr_lock_wait(L, &g->gc2.worker_active, LJ_THR_WAIT_NS);
     return;
   }
   (void)lj_thr_retry_yield(L);

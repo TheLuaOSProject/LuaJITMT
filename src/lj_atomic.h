@@ -362,6 +362,43 @@ LA_INLINE void la_futex_wake_counted(uint32_t *p, uint32_t *waiters, int n)
     la_futex_wake(p, n);
 }
 
+/* One waitable lock protocol for operations that require exclusive
+** ownership. A failed try never parks. Before sleeping a contender changes
+** HELD to CONTENDED, or finds that another waiter already did so. A release
+** either wins before registration or sees the sticky marker and wakes all
+** registered waiters. A timeout must never clear another waiter's marker.
+** All waiters retry acquisition, including after a same-value wake.
+** See doc/lockless.md for the operations that need this exclusion. */
+enum { LA_LOCK_FREE, LA_LOCK_HELD, LA_LOCK_CONTENDED };
+
+LA_INLINE int la_lock_try(uint32_t *word)
+{
+  uint32_t freeword = LA_LOCK_FREE;
+  return la_cas32(word, &freeword, LA_LOCK_HELD, LA_ACQ_REL, LA_ACQ);
+}
+
+LA_INLINE int la_lock_prepare_wait(uint32_t *word)
+{
+  uint32_t held = LA_LOCK_HELD;
+  return la_cas32(word, &held, LA_LOCK_CONTENDED, LA_ACQ_REL, LA_ACQ) ||
+         held == LA_LOCK_CONTENDED;
+}
+
+/* For callers already outside the VM. Lua owners use lj_thr_lock_wait. */
+LA_INLINE void la_lock_wait(uint32_t *word, int64_t timeout_ns)
+{
+  if (la_lock_prepare_wait(word))
+    (void)la_futex_wait(word, LA_LOCK_CONTENDED, timeout_ns);
+}
+
+LA_INLINE int la_lock_release(uint32_t *word)
+{
+  uint32_t old = la_xchg32_acqrel(word, LA_LOCK_FREE);
+  if (old == LA_LOCK_CONTENDED)
+    (void)la_futex_wake(word, 0x7fffffff);
+  return old != LA_LOCK_FREE;
+}
+
 /* ---- compile-time checks ------------------------------------------- */
 typedef char la_assert_ptr8[sizeof(void *) == 8 ? 1 : -1];
 /* x86-64: build with -mcx16 so la_cas128 lowers to cmpxchg16b; without it

@@ -80,7 +80,8 @@ that also need to run on upstream LuaJIT.
 Cross-thread safety, progress and performance remain under development.
 Treat native libraries, FFI pointers and host allocator callbacks as the
 embedder's responsibility. The runtime cannot make arbitrary native code
-thread-safe. See src/lj_mtfields.md for ownership and publication rules.
+thread-safe. See doc/lockless.md for the synchronization review, including
+which paths can still wait, and src/lj_mtfields.md for field ownership.
 
 Upstream and license
 --------------------
