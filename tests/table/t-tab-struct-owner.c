@@ -574,6 +574,58 @@ static void exercise_resize_owner(lua_State *L, int clear)
   }
 }
 
+static void assert_resize_wait_unpinned(lua_State *L)
+{
+  assert(lj_tg_tab_read_depth_acq(L2TG(L)) == 0);
+}
+
+static void exercise_resize_waits_for_owner(lua_State *L)
+{
+  volatile int ready = 0, start = 0, done = 0;
+  ResizeCtx worker = { 0 };
+  pthread_t thread;
+  GCtab *t, *other;
+  Node *node;
+  int guard;
+
+  lua_settop(L, 0);
+  lua_createtable(L, 0, 4);
+  t = tabV(L->top - 1);
+  node = lj_tab_node_acq(t);
+  lua_pushinteger(L, 11);
+  lua_rawseti(L, 1, -1);
+  lua_createtable(L, 0, 4);
+  other = tabV(L->top - 1);
+  worker.L = new_child_with_table(L, 1);
+  worker.ready = &ready;
+  worker.start = &start;
+  worker.done = &done;
+  worker.hbits = 6;
+  worker.status = -1;
+
+  assert(pthread_create(&thread, NULL, resize_worker, &worker) == 0);
+  assert(wait_for_flag(&ready, 1, 1000000));
+  guard = lj_tab_struct_enter(L, t);
+  assert(guard == 1);
+  lj_tab_test_reset_struct_owner_l_waits();
+  lj_tab_test_set_wait_l_after_yield_hook(assert_resize_wait_unpinned);
+  store_flag(&start, 1);
+  assert(wait_for_count(lj_tab_test_struct_owner_l_waits, 1, 1000000));
+  assert(lj_tab_node_acq(t) == node && !load_flag(&done));
+
+  lj_tab_resize(L, other, 0, 5);
+  assert(lj_tab_hmask_acq(other) == 31);
+  assert(!load_flag(&done));
+  lj_tab_struct_leave(t, guard);
+  assert(wait_for_flag(&done, 1, 1000000));
+  assert(pthread_join(thread, NULL) == 0 && worker.status == 0);
+  lj_tab_test_set_wait_l_after_yield_hook(NULL);
+  assert(lj_tab_hmask_acq(t) == 63);
+  lua_rawgeti(L, 1, -1);
+  assert(lua_tointeger(L, -1) == 11);
+  lua_pop(L, 1);
+}
+
 static void assert_hash_cutover_values(lua_State *L)
 {
   unsigned seen = 0;
@@ -878,6 +930,31 @@ static void exercise_array_migration_owner(lua_State *L, int weak, int mixed,
   if (mixed) {
     lua_rawgeti(L, 1, -1);
     assert(lua_tointeger(L, -1) == 555);
+    lua_pop(L, 1);
+  }
+}
+
+static void exercise_hashless_array_shrink(lua_State *L, int initial)
+{
+  const int tail = 8, asize = initial - tail;
+  GCtab *t;
+  int i;
+
+  lua_settop(L, 0);
+  lua_createtable(L, initial - 1, 0);
+  t = tabV(L->top - 1);
+  for (i = 0; i < initial; i++) {
+    lua_pushinteger(L, i + 1);
+    lua_rawseti(L, 1, i);
+  }
+  assert(lj_tab_node_acq(t) == &G(L)->nilnode);
+  assert(lj_tab_asize_acq(t) == (MSize)initial);
+  lj_tab_resize(L, t, (MSize)asize, 0);
+  assert(lj_tab_asize_acq(t) == (MSize)asize);
+  assert(lj_tab_hmask_acq(t) == (MSize)tail - 1u);
+  for (i = 0; i < initial; i++) {
+    lua_rawgeti(L, 1, i);
+    assert(lua_tointeger(L, -1) == i + 1);
     lua_pop(L, 1);
   }
 }
@@ -1540,6 +1617,66 @@ static void exercise_wait_stopreq(lua_State *L)
   ljt_tg_clear_stopreq(tg);
 }
 
+static void publish_reserved_key(lua_State *L, GCtab *t, TValue *array,
+				 MSize asize)
+{
+  GCstr *key = strV(L->top - 1);
+  Node *node = hashstr(t, key);
+  UNUSED(array); UNUSED(asize);
+  assert(tvisnil(&node->key) && tvisnil(&node->val));
+  setstrV(L, &node->key, key);
+  setintV(&node->val, 77);
+}
+
+static void exercise_owner_reserved_key(void)
+{
+  const int asize = LJ_MAX_COLOSIZE + 2;
+  lua_State *L = luaL_newstate();
+  GCtab *t;
+  Node *node;
+  TGState *tg;
+  GCstr *key;
+  uint32_t seq = 0;
+  MSize hmask, bucket;
+  int i;
+
+  assert(L);
+  lua_gc(L, LUA_GCSTOP, 0);
+  lua_createtable(L, asize + 1, 8);
+  t = tabV(L->top - 1);
+  tg = L2TG(L);
+  assert(!mt_active_or_entering_acq(G(L)) && !lj_tg_mark_active_acq(tg));
+  for (i = 1; i <= 6; i++) {
+    lua_pushinteger(L, i);
+    lua_rawseti(L, 1, -i);
+  }
+  for (i = asize; i < asize + 2; i++) {
+    lua_pushinteger(L, i);
+    lua_rawseti(L, 1, i);
+  }
+  /* Simulate a reservation whose key arrives after sizing without changing
+  ** the free count validated by the owner at retirement. */
+  node = lj_tab_node_acq(t);
+  assert(lj_tab_node_freecount_acq(node) == 2);
+  hmask = lj_tab_node_hmask_acq(node);
+  for (bucket = 0; bucket <= hmask && !tvisnil(&node[bucket].key); bucket++)
+    ;
+  assert(bucket <= hmask);
+  key = tabfwd_find_sid_bucket(L, "owner-reserved", hmask, bucket, &seq);
+  lua_pushstring(L, strdata(key));
+  assert(lj_tab_node_free_reserve(node) == 1);
+  lj_tab_test_set_resize_before_freeze_hook(publish_reserved_key);
+  lj_tg_mark_active_rel(tg, 1);
+  lj_tab_resize(L, t, (MSize)asize, 3);
+  lj_tg_mark_active_rel(tg, 0);
+  lj_tab_test_set_resize_before_freeze_hook(NULL);
+  assert(lj_tab_hmask_acq(t) == 15);
+  tabfwd_assert_str_i32(t, strV(L->top - 1), 77);
+  for (i = asize; i < asize + 2; i++)
+    assert(tabfwd_get_i32(t, i) == i);
+  lua_close(L);
+}
+
 int main(void)
 {
   lua_State *L = luaL_newstate();
@@ -1550,6 +1687,7 @@ int main(void)
 
   exercise_resize_noop_owner(L);
   exercise_direct_owner(L);
+  exercise_resize_waits_for_owner(L);
   exercise_resize_owner(L, 0);
   exercise_resize_owner(L, 1);
   exercise_hash_cutover_owner(L, 0);
@@ -1571,6 +1709,8 @@ int main(void)
   exercise_array_migration_owner(L, 0, 0, 0, 2);
   exercise_array_migration_owner(L, 0, 0, 0, 3);
   exercise_array_migration_owner(L, 1, 1, 0, 3);
+  exercise_hashless_array_shrink(L, LJ_MAX_COLOSIZE);
+  exercise_hashless_array_shrink(L, LJ_MAX_COLOSIZE + 16);
   exercise_hash_migration_owner(L);
   for (installed = 0; installed <= 1; installed++) {
     for (mixed = 0; mixed <= 1; mixed++) {
@@ -1598,6 +1738,7 @@ int main(void)
   lua_close(L);
 
   exercise_first_attach_cutover();
+  exercise_owner_reserved_key();
   printf("t-tab-struct-owner OK: table structure ownership is per-table\n");
   return 0;
 }

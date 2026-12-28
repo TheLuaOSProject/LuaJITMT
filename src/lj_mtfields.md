@@ -13,7 +13,7 @@ and the reasons for retaining them.
 | GCtab.asize / hmask / acap | size/capacity mirrors | load acq / store rel; snapshot against array/node headers where needed |
 | GCtab.freetop | hash free-cursor hint | load acq / store rel on GC64; correctness revalidates nodes or scans |
 | GCtab.colo | colocated-array/advisory byte | load acq / store rel |
-| GCtab.struct_owner | structural mutation claim | CAS acq_rel; owner reads acq; private bootstrap store rlx |
+| GCtab.struct_control | array capacity and structural owner, or a tagged resize descriptor | full-width acquire reads and acq_rel CAS. A descriptor is helpable. For a private copy the Linux x64 futex compares the owner half. Releasing that owner publishes the replacement before waking peers. |
 | GCtab.metatable, GCudata.metatable | shared ptr | rlx; publish rel |
 | GCtab.nomm | advisory byte | load acq / store rel; construction masks and explicit clears only |
 | GCtab.gc2_rescan_state | exact table-rescan aggregate membership | load acq; private construction store rlx; state transitions CAS acq_rel; terminal publication store rel only with exclusive ownership |

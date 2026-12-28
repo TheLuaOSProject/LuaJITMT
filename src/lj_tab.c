@@ -276,7 +276,7 @@ LJ_FUNCA void lj_tab_wait_no_l(void)
   (void)lj_thr_retry_yield(NULL);
 }
 
-LJ_FUNCA void lj_tab_wait_l(lua_State *L)
+static void tab_wait_l(lua_State *L, uint32_t *word, uint32_t expected)
 {
   LJOSerrState oserr;
   int had_stopreq;
@@ -290,13 +290,19 @@ LJ_FUNCA void lj_tab_wait_l(lua_State *L)
   ** while preserving the no-state helper for VM/JIT/internal paths where only
   ** TLS ownership is known.
   */
-  actions = lj_thr_retry_yield(L);
+  actions = word ? lj_thr_wait_u32(L, word, expected, LJ_THR_WAIT_NS) :
+		   lj_thr_retry_yield(L);
   tab_test_wait_l_after_yield(L);
   stop = lj_safepoint_fresh_stopreq(L, actions, had_stopreq);
   lj_oserr_restore(&oserr);
   if (stop)
     lj_safepoint_checkstop(L, actions | LJ_GC2_HS_STOPREQ);
   lj_oserr_restore(&oserr);
+}
+
+LJ_FUNCA void lj_tab_wait_l(lua_State *L)
+{
+  tab_wait_l(L, NULL, 0);
 }
 
 static LJ_AINLINE void tab_read_enter_owner(TGState *tg)
@@ -419,14 +425,30 @@ TAB_TEST_COUNTER(vm_strhash_store_calls, vm_strhash_store_call)
 
 static void tab_struct_owner_wait(lua_State *L, GCtab *t, uint32_t owner)
 {
+  uint32_t *word = NULL;
+#if LJ_TARGET_LINUX && LJ_TARGET_X64
+  /* Only an owner without a published descriptor needs to run itself.
+  ** Its tid is the futex half of the tagged control word. Use the kernel's
+  ** comparison here and keep all control loads and writes full-width. The
+  ** fallback copy needs no recorder token once it owns table control. */
+  if (owner != 0 && owner < LJ_TAB_STRUCT_OWNER_LIMIT)
+    word = &t->struct_owner;
+#else
   UNUSED(t);
-  UNUSED(owner);
+#endif
   if (L) {
     tab_test_struct_owner_l_wait();
-    lj_tab_wait_l(L);
+    tab_wait_l(L, word, owner);
   } else {
     tab_test_struct_owner_no_l_wait();
-    lj_tab_wait_no_l();
+    if (word) {
+      LJOSerrState oserr;
+      lj_oserr_save(&oserr);
+      (void)lj_thr_wait_u32(NULL, word, owner, LJ_THR_WAIT_NS);
+      lj_oserr_restore(&oserr);
+    } else {
+      lj_tab_wait_no_l();
+    }
   }
 }
 
@@ -534,6 +556,15 @@ void lj_tab_wait_array_retiring(const GCtab *t)
   lj_tab_wait_no_l();
 }
 
+static int tab_struct_try_enter(GCtab *t, uint32_t tid, uint32_t *owner)
+{
+  if (lj_tab_struct_owner_cas(t, owner, tid)) {
+    tab_test_struct_enter_acquire();
+    return 1;
+  }
+  return *owner == tid ? 0 : -1;
+}
+
 int lj_tab_struct_enter(lua_State *L, GCtab *t)
 {
   uint32_t tid = tab_struct_tid(L);
@@ -550,12 +581,9 @@ int lj_tab_struct_enter(lua_State *L, GCtab *t)
     if (owner == tid)
       return 0;
     if (owner == 0) {
-      uint32_t expect = 0;
-      if (lj_tab_struct_owner_cas(t, &expect, tid)) {
-	tab_test_struct_enter_acquire();
-	return 1;
-      }
-      owner = expect;
+      int acquired = tab_struct_try_enter(t, tid, &owner);
+      if (acquired >= 0)
+	return acquired;
     }
     tab_struct_owner_wait(L, t, owner);
   }
@@ -564,11 +592,11 @@ int lj_tab_struct_enter(lua_State *L, GCtab *t)
 void lj_tab_struct_leave(GCtab *t, int acquired)
 {
   if (acquired) {
-    /*
-    ** Waiters retry with acquire loads after cooperative yield. The release
-    ** store publishes the structural mutation without a timed park/wake path.
-    */
     lj_tab_struct_owner_rel(t, 0);
+#if LJ_TARGET_LINUX && LJ_TARGET_X64
+    if (tab_mt_concurrent())
+      la_futex_wake(&t->struct_owner, 0x7fffffff);
+#endif
   }
 }
 
@@ -2614,12 +2642,10 @@ static int tab_hash_move_value_is_strong(int weak, cTValue *key, cTValue *val)
 static int tab_hash_move_source(TabResizeDesc *desc, MSize idx,
 				TValue *key, TValue *val)
 {
+  MSize hash_sources = desc->oldhmask ? desc->oldhmask + 1u : 0;
   uint32_t array_idx;
-  if (idx <= desc->oldhmask) {
-    Node *source;
-    if (!desc->oldret)
-      return -1;  /* The nil hash contributes no source slot. */
-    source = &desc->oldnode[idx];
+  if (idx < hash_sources) {
+    Node *source = &desc->oldnode[idx];
     lj_tv_load_acq(key, &source->key);
     lj_tv_load_acq(val, &source->val);
     /* A shadowed hash key must not duplicate the authoritative array slot. */
@@ -2628,7 +2654,7 @@ static int tab_hash_move_source(TabResizeDesc *desc, MSize idx,
       return -1;
   } else {
     MSize asize = lj_tab_array_hdr_asize_acq(desc->newarray);
-    MSize source = asize + (idx - desc->oldhmask - 1u);
+    MSize source = asize + (idx - hash_sources);
     setnumV(key, (lua_Number)source);
     lj_tv_load_acq(val, &desc->oldarray[source]);
   }
@@ -2822,6 +2848,7 @@ static int tab_resize_hash_copy_held(global_State *g, TabResizeDesc *desc,
 {
   MSize i, freecount = 0;
   MSize hmask = lj_tab_node_hmask_acq(node);
+  MSize hash_sources = desc->oldhmask ? desc->oldhmask + 1u : 0;
   MSize asize = desc->newarray ? lj_tab_array_hdr_asize_acq(desc->newarray) : 0;
   uint32_t flags = TABNODE_FLAG_COPYING;
   uint32_t *owners = tab_hash_move_owners(desc);
@@ -2853,14 +2880,14 @@ static int tab_resize_hash_copy_held(global_State *g, TabResizeDesc *desc,
     bucket = la_load32_acq(&move->home);
     home = &node[bucket];
     dest = tab_hash_move_reserve(desc, node, hmask, bucket, i);
-    if (dest != home && i <= desc->oldhmask)
+    if (dest != home && i < hash_sources)
       tab_test_hash_collision_copy(t, i);
     expect = nilv;
     (void)lj_tv_cas(&dest->key, &expect, &key);
     tab_hash_move_install_value(g, desc, t, &dest->val, &dst_marker,
 				&key, &val);
     tab_hash_move_link(home, dest, hmask);
-    if (i <= desc->oldhmask && !tab_hash_move_forward(&desc->oldnode[i]))
+    if (i < hash_sources && !tab_hash_move_forward(&desc->oldnode[i]))
       return 0;
   }
   /*
@@ -4055,9 +4082,8 @@ static void tab_resize_discard_candidate(global_State *g,
   }
 }
 
-/* Resize a table to fit the new array/hash part sizes. */
-void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize,
-		   uint32_t requested_hbits)
+static void tab_resize(lua_State *L, GCtab *t, uint32_t requested_asize,
+		       uint32_t requested_hbits, int replace_array)
 {
   global_State *g = G(L);
   TGState *tg = L2TG(L);
@@ -4075,7 +4101,7 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize,
   Node *newnode;
   Node *newfreetop;
   MSize newfreecount;
-  uint32_t hbits, hashcount, compact_hbits;
+  uint32_t asize, hbits, hashcount, compact_hbits;
   MSize target_hmask;
   uint32_t hash_flags0;
   TabNodeRetire *oldret;
@@ -4115,7 +4141,20 @@ restart_resize:
     goto wait_resize;
   array = oldarray;
   newacap = oldacap;
-  array_changed = asize != oldasize;
+  asize = replace_array ? oldasize : requested_asize;
+  shared_resize = !tab_private_table_mutation_allowed(L, t);
+  /* The immutable nilnode contributes no source and needs no destination. */
+  hash_source_count = oldhmask ? oldhmask + 1u : 0;
+  if (shared_resize && asize < oldasize &&
+      oldasize - asize > (1u << LJ_MAX_HBITS) - hash_source_count) {
+    /* Keeping the array avoids a maximum-sized allocation for a sparse
+    ** tail. The original hash estimate included entries leaving that array.
+    ** Keep a request for the first hash; existing hashes can grow on demand
+    ** if the caller still needs space after compaction. */
+    asize = oldasize;
+    hbits = hbits ? 1 : 0;
+  }
+  array_changed = asize != oldasize || (replace_array && oldarray);
   /* A retried grow must not undo a larger generation another writer just
   ** published. Only a request that started as a hash-only shrink may compact. */
   if (hash_shrink_requested < 0)
@@ -4137,7 +4176,6 @@ restart_resize:
   deadkey = 0;
   count_retry = 0;
   weak = lj_gc2_weak_write_candidate(L, t);
-  shared_resize = !tab_private_table_mutation_allowed(L, t);
   if (shared_resize) {
     uint64_t control = lj_tab_struct_control_acq(t);
     if (lj_tab_struct_control_is_desc(control) &&
@@ -4154,7 +4192,6 @@ restart_resize:
   }
   hashcount = tab_rehash_hashcount(oldnode, oldhmask, asize,
 				   &deadkey, &count_retry);
-  hash_source_count = oldhmask + 1u;
   compact_hbits = 0;
   inline_shrink = 0;
   if (asize < oldasize) {
@@ -4172,6 +4209,14 @@ restart_resize:
       if (hbits < worst_hbits)
 	hbits = worst_hbits;
     } else {
+      if (shared_resize && oldhmask) {
+	/* The owner CAS validates this free count when it marks the old hash
+	** retiring. Include occupied slots and reservations whose keys may
+	** not have been visible to the sizing scan. */
+	MSize used = oldhmask + 1u - (hash_flags0 & TABNODE_FREECOUNT_MASK);
+	if (hashcount < used)
+	  hashcount = used;
+      }
       hashcount += tail;
     }
   }
@@ -4211,7 +4256,7 @@ restart_resize:
     if (oldarray_separated) {
       newarray = 1;
       newacap = asize >= oldasize ? asize : oldacap;
-    } else if (asize > oldacap || inline_shrink) {
+    } else if (asize > oldacap || inline_shrink || replace_array) {
       newarray = 1;
       newacap = inline_shrink ? oldacap : asize;
     }
@@ -4225,6 +4270,11 @@ restart_resize:
   if (!array_changed && oldhmask == target_hmask && !deadkey && !compact_hbits) {
     tab_read_leave_owner(tg);
     return;
+  }
+  if (shared_resize) {
+    uint32_t owner = lj_tab_struct_owner_acq(t);
+    if (owner != 0 && owner != tab_struct_tid(L))
+      goto wait_resize;
   }
   /*
   ** Another mutator may publish the requested generation after the snapshot
@@ -4282,7 +4332,7 @@ restart_resize:
   ** The same weak-mode barriers apply when the table is its own metatable.
   ** Finalizer registrations are held in their native generation records.
   */
-  array_migration = newarray && (asize > oldasize ||
+  array_migration = newarray && (asize >= oldasize ||
     (newnode && newhmask + 1u >= hash_source_count));
   first_hash = !oldhmask && newnode && !array_changed;
   if ((mt_active_acq(g) || mt_entering_acq(g)) &&
@@ -4329,7 +4379,7 @@ restart_resize:
       guarded = tab_resize_desc_vm_guard_acquire(L, cutover, 1);
       lj_gc2_smr_read_leave(g);
     }
-    if (!guarded) {
+    if (!guarded && !mt_active_acq(g)) {
       tab_resize_discard_candidate(g, cutover);
       cutover = NULL;
     }
@@ -4361,10 +4411,8 @@ restart_resize:
       lj_tab_node_hdrw(compact)->flags = TABNODE_FLAG_COPYING;
     }
   }
-  /* Replacement storage is already owned by this attempt. A STOPREQ throw
-  ** while waiting for the structural slot would leak it, so this retry window
-  ** uses the TLS owner and yield-only wait variant. No old vector is
-  ** dereferenced until the root recheck below succeeds. */
+  /* Replacement storage is already owned by this attempt. Recheck the
+  ** publication predicate before touching the old vectors. */
   if (cutover) {
     int offered;
     reserved += cutover->hash_move_bytes ? cutover->hash_move_bytes : sizeof(*cutover);
@@ -4386,14 +4434,20 @@ restart_resize:
     }
     goto retry_resize;
   }
-  struct_acq = shared_resize ? lj_tab_struct_enter(NULL, t) : 0;
   /*
-  ** From here until lj_tab_struct_leave(), retry waits must not raise a fresh
-  ** STOPREQ: a longjmp would leak the per-table structural owner and the
-  ** replacement arrays/nodes reserved for this attempt. Use yield-only waits
-  ** inside the critical publication window; the retry path below releases all
-  ** claims and then performs the L-aware STOPREQ-visible wait.
+  ** This owner-only path also runs with one mutator while GC is active.
+  ** Shared layouts for which a helper cannot be prepared still use this
+  ** serialized copy: its unpublished hash cursor and partial migration
+  ** cannot be taken over by another thread. A losing claimant releases its
+  ** reservations and read epoch before waiting for the owner.
   */
+  if (shared_resize) {
+    uint32_t owner = 0;
+    int acquired = tab_struct_try_enter(t, tab_struct_tid(L), &owner);
+    if (acquired < 0)
+      goto retry_resize;
+    struct_acq = acquired;
+  }
   {
     TValue *curarray;
     MSize curasize = lj_tab_array_snapshot_acq(t, &curarray);
@@ -4478,7 +4532,7 @@ restart_resize:
     }
     lj_tab_acap_rel(t, newacap);
   }
-  if (asize > oldasize) {
+  if (asize > oldasize || (newarray && asize == oldasize)) {
     if (array != oldarray)
       lj_tab_array_rel(t, array);
     lj_tab_asize_rel(t, asize);
@@ -4535,9 +4589,25 @@ wait_resize:
 wait_unpinned:
   /* A Lua fast pcall can catch a STOPREQ before the outer C entry returns.
   ** Drop the generation pin before every throwing wait or allocation error. */
-  lj_tab_wait_l(L);
+  {
+    uint32_t owner = lj_tab_struct_owner_acq(t);
+    if (owner != 0 && owner != LJ_TAB_STRUCT_DESC_OWNER &&
+	owner != tab_struct_tid(L)) {
+      do {
+	tab_struct_owner_wait(L, t, owner);
+      } while (lj_tab_struct_owner_acq(t) == owner);
+    } else {
+      lj_tab_wait_l(L);
+    }
+  }
   tab_read_enter_owner(tg);
   goto restart_resize;
+}
+
+/* Resize a table to fit the requested array and hash sizes. */
+void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
+{
+  tab_resize(L, t, asize, hbits, 0);
 }
 
 static LJ_AINLINE int tab_retire_record_known(global_State *g,
@@ -5047,7 +5117,7 @@ static TValue *tab_rehash_no_free_key(lua_State *L, GCtab *t, cTValue *key,
   return slot;
 }
 
-TValue *lj_tab_setint_forward(lua_State *L, GCtab *t, int32_t key)
+static void tab_rebuild_forwarded_array(lua_State *L, GCtab *t, int32_t key)
 {
   TValue *array;
   MSize asize, hmask;
@@ -5056,14 +5126,20 @@ TValue *lj_tab_setint_forward(lua_State *L, GCtab *t, int32_t key)
   (void)lj_tab_node_snapshot_acq(t, &hmask);
   hbits = hmask > 0 ? lj_fls((uint32_t)hmask) + 1u : 0;
   if (asize >= LJ_MAX_ASIZE) {
-    /* Preserve semantics over layout: move this key out of the maxed array. */
-    lj_tab_resize(L, t, (uint32_t)key, hbits);
-    return lj_tab_setinth(L, t, key);
+    /* Replace the exhausted array generation without moving its tail into a
+    ** hash which may lack the capacity to hold those keys. */
+    tab_resize(L, t, (uint32_t)asize, hbits, 1);
+    return;
   }
   nasize = (uint32_t)asize + 1u;  /* Force a replacement array generation. */
   if ((MSize)key >= asize && (MSize)key + 1u > (MSize)nasize)
     nasize = (uint32_t)key + 1u;
   lj_tab_resize(L, t, nasize, hbits);
+}
+
+TValue *lj_tab_setint_forward(lua_State *L, GCtab *t, int32_t key)
+{
+  tab_rebuild_forwarded_array(L, t, key);
   /*
   ** Migration drops the orphaned marker. Re-enter the ordinary integer setter,
   ** whose resolver attempts are bounded, instead of dereferencing or returning
@@ -9347,9 +9423,6 @@ int32_t lj_tab_storenil_rooted(lua_State *L, cTValue *tabroot,
 	if (status == TAB_RESOLVE_FORWARD_HASH) {
 	  rehashtab(L, tabV(tableanchor), keyanchor);
 	} else {
-	  TValue *array;
-	  MSize asize, hmask;
-	  uint32_t hbits, nasize;
 	  int64_t i64;
 	  int32_t ik;
 	  if (tvisint(keyanchor)) ik = intV(keyanchor);
@@ -9359,18 +9432,7 @@ int32_t lj_tab_storenil_rooted(lua_State *L, cTValue *tabroot,
 	    result = 0;
 	    break;
 	  }
-	  asize = lj_tab_array_snapshot_acq(tabV(tableanchor), &array);
-	  (void)lj_tab_node_snapshot_acq(tabV(tableanchor), &hmask);
-	  hbits = hmask > 0 ? lj_fls((uint32_t)hmask) + 1u : 0;
-	  if (asize >= LJ_MAX_ASIZE) {
-	    lj_tab_resize(L, tabV(tableanchor), (uint32_t)ik, hbits);
-	  } else {
-	    nasize = (uint32_t)asize + 1u;
-	    if ((MSize)ik >= asize && (MSize)ik + 1u > (MSize)nasize)
-	      nasize = (uint32_t)ik + 1u;
-	    lj_tab_resize(L, tabV(tableanchor), nasize, hbits);
-	  }
-	  UNUSED(array);
+	  tab_rebuild_forwarded_array(L, tabV(tableanchor), ik);
 	}
 	continue;
       }
@@ -9657,9 +9719,6 @@ static int32_t tab_storenew_rooted_mode(lua_State *L, cTValue *tabroot,
       if (status == TAB_RESOLVE_FORWARD_HASH) {
 	rehashtab(L, tabV(tableanchor), keyanchor);
       } else {
-	TValue *array;
-	MSize asize, hmask;
-	uint32_t hbits, nasize;
 	int64_t i64;
 	int32_t ik;
 	if (tvisint(keyanchor)) ik = intV(keyanchor);
@@ -9668,18 +9727,7 @@ static int32_t tab_storenew_rooted_mode(lua_State *L, cTValue *tabroot,
 	  result = committed;
 	  break;
 	}
-	asize = lj_tab_array_snapshot_acq(tabV(tableanchor), &array);
-	(void)lj_tab_node_snapshot_acq(tabV(tableanchor), &hmask);
-	hbits = hmask > 0 ? lj_fls((uint32_t)hmask) + 1u : 0;
-	if (asize >= LJ_MAX_ASIZE) {
-	  lj_tab_resize(L, tabV(tableanchor), (uint32_t)ik, hbits);
-	} else {
-	  nasize = (uint32_t)asize + 1u;
-	  if ((MSize)ik >= asize && (MSize)ik + 1u > (MSize)nasize)
-	    nasize = (uint32_t)ik + 1u;
-	  lj_tab_resize(L, tabV(tableanchor), nasize, hbits);
-	}
-	UNUSED(array);
+	tab_rebuild_forwarded_array(L, tabV(tableanchor), ik);
       }
       continue;
     }
