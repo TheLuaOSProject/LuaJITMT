@@ -1781,10 +1781,9 @@ int lj_gc2_init(global_State *g)
     ** stable TG attach below can publish its physical directory. */
     lj_arena_hugetab_bind_table_topology(
       &g->main_tg->huge, &g->gc2.table_token_topology);
-  gc2_phase_store_rlx(g, LJ_GC2_IDLE);
+  la_store64_rlx(&g->gc2.phase_leader, gc2_phase_leader(LJ_GC2_IDLE, 0));
   gc2_cycle_store_rlx(g, 0);
   gc2_thread_scan_cycle_store_rlx(g, 0);
-  gc2_cycle_leader_store_rlx(g, 0);
   gc2_hs_epoch_store_rlx(g, 0);
   gc2_hs_pending_store_rlx(g, 0);
   gc2_hs_actions_store_rlx(g, 0);
@@ -3004,7 +3003,6 @@ static int gc2_request_cycle_start(global_State *g, TGState *tg,
 				   int honor_stop)
 {
   LJGC2ActivationSnap activation;
-  uint32_t expect = 0;
   uint32_t tid = tg ? lj_tg_tid_acq(tg) : 0;
   if (!g)
     return 0;
@@ -3017,16 +3015,10 @@ static int gc2_request_cycle_start(global_State *g, TGState *tg,
     return 0;
   if (honor_stop && gc2_logical_stopped(g))
     return 0;  /* Honor collectgarbage("stop"). */
-  if (!gc2_cycle_leader_cas(g, &expect, tid))
-    return 0;  /* 05 section 5.11 nonblocking cycle-request token. */
-  if (LJ_UNLIKELY(gc2_phase_acq(g) != LJ_GC2_IDLE)) {
-    /* A requester may have paused after its initial IDLE sample while another
-    ** actor published MARK and consumed the preceding request. Do not strand a
-    ** tid token in an active phase: relinquish only this exact request. */
-    expect = tid;
-    (void)gc2_cycle_leader_cas(g, &expect, 0);
+  /* Never roll back a published tid. A helper can already be holding it
+  ** across a resumable MARK handshake when the requester next runs. */
+  if (!gc2_request_idle_cas(g, tid))
     return 0;
-  }
   gc2_cycle_requests_add(g, 1);  /* 05 section 5.11 telemetry. */
   gc2_request_threshold(g);  /* Color cycle-driver bridge. */
   return 1;

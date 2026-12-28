@@ -2004,21 +2004,23 @@ typedef struct GC2SSBNode GC2SSBNode;
 typedef struct GC2WeakOverflow GC2WeakOverflow;
 typedef struct GC2State {
 #if LJ_TARGET_X64 && LJ_TARGET_LINUX
-  /* A native loop observes the debug events and the low gate byte with
-  ** one load. The phase fits the former pre-thread-scan alignment gap. */
+  /* A native loop observes debug events and the low gate byte together. */
   uint8_t jit_poll_pad[3];
   uint8_t hookmask;
-#else
-  uint32_t phase;	/* Current LJ_GC2_* collector phase. */
 #endif
   uint32_t jit_phase_gate;  /* Native trace entry admitted by GC2. */
   uint32_t cycle;	/* Monotonically increasing color-GC cycle id. */
-#if LJ_TARGET_X64 && LJ_TARGET_LINUX
-  uint32_t phase;
-#endif
   uint64_t thread_scan_cycle;  /* Nonzero 64-bit thread-snapshot generation. */
   LJ_ALIGN(16) LJGC2Activation activation;  /* Veto-only typed phase mirror. */
-  uint32_t cycle_leader;  /* Request tid or exact GCSCAN phase-edge gate. */
+  union {
+    uint64_t phase_leader;  /* One atomic word. Named halves for VM offsets. */
+    struct {
+      LJ_ENDIAN_LOHI(
+	uint32_t phase;  /* Current LJ_GC2_* collector phase. */
+      , uint32_t cycle_leader;  /* Request tid or GCSCAN phase-edge gate. */
+      )
+    };
+  };
   uint64_t hs_epoch;	/* Soft-handshake generation. */
   uint64_t idle_retire_epoch;  /* Last completed IDLE retirement handshake. */
   uint32_t hs_pending;	/* Outstanding handshake acknowledgements. */
@@ -3520,31 +3522,67 @@ static LJ_AINLINE GCobj *lj_gc_root_acq(global_State *g)
   return gcref_acq(*lj_gc_root_ref(g));
 }
 
+/* A request must test IDLE and install its tid indivisibly. A helper may
+** start MARK as soon as it sees that tid. Every later phase or owner change
+** preserves the other half of the same word, including during abort. */
+static LJ_AINLINE uint64_t gc2_phase_leader(uint32_t phase, uint32_t leader)
+{
+  return ((uint64_t)leader << 32) | phase;
+}
+
 static LJ_AINLINE uint32_t gc2_phase_acq(global_State *g)
 {
-  return la_load32_acq(&g->gc2.phase);
+  return (uint32_t)la_load64_acq(&g->gc2.phase_leader);
 }
 
-static LJ_AINLINE void gc2_phase_store_rlx(global_State *g, uint32_t phase)
+static LJ_AINLINE uint32_t gc2_cycle_leader_acq(global_State *g)
 {
-  la_store32_rlx(&g->gc2.phase, phase);
-}
-
-static LJ_AINLINE void gc2_phase_rel(global_State *g, uint32_t phase)
-{
-  la_store32_rel(&g->gc2.phase, phase);
+  return (uint32_t)(la_load64_acq(&g->gc2.phase_leader) >> 32);
 }
 
 static LJ_AINLINE int gc2_phase_cas(global_State *g, uint32_t *oldp,
 				    uint32_t phase)
 {
-  return la_cas32(&g->gc2.phase, oldp, phase, LA_ACQ_REL, LA_ACQ);
+  uint64_t word = la_load64_acq(&g->gc2.phase_leader);
+  while ((uint32_t)word == *oldp) {
+    uint64_t next = gc2_phase_leader(phase, (uint32_t)(word >> 32));
+    if (la_cas64(&g->gc2.phase_leader, &word, next, LA_ACQ_REL, LA_ACQ))
+      return 1;
+  }
+  *oldp = (uint32_t)word;
+  return 0;
 }
 
 static LJ_AINLINE uint32_t gc2_phase_xchg_acqrel(global_State *g,
 						 uint32_t phase)
 {
-  return la_xchg32_acqrel(&g->gc2.phase, phase);
+  uint32_t old = gc2_phase_acq(g);
+  while (!gc2_phase_cas(g, &old, phase)) {}
+  return old;
+}
+
+static LJ_AINLINE void gc2_phase_rel(global_State *g, uint32_t phase)
+{
+  (void)gc2_phase_xchg_acqrel(g, phase);
+}
+
+static LJ_AINLINE int gc2_cycle_leader_cas(global_State *g, uint32_t *oldp,
+					   uint32_t leader)
+{
+  uint64_t word = la_load64_acq(&g->gc2.phase_leader);
+  while ((uint32_t)(word >> 32) == *oldp) {
+    uint64_t next = gc2_phase_leader((uint32_t)word, leader);
+    if (la_cas64(&g->gc2.phase_leader, &word, next, LA_ACQ_REL, LA_ACQ))
+      return 1;
+  }
+  *oldp = (uint32_t)(word >> 32);
+  return 0;
+}
+
+static LJ_AINLINE void gc2_cycle_leader_rel(global_State *g, uint32_t leader)
+{
+  uint32_t old = gc2_cycle_leader_acq(g);
+  while (!gc2_cycle_leader_cas(g, &old, leader)) {}
 }
 
 static LJ_AINLINE uint32_t gc2_cycle_acq(global_State *g)
@@ -4170,34 +4208,6 @@ static LJ_AINLINE int gc2_weak_clear_cursor_cas(global_State *g,
 {
   return la_cas64(&g->gc2.weak_clear_cursor, oldp, cursor,
 		  LA_ACQ_REL, LA_ACQ);
-}
-
-static LJ_AINLINE void gc2_cycle_leader_store_rlx(global_State *g,
-						  uint32_t leader)
-{
-  la_store32_rlx(&g->gc2.cycle_leader, leader);
-}
-
-static LJ_AINLINE uint32_t gc2_cycle_leader_acq(global_State *g)
-{
-  return la_load32_acq(&g->gc2.cycle_leader);
-}
-
-static LJ_AINLINE void gc2_cycle_leader_rel(global_State *g, uint32_t leader)
-{
-  la_store32_rel(&g->gc2.cycle_leader, leader);
-}
-
-static LJ_AINLINE int gc2_cycle_leader_cas(global_State *g, uint32_t *oldp,
-					   uint32_t leader)
-{
-  return la_cas32(&g->gc2.cycle_leader, oldp, leader, LA_ACQ_REL, LA_ACQ);
-}
-
-static LJ_AINLINE uint32_t gc2_cycle_leader_xchg_acqrel(global_State *g,
-							uint32_t leader)
-{
-  return la_xchg32_acqrel(&g->gc2.cycle_leader, leader);
 }
 
 static LJ_AINLINE uint32_t gc2_sweep_bridge_ready_acq(global_State *g)

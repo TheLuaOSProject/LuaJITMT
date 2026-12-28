@@ -2567,7 +2567,7 @@ static void test_weak_bridge_fallback_hmask0(lua_State *L, global_State *g,
   setgcrefnull(weak_head);
   restore_hmask0_node(g, weak, node);
   lj_gc2_cycle_to_idle(g);
-  assert(g->gc2.phase == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(tg->mark_active == 0);
   assert(tg->alloc.alloc_black == 0);
   lua_settop(L, 0);

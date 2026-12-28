@@ -316,7 +316,7 @@ static void test_public_minor_request_falls_back_major(lua_State *L,
   lj_gc2_set_generational(g, 1);
   lua_gc(L, LUA_GCCOLLECT, 0);  /* Forced-major b1.2 fallback baseline. */
   assert(g->gc.state == GCSpause);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(la_load32_acq(&g->gc2.minor_sweep_enabled) == 0);
   assert(la_load32_acq(&g->gc2.minor_roots_enabled) == 0);
   assert(lj_gc2_test_ssb_empty(g));
@@ -348,7 +348,7 @@ static void test_vm_generational_table_store_remembered(lua_State *L,
   uint64_t remembered_barriers0, remembered_pushed0, remembered_filtered0;
   uint64_t remembered_drained0;
 
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   lua_settop(L, 0);
   status = luaL_dostring(L,
     "return function(t, v)\n"
@@ -447,7 +447,7 @@ static void test_jit_generational_table_store_remembered(lua_State *L,
   uint64_t remembered_barriers0, remembered_pushed0, remembered_filtered0;
   uint64_t remembered_drained0;
 
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   lua_settop(L, 0);
   lua_pushcfunction(L, luaopen_jit);
   lua_pushliteral(L, LUA_JITLIBNAME);
@@ -573,7 +573,7 @@ int main(void)
   test_obj_valid_rejects_nonobject(g);
   test_finreg_entry_rejects_nonobject(L, g);
   assert(gc2_gcpause_pct_acq(g) == lj_gc_pause_load(g));
-  assert(la_load32_acq(&g->gc2.cycle_leader) == 0);
+  assert(gc2_cycle_leader_acq(g) == 0);
   assert(gc2_cycle_requests_acq(g) == 0);
   assert(gc2_cycle_starts_acq(g) == 0);
   assert(gc2_major_cycle_starts_acq(g) == 0);
@@ -671,7 +671,7 @@ int main(void)
   assert(la_load64_acq(&g->gc2.alloc_since_trigger) == total + 7);
   assert(gc2_alloc_total_bytes_acq(g) ==
 	 alloc_total0 + 128 + LJ_GC2_ACCT_FLUSH + 7);
-  assert(la_load32_acq(&g->gc2.cycle_leader) == 0);
+  assert(gc2_cycle_leader_acq(g) == 0);
 
   lj_gc_threshold_store(g, g->gc.total + 4u * LJ_GC2_ACCT_FLUSH);
   la_store64_rel(&g->gc2.trigger_bytes, 1);
@@ -684,13 +684,13 @@ int main(void)
   lj_gc2_account_alloc(g, tg, LJ_GC2_ACCT_FLUSH);
   assert(la_load64_acq(&tg->local_total) == 0);
   assert(lj_gc_threshold_load(g) == g->gc.total);
-  assert(la_load32_acq(&g->gc2.cycle_leader) == tg->tid);
+  assert(gc2_cycle_leader_acq(g) == tg->tid);
   assert(gc2_cycle_requests_acq(g) == cycle_requests0 + 1u);
   assert(gc2_cycle_starts_acq(g) == cycle_starts0);
   lj_gc2_account_alloc(g, tg, LJ_GC2_ACCT_FLUSH);
   assert(gc2_cycle_requests_acq(g) == cycle_requests0 + 1u);
   lj_gc2_mark_begin(g);
-  assert(la_load32_acq(&g->gc2.cycle_leader) == 0);
+  assert(gc2_cycle_leader_acq(g) == 0);
   assert(gc2_cycle_starts_acq(g) == cycle_starts0 + 1u);
   assert(gc2_major_cycle_starts_acq(g) == major_starts0 + 1u);
   assert(gc2_minor_cycle_requests_acq(g) == minor_requests0);
@@ -738,7 +738,7 @@ int main(void)
   assert(la_load32_acq(&g->gc2.cycle_minor_requested) == 1);
   assert(la_load32_acq(&g->gc2.cycle_sweep_minor) == 1);
   assert(la_load32_acq(&g->gc2.cycle_roots_minor) == 1);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_MARK);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   assert(tg->alloc.alloc_black == 1);
   assert_late_attach_color(g, tg, &late_tg, 7000u, 1, 1);
   lua_newtable(L);
@@ -755,15 +755,15 @@ int main(void)
   la_store32_rel(&g->gc2.minor_sweep_enabled, 1);
   la_store32_rel(&g->gc2.minor_roots_enabled, 1);
   lj_gc2_mark_begin(g);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_MARK);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   assert(la_load32_acq(&g->gc2.cycle_sweep_minor) == 1);
   assert_late_attach_color(g, tg, &late_tg, 7001u, 1, 1);
   lj_gc2_mark_to_weak(g);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_WEAK);
+  assert(gc2_phase_acq(g) == LJ_GC2_WEAK);
   assert_late_attach_color(g, tg, &late_tg, 7002u, 1, 1);
   close_weak_for_sweep(L, g);
   lj_gc2_weak_to_sweep(g, L);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_SWEEP);
+  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP);
   assert(tg->alloc.alloc_black == 0);
   assert_late_attach_color(g, tg, &late_tg, 7003u, 0, 0);
   lj_gc2_cycle_to_idle(g);
@@ -1055,7 +1055,7 @@ int main(void)
   lj_gc2_account_alloc(g, tg, LJ_GC2_ACCT_FLUSH);
   assert(la_load64_acq(&tg->local_total) == 0);
   assert(lj_gc_threshold_load(g) == LJ_MAX_MEM);
-  assert(la_load32_acq(&g->gc2.cycle_leader) == 0);
+  assert(gc2_cycle_leader_acq(g) == 0);
   assert(gc2_cycle_requests_acq(g) == cycle_requests0);
   lj_gc_threshold_store(g, g->gc.total + 4u * LJ_GC2_ACCT_FLUSH);
   lj_gc2_update_pacing(g);

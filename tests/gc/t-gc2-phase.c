@@ -34,7 +34,7 @@ static int arena_list_contains(GCArena *a, GCArena *needle)
 
 static void assert_idle(global_State *g, TGState *tg)
 {
-  assert(g->gc2.phase == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(tg->mark_active == 0);
   assert(tg->alloc.alloc_black == 0);
 }
@@ -410,7 +410,7 @@ static void test_finalizer_scan_retries_busy_owner(lua_State *L,
   lua_pop(L, 1);
 
   lj_gc2_mark_begin(g);
-  assert(g->gc2.phase == LJ_GC2_MARK);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   assert(lj_gc2_ismarked(g, a) == 0);
 
   drained0 = gc2_finalizer_mpsc_drained_acq(g);
@@ -460,7 +460,7 @@ static void test_finalizer_scan_retries_busy_owner(lua_State *L,
   assert(lj_gc2_test_finalizer_dequeue(g) == NULL);
   relink_root_object(g, a);
   lj_gc2_preserve_abort_to_idle(g);
-  assert(g->gc2.phase == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
 }
 #endif
 
@@ -546,23 +546,23 @@ static void test_phase_transition_guards(lua_State *L, global_State *g,
   mark_to_weak0 = gc2_mark_to_weak_acq(g);
   weak_to_sweep0 = gc2_weak_to_sweep_acq(g);
   lj_gc2_mark_to_weak(g);
-  assert(g->gc2.phase == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_mark_to_weak_acq(g) == mark_to_weak0);
   lj_gc2_weak_to_sweep(g, L);
-  assert(g->gc2.phase == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_weak_to_sweep_acq(g) == weak_to_sweep0);
 
-  la_store32_rel(&g->gc2.phase, LJ_GC2_MARK);
+  gc2_phase_rel(g, LJ_GC2_MARK);
   lj_gc2_weak_to_sweep(g, L);
-  assert(g->gc2.phase == LJ_GC2_MARK);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   assert(gc2_weak_to_sweep_acq(g) == weak_to_sweep0);
 
-  la_store32_rel(&g->gc2.phase, LJ_GC2_WEAK);
+  gc2_phase_rel(g, LJ_GC2_WEAK);
   lj_gc2_mark_to_weak(g);
-  assert(g->gc2.phase == LJ_GC2_WEAK);
+  assert(gc2_phase_acq(g) == LJ_GC2_WEAK);
   assert(gc2_mark_to_weak_acq(g) == mark_to_weak0);
 
-  la_store32_rel(&g->gc2.phase, LJ_GC2_IDLE);
+  gc2_phase_rel(g, LJ_GC2_IDLE);
   assert_idle(g, tg);
 }
 
@@ -884,7 +884,7 @@ static void test_incremental_fixpoint_round(lua_State *L, global_State *g)
   g->gc.debt = 0;
   lj_gc_threshold_store(g, g->gc.total);
   assert(lj_gc2_fixpoint_round(g, L, 64) == 0);
-  assert(g->gc2.phase == LJ_GC2_MARK);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   assert(g->gc.state == GCSpropagate);
   assert(gc2_fixpoint_rounds_acq(g) == rounds0 + 1u);
   assert(gc2_fixpoint_hits_acq(g) == hits0);
@@ -900,7 +900,7 @@ static void test_incremental_fixpoint_round(lua_State *L, global_State *g)
   for (i = 0; i < 128 &&
 	 (lj_gc2_ismarked(g, obj2gco(child)) == 0 ||
 	  lj_gc2_ismarked(g, obj2gco(grandchild)) == 0); i++) {
-    assert(g->gc2.phase == LJ_GC2_MARK);
+    assert(gc2_phase_acq(g) == LJ_GC2_MARK);
     assert(g->gc.state == GCSpropagate);
     (void)lj_gc2_fixpoint_round(g, L, 64);
   }
@@ -1007,11 +1007,11 @@ static void test_sweep_multiupvalue_constructor(void)
     "return a == 2 and b == 4 and x == a and y == b\n") == 0);
   /* Exercise the SWEEP barrier without allowing collection to finish before
   ** FNEW promotes the two local stack slots. */
-  la_store32_rel(&g->gc2.phase, LJ_GC2_SWEEP);
+  gc2_phase_rel(g, LJ_GC2_SWEEP);
   assert(lua_pcall(L, 0, 1, 0) == 0);
   assert(lua_toboolean(L, -1));
   assert(gc2_recovery_failed_acq(g) == 0);
-  la_store32_rel(&g->gc2.phase, LJ_GC2_IDLE);
+  gc2_phase_rel(g, LJ_GC2_IDLE);
   lua_close(L);
 }
 
@@ -1119,7 +1119,7 @@ int main(void)
   assert(!lj_gc2_activation_reclaim_veto(g));
   cycle0 = g->gc2.cycle;
   lj_gc2_mark_begin(g);
-  assert(g->gc2.phase == LJ_GC2_MARK);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   act_mark = lj_gc2_activation_snapshot(&g->gc2.activation);
   assert(act_mark.state == LJ_GC2_ACT_MARK);
   assert(act_mark.gate == LJ_GC2_ROOT_GATE_OPEN);
@@ -1156,7 +1156,7 @@ int main(void)
   phase_plain_a = lj_arena_of(phase_plain);
   phase_trav_a = lj_arena_of(phase_trav);
   lj_gc2_mark_to_weak(g);
-  assert(g->gc2.phase == LJ_GC2_WEAK);
+  assert(gc2_phase_acq(g) == LJ_GC2_WEAK);
   act_weak = lj_gc2_activation_snapshot(&g->gc2.activation);
   assert(act_weak.state == LJ_GC2_ACT_WEAK);
   assert(act_weak.gate == LJ_GC2_ROOT_GATE_OPEN);
@@ -1173,7 +1173,7 @@ int main(void)
   }
   assert(done);
   lj_gc2_weak_to_sweep(g, L);
-  assert(g->gc2.phase == LJ_GC2_SWEEP);
+  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP);
   act_sweep = lj_gc2_activation_snapshot(&g->gc2.activation);
   assert(act_sweep.state == LJ_GC2_ACT_SWEEP_OPEN);
   assert(act_sweep.gate == LJ_GC2_ROOT_GATE_OPEN);
@@ -1288,7 +1288,7 @@ int main(void)
   assert(lj_gc2_test_finalizer_sweep_pending(g));
   lj_gc2_sweep_bridge_ready(g);
   assert(lj_gc2_sweep_to_idle(g) == 0);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_SWEEP);
+  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP);
   assert(gc2_sweep_to_idle_acq(g) == sweep_to_idle0);
   assert(gc2_finalizer_sweep_blocks_acq(g) ==
 	 finalizer_blocks0 + 1u);
@@ -1329,11 +1329,11 @@ int main(void)
   assert(!lj_gc2_activation_reclaim_veto(g));
 
   lj_gc2_mark_begin(g);
-  assert(g->gc2.phase == LJ_GC2_MARK);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   assert(tg->mark_active == 1);
   assert(tg->alloc.alloc_black == 1);
   lj_gc2_mark_to_weak(g);
-  assert(g->gc2.phase == LJ_GC2_WEAK);
+  assert(gc2_phase_acq(g) == LJ_GC2_WEAK);
   act_weak = lj_gc2_activation_snapshot(&g->gc2.activation);
   assert(tg->mark_active == 1);
   assert(tg->alloc.alloc_black == 1);
@@ -1466,7 +1466,7 @@ int main(void)
   /* One bounded automatic step may now leave the larger traversable userdata
   ** root graph active and report -1; phase/counter invariants below decide
   ** whether it completed synchronously. */
-  assert(g->gc2.phase != LJ_GC2_IDLE ||
+  assert(gc2_phase_acq(g) != LJ_GC2_IDLE ||
 	 (gc2_mark_to_weak_acq(g) > mark_to_weak0 &&
 	  gc2_weak_to_sweep_acq(g) > weak_to_sweep0 &&
 	  la_load64_acq(&g->gc2.sweep_live_updates) > sweep_live_updates0));
@@ -1483,10 +1483,10 @@ int main(void)
   saw_sweep = 0;
   for (i = 0; i < 100000; i++) {
     int rc = lj_gc_step(L);
-    if (g->gc2.phase == LJ_GC2_MARK ||
+    if (gc2_phase_acq(g) == LJ_GC2_MARK ||
 	gc2_mark_to_weak_acq(g) > mark_to_weak0)
       saw_mark = 1;
-    if (g->gc2.phase == LJ_GC2_SWEEP ||
+    if (gc2_phase_acq(g) == LJ_GC2_SWEEP ||
 	gc2_weak_to_sweep_acq(g) > weak_to_sweep0 ||
 	la_load64_acq(&g->gc2.sweep_live_updates) > sweep_live_updates0)
       saw_sweep = 1;

@@ -510,7 +510,7 @@ static void test_two_worker_contention(global_State *g)
   busy0 = gc2_worker_busy_retries_acq(g);
   wakes0 = gc2_worker_wakes_acq(g);
   gc2_worker_active_rel(g, 1);
-  la_store32_rel(&g->gc2.phase, LJ_GC2_MARK);
+  gc2_phase_rel(g, LJ_GC2_MARK);
   lj_gc2_test_worker_wake(g);
   assert(gc2_worker_wakes_acq(g) > wakes0);
   assert(wait_gc2_counter_at_least(g, gc2_worker_busy_retries_acq, busy0 + 2u));
@@ -540,7 +540,7 @@ static void test_two_worker_contention(global_State *g)
 				   async0 + 1u));
   assert(gc2_worker_wake_acq(g) == wake);
   assert(lj_gc2_test_ssb_empty(g));
-  la_store32_rel(&g->gc2.phase, LJ_GC2_IDLE);
+  gc2_phase_rel(g, LJ_GC2_IDLE);
 }
 
 static void test_worker_retirement_uses_embedded_links(global_State *g)
@@ -732,7 +732,7 @@ static void test_bounded_ssb_private_remainder(global_State *g)
     head = node;
   }
   gc2_ssb_head_store_rlx(g, head);
-  la_store32_rel(&g->gc2.phase, LJ_GC2_MARK);
+  gc2_phase_rel(g, LJ_GC2_MARK);
 
   assert(lj_gc2_worker_drain(g, 1) == 1);
   /* A bounded drain owns the untouched suffix directly. Re-publishing the
@@ -747,7 +747,7 @@ static void test_bounded_ssb_private_remainder(global_State *g)
   assert(gc2_ssb_drain_acq(g) == NULL);
   assert(lj_gc2_test_ssb_empty(g));
 
-  la_store32_rel(&g->gc2.phase, LJ_GC2_IDLE);
+  gc2_phase_rel(g, LJ_GC2_IDLE);
   assert(lj_gc2_workers_set(g, 2) == 1);
   assert(gc2_n_workers_acq(g) == 2);
 }
@@ -816,7 +816,7 @@ static void test_worker_wake_between_snapshot_and_park(lua_State *L,
   la_store64_rel(&worker_park_busy_base, busy0);
   la_store64_rel(&worker_park_parks_base, parks0);
   gc2_worker_active_rel(g, 1);
-  la_store32_rel(&g->gc2.phase, LJ_GC2_MARK);
+  gc2_phase_rel(g, LJ_GC2_MARK);
   la_store32_rel(&worker_park_trace_armed, 1);
 
   worker = (LJThr *)gc2_worker_thread_acq(g, 0);
@@ -840,7 +840,7 @@ static void test_worker_wake_between_snapshot_and_park(lua_State *L,
   }
 
   /* Release both the synthetic drain owner and the stopped instruction. */
-  la_store32_rel(&g->gc2.phase, LJ_GC2_IDLE);
+  gc2_phase_rel(g, LJ_GC2_IDLE);
   gc2_worker_active_rel(g, 0);
   la_store32_rel(&worker_park_trace_armed, 0);
   la_store32_rel(&worker_park_trace_release, 1);
@@ -947,7 +947,7 @@ static void test_worker_finalizer_sweep_mpsc_drain(lua_State *L,
 
   lua_settop(L, 0);
   assert(gc2_n_workers_acq(g) == 2);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_finalizer_mpsc_acq(g) == NULL);
   assert(gc2_finalizer_tail_acq(g) == NULL);
 
@@ -972,7 +972,7 @@ static void test_worker_finalizer_sweep_mpsc_drain(lua_State *L,
   assert(gc2_worker_runs_acq(g) > runs0);
   assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq,
 				   async0 + 2u));
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_SWEEP);
+  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP);
 
   test_reset_sweep_phase(g);
   assert(lj_gc2_test_finalizer_dequeue(g) == a);
@@ -1061,7 +1061,7 @@ static void test_worker_real_finalizer_dispatch(lua_State *L, global_State *g)
   finalizer_order[0] = finalizer_order[1] = finalizer_order[2] = 0;
 
   assert(gc2_n_workers_acq(g) == 2);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_finalizer_mpsc_acq(g) == NULL);
   assert(gc2_finalizer_tail_acq(g) == NULL);
 
@@ -1533,12 +1533,12 @@ static void test_async_sweep_and_stop(lua_State *L, global_State *g,
   ** stays irreversible while asynchronous owners can drain or close SWEEP. */
   assert(gc2_phase_acq(g) == LJ_GC2_SWEEP || gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(!lj_gc2_sweep_pending(g));
-  for (i = 0; i < 1000 && la_load32_acq(&g->gc2.phase) == LJ_GC2_SWEEP; i++) {
+  for (i = 0; i < 1000 && gc2_phase_acq(g) == LJ_GC2_SWEEP; i++) {
     lj_gc2_test_worker_wake(g);
     (void)lj_safepoint_poll(L);
     sleep_ns(1000000L);
   }
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_sweep_to_idle_acq(g) > closes0);
   assert(gc2_worker_async_progress_acq(g) > async0);
 

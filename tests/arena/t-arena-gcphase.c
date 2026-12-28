@@ -40,10 +40,10 @@ int main(void)
   lua_gc(L, LUA_GCRESTART, 0);
   g->gc.stepmul = 1;
   g->gc.threshold = 0;
-  for (i = 0; i < 1000 && g->gc2.phase == LJ_GC2_IDLE; i++)
+  for (i = 0; i < 1000 && gc2_phase_acq(g) == LJ_GC2_IDLE; i++)
     lj_gc_step(L);
   assert(g->gc.state == GCSpause);
-  assert(g->gc2.phase != LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) != LJ_GC2_IDLE);
   assert(tg->alloc.alloc_black == 1);
 
   p = lj_arena_alloc(&tg->alloc, &tg->prng, 64, 0);
@@ -55,7 +55,7 @@ int main(void)
   g->gc.stepmul = 200;
   lua_gc(L, LUA_GCCOLLECT, 0);
   assert(g->gc.state == GCSpause);
-  assert(g->gc2.phase == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(tg->alloc.alloc_black == 0);
 
   lua_close(L);

@@ -237,6 +237,13 @@ enum {
   LJ_GC2_SWEEP
 };
 
+static LJ_AINLINE int gc2_request_idle_cas(global_State *g, uint32_t tid)
+{
+  uint64_t idle = gc2_phase_leader(LJ_GC2_IDLE, 0);
+  return la_cas64(&g->gc2.phase_leader, &idle,
+                  gc2_phase_leader(LJ_GC2_IDLE, tid), LA_ACQ_REL, LA_ACQ);
+}
+
 #define LJ_GC2_HS_ENABLE_BARRIER	0x00000001u
 #define LJ_GC2_HS_DISABLE_BARRIER	0x00000002u
 #define LJ_GC2_HS_ALLOC_BLACK		0x00000004u

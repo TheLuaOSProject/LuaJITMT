@@ -975,7 +975,7 @@ static void exercise_tsetm_helper_post_barrier(lua_State *L)
 
   assert(tg != NULL);
   old_mark_active = la_load32_acq(&tg->mark_active);
-  old_phase = la_load32_acq(&g->gc2.phase);
+  old_phase = gc2_phase_acq(g);
   old_generational = la_load32_acq(&g->gc2.generational);
   old_minor_sweep = la_load32_acq(&g->gc2.minor_sweep_enabled);
 
@@ -985,7 +985,7 @@ static void exercise_tsetm_helper_post_barrier(lua_State *L)
   setintV(&src[0], 7171);
   setintV(&src[1], 7272);
 
-  la_store32_rel(&g->gc2.phase, LJ_GC2_IDLE);
+  gc2_phase_rel(g, LJ_GC2_IDLE);
   la_store32_rel(&g->gc2.generational, 1);
   la_store32_rel(&g->gc2.minor_sweep_enabled, 1);
   la_store32_rel(&tg->mark_active, 1);
@@ -996,7 +996,7 @@ static void exercise_tsetm_helper_post_barrier(lua_State *L)
   tabfwd_assert_i32(lj_tab_getint(t, 5), 7272);
 
   la_store32_rel(&tg->mark_active, old_mark_active);
-  la_store32_rel(&g->gc2.phase, old_phase);
+  gc2_phase_rel(g, old_phase);
   la_store32_rel(&g->gc2.generational, old_generational);
   la_store32_rel(&g->gc2.minor_sweep_enabled, old_minor_sweep);
 }

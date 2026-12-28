@@ -1074,13 +1074,13 @@ static void assert_attach_phase(lua_State *L, global_State *g, TGState *main_tg,
 				uint32_t alloc_black)
 {
   TGState phase_tg;
-  uint32_t oldphase = la_load32_acq(&g->gc2.phase);
+  uint32_t oldphase = gc2_phase_acq(g);
 
   lj_tg_init_thread(g, &phase_tg, NULL, 0);
   phase_tg.tid = main_tg->tid + 2000u + phase;
   phase_tg.alloc.owner_tid = phase_tg.tid;
   phase_tg.cur_L = L;
-  la_store32_rel(&g->gc2.phase, phase);
+  gc2_phase_rel(g, phase);
   lj_tg_attach(g, &phase_tg);
   assert(g->gc2.n_threads == 2);
   assert(tg_list_contains(g->gc2.tg_list, &phase_tg));
@@ -1092,7 +1092,7 @@ static void assert_attach_phase(lua_State *L, global_State *g, TGState *main_tg,
   assert(phase_tg.tg_flags & TGF_DEAD);
   assert(lj_tg_reclaim_dead(g) == 1u);
   assert(!tg_list_contains(g->gc2.tg_list, &phase_tg));
-  la_store32_rel(&g->gc2.phase, oldphase);
+  gc2_phase_rel(g, oldphase);
   lj_tg_fini_thread(g, &phase_tg);
 }
 

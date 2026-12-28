@@ -2195,7 +2195,7 @@ static void test_sweep_to_idle_worker_active(void)
   gc2_worker_active_rel(g, 1);
   (void)lj_gc_step(L);
   assert(g->gc.state == GCSsweep);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_SWEEP);
+  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP);
   assert(gc2_sweep_to_idle_acq(g) == sweep_to_idle0);
 
   gc2_worker_active_rel(g, 0);
@@ -2206,7 +2206,7 @@ static void test_sweep_to_idle_worker_active(void)
   for (i = 0; i < 1024u && g->gc.state != GCSpause; i++)
     (void)lj_gc_step(L);
   assert(g->gc.state == GCSpause);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_sweep_to_idle_acq(g) == sweep_to_idle0 + 1u);
 
   setmref(g->gc.sweep, &g->gc.root);

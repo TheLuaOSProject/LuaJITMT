@@ -137,10 +137,11 @@ static void test_phase_gate_does_not_overwrite_request(void)
   g = G(L);
   request = lj_tg_tid_acq(G2TG(g));
   assert(request != 0 && request != LJ_THREAD_GCSCAN);
+  /* A helper can adopt a published request before its caller runs again. */
+  assert(gc2_request_idle_cas(g, request));
+  assert(!gc2_request_idle_cas(g, request));
   mark = activation_to_mark(g);
   gc2_phase_rel(g, LJ_GC2_MARK);
-  expect = 0;
-  assert(gc2_cycle_leader_cas(g, &expect, request));
 
   /* Legal MARK-start window: legacy MARK is visible before its request token
   ** is consumed. A closer must lose exact 0->GCSCAN and mutate nothing. */
@@ -152,6 +153,11 @@ static void test_phase_gate_does_not_overwrite_request(void)
 
   expect = request;
   assert(gc2_cycle_leader_cas(g, &expect, 0));
+  /* A second requester delayed since IDLE must fail its publication even
+  ** after the first tid has been consumed. There is no rollback window. */
+  assert(!gc2_request_idle_cas(g, request));
+  assert(gc2_cycle_leader_acq(g) == 0);
+  assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   lj_gc2_preserve_abort_to_idle(g);
   after = lj_gc2_activation_snapshot(&g->gc2.activation);
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);

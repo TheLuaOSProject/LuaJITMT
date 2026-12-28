@@ -17,9 +17,8 @@ introducing a shared field or changing its ownership or memory ordering.
 | GCtab.gc2_rescan_state | exact table-rescan aggregate membership | load acq; private construction store rlx; state transitions CAS acq_rel; terminal publication store rel only with exclusive ownership |
 | GCobj.gch.gct | immutable after publish | plain read; written pre-publish |
 | arena bitmaps (block/mark) | atomic bitset | fetch_or rlx; sweep owns exclusive |
-| g->gc2.phase | phase word | load rlx in fast paths; transitions rel + handshake |
+| g->gc2.phase_leader | low 32 bits hold the phase, high 32 bits hold the request tid or GCSCAN | C uses 64-bit acquire loads and acq_rel CAS. A request changes only (IDLE, 0) to (IDLE, tid). Helpers retain the tid through MARK startup. The VM reads the named halves at their generated offsets. |
 | g->gc2.activation | veto-only typed phase mirror | stable acq snapshot; exact CX16 transitions; mismatch vetoes reclaim; no positive authority yet |
-| g->gc2.cycle_leader | cycle request / phase-edge gate | exact CAS ownership; request retained through MARK init; GCSCAN excludes worker/phase edges |
 | g->gc2.tg_registry_head / LJTGRegistrySlot.next_all | stable shadow TG spine | head CAS acq_rel; next initialized before successful link and immutable thereafter; slots freed only after terminal legacy TG drain |
 | g->gc2.tg_registry_incomplete / TG.registry_shadow_missed | sticky universe veto + exact per-body legacy-only marker | failure store rel; readers acq; universe bit never clears; future stable authority must reject an incomplete spine |
 | LJTGRegistrySlot.token / body_value | shadow TG lifecycle + tagged body lease | exact CX16 lifecycle/lease CAS; tagged body exact-CAS; negative reclaim veto only while legacy raw-list/SMR gates remain positive authority |

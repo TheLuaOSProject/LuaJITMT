@@ -105,7 +105,7 @@ static void test_minor_major_paranoia(void)
   ** accepted generational request -> major fallback independently of the
   ** survival policy's optional extra force-major request. */
   lua_gc(L, LUA_GCCOLLECT, 0);
-  assert(la_load32_acq(&g->gc2.phase) == LJ_GC2_IDLE);
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   la_store32_rel(&g->gc2.force_major, 0);
   run_generational_major_fallback(L, g);
   /*
