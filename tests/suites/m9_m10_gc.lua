@@ -477,8 +477,14 @@ return function(add)
 
   add({
     name = "m9_newkey_barrier_scope",
-    description = "fresh hash-key barrier does not requeue the whole table",
-    run = gc_probe("t-gc-newkey-barrier-scope.lua", "insert_ssb=")
+    description = "fresh hash-key barrier marks the key without requeuing the table",
+    run = function(t)
+      clean_build(t, build.gc2_test_helper_opts())
+      compile_and_run_c(t, t:tmp("lj_t-gc-newkey-barrier-scope"),
+                        "gc/t-gc-newkey-barrier-scope.c", { timeout = "20s" })
+      run_luajit_script_jit_modes(t, "gc/t-gc-newkey-barrier-scope.lua", nil,
+                                  { timeout = "20s" })
+    end
   })
 
   add({
