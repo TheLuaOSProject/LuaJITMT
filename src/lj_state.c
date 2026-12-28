@@ -163,35 +163,6 @@ int lj_vm_resume_unwind(lua_State *L, TValue *base, int nres1, ptrdiff_t ef)
   return status;
 }
 
-int lj_state_rehome_stack(lua_State *L)
-{
-  global_State *g = G(L);
-  TGState *tg = L2TG(L);
-  TValue *oldst = tvref(L->stack);
-  TValue *st;
-  uintptr_t oldaddr = (uintptr_t)oldst;
-  MSize stacksize = L->stacksize;
-  size_t sz = (size_t)stacksize * sizeof(TValue);
-  if (!oldst || !tg || !lj_tg_flags_test_acq(tg, TGF_ARENA_INTERNAL) ||
-      g->allocf != lj_arena_allocf)
-    return 1;
-  if (lj_arena_owner_acq(lj_arena_of(oldst)) ==
-      lj_arena_alloc_owner_acq(&tg->alloc))
-    return 1;
-  st = (TValue *)lj_arena_allocf(&tg->allocd, NULL, 0, sz);
-  if (st == NULL)
-    return 0;
-  memcpy(st, oldst, sz);
-  lj_gc_total_add(g, (GCSize)sz);
-  lj_gc2_account_alloc(g, tg, (GCSize)sz);  /* 04 section 4.8 worker stack. */
-  setmrefrel(L->stack, st);
-  setmrefrel(L->maxstack, restorestack(L, (uintptr_t)tvref(L->maxstack) - oldaddr));
-  rebase_stack_frames(L, oldaddr);
-  lj_state_stack_pubrange(L, L);
-  lj_mem_freevec(g, oldst, stacksize, TValue);
-  return 1;
-}
-
 /* Relimit stack after error, in case the limit was overdrawn. */
 void lj_state_relimitstack(lua_State *L)
 {

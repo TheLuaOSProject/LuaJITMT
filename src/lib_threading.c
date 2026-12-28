@@ -908,11 +908,11 @@ static TValue *threading_worker_cp(lua_State *L, lua_CFunction dummy,
   int status;
   UNUSED(dummy);
 
-  /* The handle owns the startup arguments until join. Only the child's
-  ** physical owner may relocate its stack or install these argument slots.
+  /* The child now owns execution and can use the stack allocated by its
+  ** parent. If it needs more space, lj_mem_realloc grows into this TG and
+  ** remotely releases the old block. An eager copy would map a private
+  ** arena even for a worker that never grows or allocates anything else.
   ** READY publishes the fully populated stack to the parent. */
-  if (!lj_state_rehome_stack(L))
-    lj_err_mem(L);
   roots = lj_thread_start_roots_acq(th);
   n = th->nargs + 1u;
   lj_assertL(roots && n == lj_thread_start_root_count_acq(th),

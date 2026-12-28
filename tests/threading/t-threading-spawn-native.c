@@ -60,7 +60,8 @@ extern int __real_pthread_create(pthread_t *thread,
 extern int __real_lj_vm_cpcall(lua_State *L, lua_CFunction func, void *ud,
 			       lua_CPFunction cp);
 extern int __real_lj_tg_fini_thread(global_State *g, TGState *tg);
-extern int __real_lj_state_rehome_stack(lua_State *L);
+extern void *__real_lj_arena_allocd_grow_foreign(LJArenaAllocD *src,
+	LJArenaAllocD *dst, void *ptr, size_t osize, size_t nsize);
 extern void __real_lj_state_stack_pubrange(lua_State *L, lua_State *target);
 
 void __wrap_lj_state_stack_pubrange(lua_State *L, lua_State *target)
@@ -70,6 +71,9 @@ void __wrap_lj_state_stack_pubrange(lua_State *L, lua_State *target)
     GCudata *ud = lj_tg_load_thread_ud(lj_thr_get_tg());
     LJThread *th = ud ? (LJThread *)uddata(ud) : NULL;
     if (th && la_load32_acq(&th->state) == LJ_THREAD_RUNNING) {
+      /* An ordinary small call uses the original stack. */
+      assert(lj_arena_owner_acq(lj_arena_of(tvref(L->stack))) ==
+	     lj_tg_tid_acq(G(L)->main_tg));
       /* The child has accepted the parent's release but has not called the
       ** Lua function yet. Only a parent that returned from spawn can let
       ** this worker continue. Bound the old two-way wait for diagnostics. */
@@ -83,16 +87,20 @@ void __wrap_lj_state_stack_pubrange(lua_State *L, lua_State *target)
   __real_lj_state_stack_pubrange(L, target);
 }
 
-int __wrap_lj_state_rehome_stack(lua_State *L)
+void *__wrap_lj_arena_allocd_grow_foreign(LJArenaAllocD *src,
+	LJArenaAllocD *dst, void *ptr, size_t osize, size_t nsize)
 {
   TGState *tg = lj_thr_get_tg();
-  assert(tg && L->tg_hint == tg);
-  assert(lj_tg_owns_state_acq(tg, L));
-  assert(lj_tg_load_cur_L(tg) == L && lj_tg_load_thread_L(tg) == L);
-  la_add32_rlx(&child_stack_moves, 1);
-  if (la_xchg32_acqrel(&fail_child_stack, 0))
-    return 0;
-  return __real_lj_state_rehome_stack(L);
+  lua_State *L = tg ? lj_tg_load_thread_L(tg) : NULL;
+  if (L && L == lj_tg_load_cur_L(tg) && ptr == tvref(L->stack) &&
+      !pthread_equal(pthread_self(), fixture_main_thread)) {
+    assert(L->tg_hint == tg && lj_tg_owns_state_acq(tg, L));
+    assert(dst == &tg->allocd && src != dst && nsize > osize);
+    la_add32_rlx(&child_stack_moves, 1);
+    if (la_xchg32_acqrel(&fail_child_stack, 0))
+      return NULL;
+  }
+  return __real_lj_arena_allocd_grow_foreign(src, dst, ptr, osize, nsize);
 }
 
 int __wrap_lj_tg_fini_thread(global_State *g, TGState *tg)
@@ -459,8 +467,10 @@ static void test_child_initializes_its_stack(void)
   require_threading(L);
   lua_getfield(L, -1, "spawn");
   lua_pushcfunction(L, child_marker);
+  assert(lua_checkstack(L, 128));
+  lua_settop(L, lua_gettop(L) + 128);
   la_store32_rel(&fail_child_stack, 1);
-  rc = lua_pcall(L, 1, 1, 0);
+  rc = lua_pcall(L, 129, 1, 0);
   assert(rc == LUA_ERRMEM);
   assert(la_load32_acq(&child_stack_moves) == moves + 1u);
   assert(mt_live_acq(G(L)) == 0);
@@ -479,7 +489,8 @@ static void test_child_initializes_its_stack(void)
     "args = nil; collectgarbage('collect')\n"
     "local ok, nested, sum, hole = worker:join(10)\n"
     "assert(ok and nested and sum == 3001 and hole == nil)\n");
-  assert(la_load32_acq(&child_stack_moves) == moves + 3u);
+  /* The large worker moved to its own allocator. The nested one fit. */
+  assert(la_load32_acq(&child_stack_moves) == moves + 2u);
   lua_close(L);
 }
 

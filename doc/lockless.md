@@ -76,6 +76,13 @@ allocator remains registered. During transfer, only incoming owned arenas
 need their free runs rebuilt. The destination keeps its bins and private
 bump interval. Suspending the transfer can still delay a new attachment.
 
+Execution ownership of a Lua state is independent of the allocator that
+supplied its stack. The parent can allocate the initial stack before
+starting a worker. Only the worker installs its arguments and grows that
+stack. Cross-owner growth allocates from the current thread and returns
+the old block through the original arena's remote free path. No worker
+consumes a different allocator's private bump or bin state.
+
 Hash insertion reserves capacity in one generation. A stopped writer can
 leave a debit or a nil-valued key there. A resize can retire the generation
 and recover capacity while the writer is stopped. Collectable stores retain
