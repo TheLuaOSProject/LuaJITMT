@@ -236,6 +236,13 @@ LJ_STATIC_ASSERT((int)BC_FUNCC + 1 == (int)BC_FUNCCW);
 LJ_STATIC_ASSERT((int)BC_FUNCCW + 1 == (int)BC_CNEW);
 LJ_STATIC_ASSERT((int)BC_CNEW + 2 == (int)BC_CSET);
 
+/* A controller or the VM can patch a live prototype even while a recorder
+** owns the JIT. Decode operands and opcode from the same instruction. */
+static LJ_AINLINE uint32_t bc_load_acq(const uint32_t *pc)
+{
+  return la_load32_acq(pc);
+}
+
 /* Full-word publication for bytecode instructions visible to other threads. */
 static LJ_AINLINE void bc_publish(const uint32_t *pc, uint32_t ins)
 {

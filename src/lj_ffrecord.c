@@ -220,7 +220,7 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
   } else {
     /* Can only stitch from Lua call. */
     if (J->framedepth && frame_islua(J->L->base-1)) {
-      BCOp op = bc_op(*frame_pc(J->L->base-1));
+      BCOp op = bc_op(bc_load_acq(frame_pc(J->L->base-1)));
       /* Stitched trace cannot start with *M op with variable # of args. */
       if (!(op == BC_CALLM || op == BC_CALLMT ||
 	    op == BC_RETM || op == BC_TSETM)) {
@@ -695,7 +695,7 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
     ix.keyv.u32.lo = lj_tab_keyindex(tabV(&ix.tabv), keyv);
     /* Omit the value, if not used by the caller. */
     ix.idxchain = (J->framedepth && frame_islua(J->L->base-1) &&
-		   bc_b(frame_pc(J->L->base-1)[-1])-1 < 2);
+		   bc_b(bc_load_acq(frame_pc(J->L->base-1)-1))-1 < 2);
     ix.mobj = 0;  /* We don't need the next index. */
     rd->nres = lj_record_next(J, &ix);
     J->base[0] = ix.key;
@@ -1632,7 +1632,7 @@ static void ffrecord_postcall_snap(jit_State *J, TValue *ffbase)
       !frame_islua(ffbase-1))
     lj_trace_err(J, LJ_TRERR_NYICALL);
   callerpc = frame_pc(ffbase-1);
-  delta = 1 + LJ_FR2 + bc_a(callerpc[-1]);
+  delta = 1 + LJ_FR2 + bc_a(bc_load_acq(callerpc-1));
   callerbase = ffbase - delta;
   if (callerbase < tvref(L->stack) + 1 + LJ_FR2 || callerbase > ffbase)
     lj_trace_err(J, LJ_TRERR_NYICALL);

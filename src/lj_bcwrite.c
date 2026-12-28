@@ -534,7 +534,7 @@ int lj_bcwrite(lua_State *L, GCproto *pt, lua_Writer writer, void *data,
   ctx.wdata = data;
   ctx.heapsz = 0;
   ctx.hsnapsz = 0;
-  if ((bc_op(proto_bc(pt)[0]) != BC_NOT) == LJ_FR2) flags |= BCDUMP_F_FR2;
+  if ((bc_op(bc_load_acq(proto_bc(pt))) != BC_NOT) == LJ_FR2) flags |= BCDUMP_F_FR2;
   ctx.flags = flags;
   ctx.status = 0;
 #ifdef LUA_USE_ASSERT

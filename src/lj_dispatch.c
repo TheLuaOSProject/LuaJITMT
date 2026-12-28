@@ -776,9 +776,9 @@ static void callhook(lua_State *L, int event, BCLine line)
 /* Calculate number of used stack slots in the current frame. */
 static BCReg cur_topslot(GCproto *pt, const BCIns *pc, uint32_t nres)
 {
-  BCIns ins = pc[-1];
+  BCIns ins = bc_load_acq(pc-1);
   if (bc_op(ins) == BC_UCLO)
-    ins = pc[bc_j(ins)];
+    ins = bc_load_acq(pc+bc_j(ins));
   switch (bc_op(ins)) {
   case BC_CALLM: case BC_CALLMT: return bc_a(ins) + bc_c(ins) + nres-1+1+LJ_FR2;
   case BC_RETM: return bc_a(ins) + bc_d(ins) + nres-1;
@@ -848,7 +848,7 @@ void LJ_FASTCALL lj_dispatch_ins(lua_State *L, const BCIns *pc)
     }
   }
   hookmask = lj_tg_hookmask_combined_load(g, L2TG(L));
-  if ((hookmask & LUA_MASKRET) && bc_isret(bc_op(pc[-1])))
+  if ((hookmask & LUA_MASKRET) && bc_isret(bc_op(bc_load_acq(pc-1))))
     callhook(L, LUA_HOOKRET, -1);
   ERRNO_RESTORE
 }
@@ -921,7 +921,7 @@ ASMFunction LJ_FASTCALL lj_dispatch_call(lua_State *L, const BCIns *pc)
     ptrdiff_t delta = L->top - L->base;
 #endif
     pc = (const BCIns *)((uintptr_t)pc & ~(uintptr_t)1);
-    op = bc_op(pc[-1]);
+    op = bc_op(bc_load_acq(pc-1));
     if (op != BC_FUNCF && op != BC_FUNCV)
       goto out;  /* Another thread patched this function header first. */
 #if LJ_TARGET_X64 || LJ_TARGET_ARM64
@@ -961,7 +961,7 @@ ASMFunction LJ_FASTCALL lj_dispatch_call(lua_State *L, const BCIns *pc)
 #if LJ_HASJIT
 out:
 #endif
-  op = bc_op(pc[-1]);  /* Get FUNC* op. */
+  op = bc_op(bc_load_acq(pc-1));  /* Get FUNC* op. */
 #if LJ_HASJIT
   /* Use the non-hotcounting variants if JIT is off or while recording. */
   if ((!(jit_flags_acq(J) & JIT_F_ON) ||

@@ -1723,7 +1723,7 @@ LUA_API lua_CFunction lua_tocfunction(lua_State *L, int idx)
   api_checkclaim(L, &claim);
   o = index2adr_read(L, idx, &snap);
   if (tvisfunc(o)) {
-    BCOp op = bc_op(*mref(funcV(o)->c.pc, BCIns));
+    BCOp op = bc_op(bc_load_acq(mref(funcV(o)->c.pc, BCIns)));
     if (op == BC_FUNCC || op == BC_FUNCCW)
       f = funcV(o)->c.f;
   }

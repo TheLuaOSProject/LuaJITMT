@@ -882,7 +882,7 @@ cTValue *lj_meta_tgetenv_rooted(lua_State *L, cTValue *fnroot, cTValue *k,
 cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
 {
   const BCIns *pc = cframe_Lpc(L) - 1;
-  TValue *out = L->base + bc_a(*pc);
+  TValue *out = L->base + bc_a(bc_load_acq(pc));
 #if LJ_TARGET_X64
   if (lj_tab_getvm_idle_try(L, o, k, out, 0))
     return out;

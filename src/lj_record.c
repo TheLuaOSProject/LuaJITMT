@@ -194,7 +194,7 @@ static int rec_check_cellsrc_slot(jit_State *J, GCproto *pt, BCReg slotno)
   pc = proto_bc(pt);
   end = pc + pt->sizebc;
   for (; pc < end; pc++) {
-    BCIns ins = *pc;
+    BCIns ins = bc_load_acq(pc);
     BCOp op = bc_op(ins);
     if ((op == BC_CGET && bc_d(ins) == slotno) ||
 	(op == BC_CSET && bc_a(ins) == slotno))
@@ -512,7 +512,7 @@ static TRef find_kinit(jit_State *J, const BCIns *endpc, BCReg slot, IRType t)
   */
   const BCIns *pc, *startpc = proto_bc(J->pt);
   for (pc = endpc-1; pc > startpc; pc--) {
-    BCIns ins = *pc;
+    BCIns ins = bc_load_acq(pc);
     BCOp op = bc_op(ins);
     /* First try to find the last instruction that stores to this slot. */
     if (bcmode_a(op) == BCMbase && bc_a(ins) <= slot) {
@@ -521,12 +521,14 @@ static TRef find_kinit(jit_State *J, const BCIns *endpc, BCReg slot, IRType t)
       if (op == BC_KSHORT || op == BC_KNUM) {  /* Found const. initializer. */
 	/* Now try to verify there's no forward jump across it. */
 	const BCIns *kpc = pc;
-	for (; pc > startpc; pc--)
-	  if (bc_op(*pc) == BC_JMP) {
-	    const BCIns *target = pc+bc_j(*pc)+1;
+	for (; pc > startpc; pc--) {
+	  BCIns branch = bc_load_acq(pc);
+	  if (bc_op(branch) == BC_JMP) {
+	    const BCIns *target = pc+bc_j(branch)+1;
 	    if (target > kpc && target <= endpc)
 	      return 0;  /* Conditional assignment. */
 	  }
+	}
 	if (op == BC_KSHORT) {
 	  int32_t k = (int32_t)(int16_t)bc_d(ins);
 	  return t == IRT_INT ? lj_ir_kint(J, k) : lj_ir_knum(J, (lua_Number)k);
@@ -597,7 +599,7 @@ static TRef rec_for_ext_cget(jit_State *J, BCReg slotno, TRef slotref)
   const BCIns *pc = J->pc;
   const BCIns *start = proto_bc(J->pt);
   for (; pc > start; pc--) {
-    BCIns ins = pc[-1];
+    BCIns ins = bc_load_acq(pc-1);
     BCOp op = bc_op(ins);
     if (op == BC_FORI || op == BC_JFORI) {
       BCReg ra = bc_a(ins);
@@ -695,7 +697,8 @@ static void rec_for_check(jit_State *J, IRType t, int dir,
 static void rec_for_loop(jit_State *J, const BCIns *fori, ScEvEntry *scev,
 			 int init)
 {
-  BCReg ra = bc_a(*fori);
+  BCIns initins = bc_load_acq(fori);
+  BCReg ra = bc_a(initins);
   cTValue *tv = &J->L->base[ra];
   TRef idx = J->base[ra+FORL_IDX];
   IRType t = idx ? tref_type(idx) :
@@ -705,8 +708,8 @@ static void rec_for_loop(jit_State *J, const BCIns *fori, ScEvEntry *scev,
   TRef stop = fori_arg(J, fori, ra+FORL_STOP, t, mode);
   TRef step = fori_arg(J, fori, ra+FORL_STEP, t, mode);
   int tc, dir = rec_for_direction(&tv[FORL_STEP]);
-  lj_assertJ(bc_op(*fori) == BC_FORI || bc_op(*fori) == BC_JFORI,
-	     "bad bytecode %d instead of FORI/JFORI", bc_op(*fori));
+  lj_assertJ(bc_op(initins) == BC_FORI || bc_op(initins) == BC_JFORI,
+	     "bad bytecode %d instead of FORI/JFORI", bc_op(initins));
   scev->t.irt = t;
   scev->dir = dir;
   scev->stop = tref_ref(stop);
@@ -746,7 +749,8 @@ static void rec_for_loop(jit_State *J, const BCIns *fori, ScEvEntry *scev,
 /* Record FORL/JFORL or FORI/JFORI. */
 static LoopEvent rec_for(jit_State *J, const BCIns *fori, int isforl)
 {
-  BCReg ra = bc_a(*fori);
+  BCIns initins = bc_load_acq(fori);
+  BCReg ra = bc_a(initins);
   TValue *tv = &J->L->base[ra];
   TRef *tr = &J->base[ra];
   IROp op;
@@ -796,7 +800,7 @@ static LoopEvent rec_for(jit_State *J, const BCIns *fori, int isforl)
     J->pc = fori+1;
   } else {
     J->maxslot = ra;
-    J->pc = fori+bc_j(*fori)+1;
+    J->pc = fori+bc_j(initins)+1;
   }
   lj_snap_add(J);
 
@@ -804,7 +808,7 @@ static LoopEvent rec_for(jit_State *J, const BCIns *fori, int isforl)
 
   if (ev == LOOPEV_LEAVE) {
     J->maxslot = ra;
-    J->pc = fori+bc_j(*fori)+1;
+    J->pc = fori+bc_j(initins)+1;
   } else {
     J->maxslot = ra+FORL_EXT+1;
     J->pc = fori+1;
@@ -819,7 +823,7 @@ static LoopEvent rec_iterl(jit_State *J, const BCIns iterins)
   BCReg ra = bc_a(iterins);
   if (!tref_isnil(getslot(J, ra))) {  /* Looping back? */
     J->base[ra-1] = J->base[ra];  /* Copy result of ITERC to control var. */
-    J->maxslot = ra-1+bc_b(J->pc[-1]);
+    J->maxslot = ra-1+bc_b(bc_load_acq(J->pc-1));
     J->pc += bc_j(iterins)+1;
     return LOOPEV_ENTER;
   } else {
@@ -900,7 +904,7 @@ static int rec_proto_has_loop(GCproto *pt)
   pc = proto_bc(pt);
   end = pc + pt->sizebc;
   for (; pc < end; pc++) {
-    BCOp op = bc_op(*pc);
+    BCOp op = bc_op(bc_load_acq(pc));
     if (op == BC_FORL || op == BC_ITERL || op == BC_ITERN || op == BC_LOOP ||
 	op == BC_JFORL || op == BC_JITERL || op == BC_JLOOP)
       return 1;
@@ -930,7 +934,7 @@ static void rec_loop_interp(jit_State *J, const BCIns *pc, LoopEvent ev)
       ** an inner loop even in a root trace. But it's better to be a bit
       ** more conservative here and only do it for very short loops.
       */
-      if (bc_j(*pc) != -1 && !innerloopleft(J, pc))
+      if (bc_j(bc_load_acq(pc)) != -1 && !innerloopleft(J, pc))
 	lj_trace_err(J, LJ_TRERR_LINNER);  /* Root trace hit an inner loop. */
       if ((ev != LOOPEV_ENTERLO &&
 	   J->loopref && J->cur.nins - J->loopref > 24) || --J->loopunroll < 0)
@@ -1007,7 +1011,7 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
     J->base[ra-1] = ix.mobj | TREF_KEYINDEX;  /* Control var has next index. */
     J->base[ra] = ix.key;
     J->base[ra+1] = ix.val;
-    J->pc += bc_j(J->pc[1])+2;
+    J->pc += bc_j(bc_load_acq(J->pc+1))+2;
     return LOOPEV_ENTER;
   } else {
     J->maxslot = ra-3;
@@ -1205,7 +1209,7 @@ static int rec_fnew1num_bc_call_before_pc(jit_State *J)
 {
   const BCIns *pc, *start = proto_bc(J->pt);
   for (pc = start; pc < J->pc; pc++) {
-    BCOp op = bc_op(*pc);
+    BCOp op = bc_op(bc_load_acq(pc));
     if (op >= BC_CALLM && op <= BC_ITERN)
       return 1;
   }
@@ -1684,7 +1688,7 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     J->needsnap = 1;  /* Stop catching on-trace errors. */
   }
   /* Return to lower frame via interpreter for unhandled cases. */
-  if (J->framedepth == 0 && J->pt && bc_isret(bc_op(*J->pc)) &&
+  if (J->framedepth == 0 && J->pt && bc_isret(bc_op(bc_load_acq(J->pc))) &&
        (!frame_islua(frame) ||
 	(J->parent == 0 && J->exitno == 0 &&
 	 !bc_isret(bc_op(J->cur.startins))))) {
@@ -1765,7 +1769,7 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     J->maxslot = cbase-(2<<LJ_FR2);
     if (cont == lj_cont_ra) {
       /* Copy result to destination slot. */
-      BCReg dst = bc_a(*(frame_contpc(frame)-1));
+      BCReg dst = bc_a(bc_load_acq(frame_contpc(frame)-1));
       J->base[dst] = gotresults ? J->base[cbase+rbase] : TREF_NIL;
       if (dst >= J->maxslot) {
 	J->maxslot = dst+1;
@@ -1773,7 +1777,7 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
     } else if (cont == lj_cont_nop) {
       /* Nothing to do here. */
     } else if (cont == lj_cont_cat) {
-      BCReg bslot = bc_b(*(frame_contpc(frame)-1));
+      BCReg bslot = bc_b(bc_load_acq(frame_contpc(frame)-1));
       TRef tr = gotresults ? J->base[cbase+rbase] : TREF_NIL;
       if (bslot != J->maxslot) {  /* Concatenate the remainder. */
 	/* Simulate lower frame and result. */
@@ -1796,7 +1800,7 @@ void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
       if (tr >= 0xffffff00) {
 	lj_err_throw(J->L, -(int32_t)tr);  /* Propagate errors. */
       } else if (tr) {  /* Store final result. */
-	BCReg dst = bc_a(*(frame_contpc(frame)-1));
+	BCReg dst = bc_a(bc_load_acq(frame_contpc(frame)-1));
 	J->base[dst] = tr;
 	if (dst >= J->maxslot) {
 	  J->maxslot = dst+1;
@@ -2281,7 +2285,7 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
     nhbits = tb_hmask > 0 ? lj_fls((uint32_t)tb_hmask)+1 : 0;
     ir = IR(tref_ref(ix->tab));
     if (ir->o == IR_TNEW) {
-      uint32_t ah = bc_d(*pc);
+      uint32_t ah = bc_d(bc_load_acq(pc));
       uint32_t asize = ah & 0x7ff, hbits = ah >> 11;
       uint32_t tb_asize =
 	(uint32_t)lj_tab_array_snapshot_acq(tb, &array);
@@ -2302,7 +2306,7 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
       lj_assertJ(rbcpt != NULL, "missing table-bump prototype");
       if (LJ_UNLIKELY(rbcpt == NULL))
 	return;
-      tpl = gco2tab(proto_kgc(rbcpt, ~(ptrdiff_t)bc_d(*pc)));
+      tpl = gco2tab(proto_kgc(rbcpt, ~(ptrdiff_t)bc_d(bc_load_acq(pc))));
       uint32_t tb_asize =
 	(uint32_t)lj_tab_array_snapshot_acq(tb, &array);
       uint32_t tpl_asize =
@@ -3508,11 +3512,12 @@ static IRType rec_upvalue_rooted_sample(jit_State *J, uint32_t uv)
 static TRef rec_upvalue_rooted(jit_State *J, uint32_t uv, TRef val)
 {
   TRef fn, root, index, status;
+  BCIns curins = bc_load_acq(J->pc);
   IRType type;
 #if LJ_TARGET_ARM64
   if (J->parent || J->framedepth > 2 || J->retdepth ||
       (J->framedepth == 0 && J->baseslot != 1+LJ_FR2) ||
-      (J->framedepth != 0 && (val || bc_op(*J->pc) != BC_UGET)))
+      (J->framedepth != 0 && (val || bc_op(curins) != BC_UGET)))
     lj_trace_err_info(J, LJ_TRERR_NYIBC);
 #else
   if (J->retdepth || (val && J->parent) ||
@@ -3527,11 +3532,11 @@ static TRef rec_upvalue_rooted(jit_State *J, uint32_t uv, TRef val)
     lj_trace_err_info(J, LJ_TRERR_NYIBC);
   fn = getcurrf(J);
   type = rec_upvalue_rooted_sample(J, uv);
-  if (val && bc_op(*J->pc) == BC_USETN) {
+  if (val && bc_op(curins) == BC_USETN) {
     TValue literal;
     /* Preserve the proto's exact numeric TValue. Operand decoding may have
     ** canonicalized an integral double to IR_KINT. */
-    lj_tv_load_acq(&literal, proto_knumtv(J->pt, bc_d(*J->pc)));
+    lj_tv_load_acq(&literal, proto_knumtv(J->pt, bc_d(curins)));
     val = tvisint(&literal) ? lj_ir_kint(J, intV(&literal)) :
                              lj_ir_knum_u64(J, tv_rawload(&literal));
   }
@@ -3796,7 +3801,7 @@ static int rec_celluv_will_promote(jit_State *J, BCReg slotno)
   const BCIns *end = proto_bc(J->pt) + J->pt->sizebc;
   BCReg cnewslot = ~(BCReg)0;
   for (; pc < end; pc++) {
-    BCIns ins = *pc;
+    BCIns ins = bc_load_acq(pc);
     BCOp op = bc_op(ins);
     if (op == BC_CNEW) {
       cnewslot = bc_a(ins);
@@ -3846,7 +3851,7 @@ static int rec_celluv_slot_defined_before(jit_State *J, const BCIns *limit,
 {
   const BCIns *pc = J->pc;
   for (; pc < limit; pc++) {
-    BCIns ins = *pc;
+    BCIns ins = bc_load_acq(pc);
     BCOp op = bc_op(ins);
     if (op == BC_KNIL) {
       if (bc_a(ins) <= slotno && slotno <= bc_d(ins))
@@ -3890,7 +3895,7 @@ static void rec_celluv_promote_pending(jit_State *J)
   const BCIns *end = proto_bc(J->pt) + J->pt->sizebc;
   BCReg cnewslot = ~(BCReg)0;
   for (; pc < end; pc++) {
-    BCIns ins = *pc;
+    BCIns ins = bc_load_acq(pc);
     BCOp op = bc_op(ins);
     if (op == BC_CNEW) {
       cnewslot = bc_a(ins);
@@ -3936,7 +3941,7 @@ static int rec_celluv_prepare_cget_sources(jit_State *J,
   framesize = J->pt->framesize;
   memset(defined, 0, sizeof(defined));
   while (pc < end) {
-    BCIns ins = *pc++;
+    BCIns ins = bc_load_acq(pc++);
     BCOp op = bc_op(ins);
     if (op == BC_CGET) {
       BCReg slot = bc_d(ins);
@@ -4383,7 +4388,7 @@ static void rec_func_jit(jit_State *J, TraceNo lnk)
     rec_func_xpoll(J);
     check_call_unroll(J, lnk);
     /* Temporarily unpatch JFUNC* to continue recording across function. */
-    J->patchins = *J->pc;
+    J->patchins = bc_load_acq(J->pc);
     J->patchpc = (BCIns *)J->pc;
     bc_publish(J->patchpc, startins);
     return;
@@ -4400,7 +4405,7 @@ static void rec_func_jit(jit_State *J, TraceNo lnk)
 /* Detect y = select(x, ...) idiom. */
 static int select_detect(jit_State *J)
 {
-  BCIns ins = J->pc[1];
+  BCIns ins = bc_load_acq(J->pc+1);
   if (bc_op(ins) == BC_CALLM && bc_b(ins) == 2 && bc_c(ins) == 1) {
     cTValue *func = &J->L->base[bc_a(ins)];
     if (tvisfunc(func) && funcV(func)->c.ffid == FF_select) {
@@ -4687,7 +4692,7 @@ static void rec_comp_prep(jit_State *J)
 /* Fixup comparison. */
 static void rec_comp_fixup(jit_State *J, const BCIns *pc, int cond)
 {
-  BCIns jmpins = pc[1];
+  BCIns jmpins = bc_load_acq(pc+1);
   const BCIns *npc = pc + 2 + (cond ? bc_j(jmpins) : 0);
   SnapShot *snap = &J->cur.snap[J->cur.nsnap-1];
   /* Set PC to opposite target to avoid re-recording the comp. in side trace. */
@@ -4727,7 +4732,8 @@ void lj_record_ins(jit_State *J)
     switch (J->postproc) {
     case LJ_POST_FIXCOMP:  /* Fixup comparison. */
       pc = (const BCIns *)(uintptr_t)J2TG(J)->tmptv.u64;
-      rec_comp_fixup(J, pc, (!tvistruecond(&J2TG(J)->tmptv2) ^ (bc_op(*pc)&1)));
+      rec_comp_fixup(J, pc, (!tvistruecond(&J2TG(J)->tmptv2) ^
+                             (bc_op(bc_load_acq(pc))&1)));
       /* fallthrough */
     case LJ_POST_FIXGUARD:  /* Fixup and emit pending guard. */
     case LJ_POST_FIXGUARDSNAP:  /* Fixup and emit pending guard and snapshot. */
@@ -4761,7 +4767,7 @@ void lj_record_ins(jit_State *J)
       }
       break;
     case LJ_POST_FFRETRY:  /* Suppress recording of retried fast function. */
-      if (bc_op(*J->pc) >= BC__MAX)
+      if (bc_op(bc_load_acq(J->pc)) >= BC__MAX)
 	return;
       break;
     default: lj_assertJ(0, "bad post-processing mode"); break;
@@ -4772,7 +4778,7 @@ void lj_record_ins(jit_State *J)
   /* Need snapshot before recording next bytecode (e.g. after a store). */
   if (J->needsnap) {
     J->needsnap = 0;
-    if (J->pt && !bc_isfunc_or_ff(bc_op(*J->pc))) lj_snap_purge(J);
+    if (J->pt && !bc_isfunc_or_ff(bc_op(bc_load_acq(J->pc)))) lj_snap_purge(J);
     lj_snap_add(J);
     J->mergesnap = 1;
   }
@@ -4814,7 +4820,7 @@ void lj_record_ins(jit_State *J)
     ins = J->cur.startins;
     J->root_startins_pending = 0;
   } else {
-    ins = (BCIns)la_load32_acq((const uint32_t *)pc);
+    ins = bc_load_acq(pc);
   }
   op = bc_op(ins);
   ra = bc_a(ins);
@@ -4927,8 +4933,10 @@ void lj_record_ins(jit_State *J)
       rc = 0;  /* Don't store if condition is not true. */
     /* fallthrough */
   case BC_IST: case BC_ISF:  /* Type specialization suffices. */
-    if (bc_a(pc[1]) < J->maxslot)
-      J->maxslot = bc_a(pc[1]);  /* Shrink used slots. */
+    {
+      BCReg top = bc_a(bc_load_acq(pc+1));
+      if (top < J->maxslot) J->maxslot = top;  /* Shrink used slots. */
+    }
     break;
 
   case BC_ISTYPE: case BC_ISNUM:
@@ -5180,10 +5188,11 @@ void lj_record_ins(jit_State *J)
       J->loopref = J->cur.nins;
     break;
   case BC_JFORI:
-    lj_assertJ(bc_op(pc[(ptrdiff_t)rc-BCBIAS_J]) == BC_JFORL,
-	       "JFORI does not point to JFORL");
     if (rec_for(J, pc, 0) != LOOPEV_LEAVE) {  /* Link to existing loop. */
-      TraceNo lnk = bc_d(pc[(ptrdiff_t)rc-BCBIAS_J]);
+      BCIns back = bc_load_acq(pc+((ptrdiff_t)rc-BCBIAS_J));
+      TraceNo lnk = bc_d(back);
+      if (bc_op(back) != BC_JFORL)
+	lj_trace_err(J, LJ_TRERR_RETRY);
       (void)rec_traceref_live(J, lnk);
       lj_record_stop(J, LJ_TRLINK_ROOT, lnk);
     }
@@ -5484,8 +5493,9 @@ void lj_record_setup(jit_State *J, BCIns root_iterl)
     /* Check whether we could at least potentially form an extra loop. */
     if (J->exitno == 0 && snap_nent_acq(&snap[0]) == 0) {
       /* We can narrow a FORL for some side traces, too. */
-      if (J->pc > proto_bc(J->pt) && bc_op(J->pc[-1]) == BC_JFORI &&
-	  bc_d(J->pc[bc_j(J->pc[-1])-1]) == root) {
+      BCIns init = J->pc > proto_bc(J->pt) ? bc_load_acq(J->pc-1) : 0;
+      if (bc_op(init) == BC_JFORI &&
+	  bc_d(bc_load_acq(J->pc-1+bc_j(init))) == root) {
 	lj_snap_add(J);
 	rec_for_loop(J, J->pc-1, &J->scev, 1);
 	goto sidecheck;
@@ -5512,8 +5522,9 @@ void lj_record_setup(jit_State *J, BCIns root_iterl)
 	 snap_count_acq(&snap[J->exitno]) >=
 	 (uint32_t)J->record_param[JIT_P_hotexit] +
 	 (uint32_t)J->record_param[JIT_P_tryside])) {
-      if (bc_op(*J->pc) == BC_JLOOP) {
-	GCtrace *T = rec_traceref_live(J, bc_d(*J->pc));
+      BCIns next = bc_load_acq(J->pc);
+      if (bc_op(next) == BC_JLOOP) {
+	GCtrace *T = rec_traceref_live(J, bc_d(next));
 	BCIns startins = trace_startins_acq(T);
 	if (bc_op(startins) == BC_ITERN)
 	  rec_itern(J, bc_a(startins), bc_b(startins));

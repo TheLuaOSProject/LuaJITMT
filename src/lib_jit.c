@@ -608,7 +608,7 @@ LJLIB_CF(jit_util_funcbc)
   GCproto *pt = lj_lib_checkLproto(L, 1, 0);
   BCPos pc = (BCPos)lj_lib_checkint(L, 2);
   if (pc < pt->sizebc) {
-    BCIns ins = proto_bc(pt)[pc];
+    BCIns ins = bc_load_acq(proto_bc(pt)+pc);
     BCOp op = bc_op(ins);
     lj_assertL(op < BC__MAX, "bad bytecode op %d", op);
     setintV(L->top, ins);

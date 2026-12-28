@@ -2822,9 +2822,10 @@ static void asm_tail_link(ASMState *as)
   if (as->T->link == 0) {
     /* Setup fixed registers for exit to interpreter. */
     const BCIns *pc = snap_pc(&as->T->snapmap[snap->mapofs + snap->nent]);
+    BCIns ins = bc_load_acq(pc);
     int32_t mres;
-    if (bc_op(*pc) == BC_JLOOP) {  /* NYI: find a better way to do this. */
-      TraceNo targetno = bc_d(*pc);
+    if (bc_op(ins) == BC_JLOOP) {  /* NYI: find a better way to do this. */
+      TraceNo targetno = bc_d(ins);
       global_State *g = J2G(as->J);
       GCtrace *target;
       /* The target-return shortcut is optional. Keep the snapshot PC when a
@@ -2832,9 +2833,11 @@ static void asm_tail_link(ASMState *as)
       if (lj_gc2_smr_read_try(g)) {
 	target = traceref_safe(as->J, targetno);
 	if (trace_runnable_acq(target, targetno)) {
-	  BCIns *retpc = &target->startins;
-	  if (bc_isret(bc_op(*retpc)))
-	    pc = retpc;
+	  BCIns ret = trace_startins_acq(target);
+	  if (bc_isret(bc_op(ret))) {
+	    pc = &target->startins;
+	    ins = ret;
+	  }
 	}
 	lj_gc2_smr_read_leave(g);
       }
@@ -2846,12 +2849,12 @@ static void asm_tail_link(ASMState *as)
     ra_allockreg(as, i32ptr(pc), RID_LPC);
 #endif
     mres = (int32_t)(snap->nslots - baseslot - LJ_FR2);
-    switch (bc_op(*pc)) {
+    switch (bc_op(ins)) {
     case BC_CALLM: case BC_CALLMT:
-      mres -= (int32_t)(1 + LJ_FR2 + bc_a(*pc) + bc_c(*pc)); break;
-    case BC_RETM: mres -= (int32_t)(bc_a(*pc) + bc_d(*pc)); break;
-    case BC_TSETM: mres -= (int32_t)bc_a(*pc); break;
-    default: if (!bc_isfunc_or_ff(bc_op(*pc))) mres = 0; break;
+      mres -= (int32_t)(1 + LJ_FR2 + bc_a(ins) + bc_c(ins)); break;
+    case BC_RETM: mres -= (int32_t)(bc_a(ins) + bc_d(ins)); break;
+    case BC_TSETM: mres -= (int32_t)bc_a(ins); break;
+    default: if (!bc_isfunc_or_ff(bc_op(ins))) mres = 0; break;
     }
     ra_allockreg(as, mres, RID_RET);  /* Return MULTRES or 0. */
     checkmclim(as);

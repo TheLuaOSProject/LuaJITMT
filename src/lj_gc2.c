@@ -8483,11 +8483,11 @@ static BCReg gc2_live_local_topslot(GCproto *pt, const BCIns *ip)
 static BCReg gc2_cur_topslot(GCproto *pt, const BCIns *pc, uint32_t nres,
 			      int *precisep)
 {
-  BCIns ins = pc[-1];
+  BCIns ins = bc_load_acq(pc-1);
   if (precisep)
     *precisep = 0;
   if (bc_op(ins) == BC_UCLO)
-    ins = pc[bc_j(ins)];
+    ins = bc_load_acq(pc+bc_j(ins));
   switch (bc_op(ins)) {
   case BC_CALLM: case BC_CALLMT:
     /*
@@ -8626,7 +8626,7 @@ static int gc2_frame_prev_safe(global_State *g, TValue *bot, TValue *max,
     ** lease deliberately does not change MARK: caller-function traversal owns
     ** the semantic proto edge, while owner authority keeps the frame word
     ** stable through this body read. */
-    slots = 1 + LJ_FR2 + bc_a(pc[-1]);
+    slots = 1 + LJ_FR2 + bc_a(bc_load_acq(pc-1));
     if (slots > frame - (bot + LJ_FR2))
       goto fail;
     prev = frame - slots;
@@ -8974,6 +8974,7 @@ void lj_gc2_clear_unused_call_slots(lua_State *L)
 {
   TValue *bot, *top, *frame, *caller;
   const BCIns *pc;
+  BCIns call;
   GCproto *pt;
   if (!gc2_can_clear_stack_tail(L))
     return;
@@ -8983,8 +8984,8 @@ void lj_gc2_clear_unused_call_slots(lua_State *L)
       isluafunc(frame_func(frame)))
     return;
   pc = frame_pc(frame);
-  if ((bc_op(pc[-1]) != BC_CALL && bc_op(pc[-1]) != BC_ITERC) ||
-      bc_c(pc[-1]) == 0)
+  call = bc_load_acq(pc-1);
+  if ((bc_op(call) != BC_CALL && bc_op(call) != BC_ITERC) || !bc_c(call))
     return;
   caller = frame_prevl(frame);
   if (caller <= bot || !tvisfunc(caller-1) || !isluafunc(frame_func(caller)))

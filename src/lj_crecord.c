@@ -2718,7 +2718,7 @@ static uint32_t crec_callxs_site(jit_State *J)
       pcaddr - bcbase >= bcbytes ||
       (pcaddr - bcbase) % sizeof(BCIns) != 0)
     lj_trace_err(J, LJ_TRERR_NYICALL);
-  callins = returnpc[-1];
+  callins = bc_load_acq(returnpc-1);
   if (!(bc_op(callins) == BC_CALL || bc_op(callins) == BC_CALLM ||
 	bc_op(callins) == BC_ITERC))
     lj_trace_err(J, LJ_TRERR_NYICALL);
@@ -2798,7 +2798,7 @@ static int crec_call(jit_State *J, RecordFFData *rd, GCcdata *cd)
     if (J->framedepth <= 0 || !frame_islua(J->L->base-1)) {
       lj_trace_err(J, LJ_TRERR_NYICALL);
     } else {
-      BCOp callop = bc_op(frame_pc(J->L->base-1)[-1]);
+      BCOp callop = bc_op(bc_load_acq(frame_pc(J->L->base-1)-1));
       if (!(callop == BC_CALL || callop == BC_CALLM || callop == BC_ITERC))
 	lj_trace_err(J, LJ_TRERR_NYICALL);
     }
@@ -3335,7 +3335,7 @@ void LJ_FASTCALL recff_cdata_arith(jit_State *J, RecordFFData *rd)
     if (J->postproc == LJ_POST_FIXGUARD && frame_iscont(J->L->base-1) &&
 	!irt_isguard(J->guardemit)) {
       const BCIns *pc = frame_contpc(J->L->base-1) - 1;
-      if (bc_op(*pc) <= BC_ISNEP) {
+      if (bc_op(bc_load_acq(pc)) <= BC_ISNEP) {
 	J2TG(J)->tmptv.u64 = (uint64_t)(uintptr_t)pc;
 	J->postproc = LJ_POST_FIXCOMP;
       }

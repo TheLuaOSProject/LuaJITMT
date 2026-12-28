@@ -121,7 +121,7 @@ static int snapshot_cellref_pt(jit_State *J, GCproto *pt, BCReg slot)
   pc = proto_bc(pt);
   end = pc + pt->sizebc;
   for (; pc < end; pc++) {
-    BCIns ins = *pc;
+    BCIns ins = bc_load_acq(pc);
     BCOp op = bc_op(ins);
     if ((op == BC_CGET && bc_d(ins) == slot) ||
 	(op == BC_CSET && bc_a(ins) == slot))
@@ -347,7 +347,7 @@ static BCReg snap_usedef(jit_State *J, uint8_t *udf,
   lj_assertJ(pc >= proto_bc(J->pt) && pc < proto_bc(J->pt) + J->pt->sizebc,
 	     "snapshot PC out of range");
   for (;;) {
-    BCIns ins = *pc++;
+    BCIns ins = bc_load_acq(pc++);
     BCOp op = bc_op(ins);
     switch (bcmode_b(op)) {
     case BCMvar: USE_SLOT(bc_b(ins)); break;
@@ -364,7 +364,7 @@ static BCReg snap_usedef(jit_State *J, uint8_t *udf,
     handle_jump: {
       BCReg minslot = bc_a(ins);
       if (op >= BC_FORI && op <= BC_JFORL) minslot += FORL_EXT;
-      else if (op >= BC_ITERL && op <= BC_JITERL) minslot += bc_b(pc[-2])-1;
+      else if (op >= BC_ITERL && op <= BC_JITERL) minslot += bc_b(bc_load_acq(pc-2))-1;
       else if (op == BC_UCLO) {
 	ptrdiff_t delta = bc_j(ins);
 	if (delta < 0) return maxslot;  /* Prevent loop. */
@@ -516,7 +516,7 @@ static void snap_usecellsrc(jit_State *J, GCproto *pt, uint8_t *udf,
   pc = proto_bc(pt);
   end = pc + pt->sizebc;
   for (; pc < end; pc++) {
-    BCIns ins = *pc;
+    BCIns ins = bc_load_acq(pc);
     BCOp op = bc_op(ins);
     if (op == BC_CGET || op == BC_CSET) {
       BCReg slot = op == BC_CGET ? bc_d(ins) : bc_a(ins);
@@ -538,7 +538,7 @@ void lj_snap_purge(jit_State *J)
 {
   uint8_t udf[SNAP_USEDEF_SLOTS];
   BCReg s, maxslot = J->maxslot;
-  if (bc_op(*J->pc) == BC_FUNCV && maxslot > J->pt->numparams)
+  if (bc_op(bc_load_acq(J->pc)) == BC_FUNCV && maxslot > J->pt->numparams)
     maxslot = J->pt->numparams;
   s = snap_usedef(J, udf, J->pc, maxslot);
   if (s < maxslot) {
@@ -1223,11 +1223,12 @@ static const BCIns *snap_restore(jit_State *J, void *exptr, lua_State *L,
   TValue *frame;
   BloomFilter rfilt = snap_renamefilter(T, snapno);
   const BCIns *pc = snap_pc_acq(&map[nent]);
+  BCOp op = bc_op(bc_load_acq(pc));
 
   /* Set interpreter PC to the next PC to get correct error messages.
   ** But not for returns or tail calls, since pc+1 may be out-of-range.
   */
-  setcframe_pc(L->cframe, bc_isret_or_tail(bc_op(*pc)) ? pc : pc+1);
+  setcframe_pc(L->cframe, bc_isret_or_tail(op) ? pc : pc+1);
   setcframe_pc(cframe_raw(cframe_prev(L->cframe)), pc);
 
   /* Make sure the stack is big enough for the slots from the snapshot. */
@@ -1273,9 +1274,9 @@ static const BCIns *snap_restore(jit_State *J, void *exptr, lua_State *L,
   lj_assertJ(map + nent == flinks, "inconsistent frames in snapshot");
 
   /* Compute current stack top. */
-  switch (bc_op(*pc)) {
+  switch (op) {
   default:
-    if (!bc_isfunc_or_ff(bc_op(*pc))) {
+    if (!bc_isfunc_or_ff(op)) {
       L->top = curr_topL(L);
       break;
     }

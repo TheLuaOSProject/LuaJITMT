@@ -144,7 +144,7 @@ static BCPos debug_framepc(lua_State *L, GCfunc *fn, cTValue *nextframe)
 #if LJ_HASJIT
   if (pos == NO_BCPOS) return 1;  /* Pretend it's the first bytecode. */
   if (pos > pt->sizebc) {  /* Undo the effects of lj_trace_exit for JLOOP. */
-    if (bc_isret(bc_op(ins[-1]))) {
+    if (bc_isret(bc_op(bc_load_acq(ins-1)))) {
       pos = debug_jit_startpc(G(L)->jitp, pt, ins);
     } else {
       pos = NO_BCPOS;  /* Punt in case of stack overflow for stitched trace. */
@@ -276,7 +276,7 @@ restart:
   lname = debug_varname(pt, proto_bcpos(pt, ip), slot);
   if (lname != NULL) { *name = lname; return "local"; }
   while (--ip > proto_bc(pt)) {
-    BCIns ins = *ip;
+    BCIns ins = bc_load_acq(ip);
     BCOp op = bc_op(ins);
     BCReg ra = bc_a(ins);
     if (bcmode_a(op) == BCMbase) {
@@ -294,7 +294,7 @@ restart:
       case BC_TGETS:
 	*name = strdata(gco2str(proto_kgc_acq(pt, ~(ptrdiff_t)bc_c(ins))));
 	if (ip > proto_bc(pt)) {
-	  BCIns insp = ip[-1];
+	  BCIns insp = bc_load_acq(ip-1);
 	  if (bc_op(insp) == BC_MOV && bc_a(insp) == ra+1+LJ_FR2 &&
 	      bc_d(insp) == bc_b(ins))
 	    return "method";
@@ -327,10 +327,11 @@ const char *lj_debug_funcname(lua_State *L, cTValue *frame, const char **name)
   if (pc != NO_BCPOS) {
     GCproto *pt = funcproto(fn);
     const BCIns *ip = &proto_bc(pt)[check_exp(pc < pt->sizebc, pc)];
-    MMS mm = bcmode_mm(bc_op(*ip));
+    BCIns ins = bc_load_acq(ip);
+    MMS mm = bcmode_mm(bc_op(ins));
     if (mm == MM_call) {
-      BCReg slot = bc_a(*ip);
-      if (bc_op(*ip) == BC_ITERC) slot -= 3;
+      BCReg slot = bc_a(ins);
+      if (bc_op(ins) == BC_ITERC) slot -= 3;
       return lj_debug_slotname(pt, ip, slot, name);
     } else if (mm != MM__MAX) {
       *name = strdata(mmname_str(G(L), mm));
