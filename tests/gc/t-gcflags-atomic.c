@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,6 +25,22 @@ typedef struct FlagArg {
   unsigned index;
 } FlagArg;
 
+/* This test needs nine threads to rendezvous twice per round. Give a
+** descheduled writer a turn on hosts with fewer than nine available CPUs. */
+static void wait_for_counter(uint32_t *counter, uint32_t target)
+{
+  unsigned spins = 0;
+  while (la_load32_acq(counter) < target) {
+    if (++spins == 64) {
+      sched_yield();
+      spins = 0;
+    } else {
+      la_cpu_pause();
+    }
+  }
+  assert(la_load32_acq(counter) == target);
+}
+
 static void *flag_writer(void *ud)
 {
   FlagArg *arg = (FlagArg *)ud;
@@ -33,8 +50,7 @@ static void *flag_writer(void *ud)
 
   (void)la_add32_acqrel(&stress->ready, 1);
   for (round = 1; round <= FLAG_ROUNDS; round++) {
-    while (la_load32_acq(&stress->start) < round)
-      la_cpu_pause();
+    wait_for_counter(&stress->start, round);
     switch (round & 3u) {
     case 0:
       lj_obj_addgcflags(&stress->object, bit);
@@ -68,18 +84,14 @@ int main(void)
     arg[i].index = i;
     assert(pthread_create(&thread[i], NULL, flag_writer, &arg[i]) == 0);
   }
-  while (la_load32_acq(&stress.ready) != FLAG_THREADS)
-    la_cpu_pause();
+  wait_for_counter(&stress.ready, FLAG_THREADS);
 
   for (round = 1; round <= FLAG_ROUNDS; round++) {
     uint8_t initial = (round & 3u) == 1u ? UINT8_MAX : 0;
     uint8_t expected = (round & 3u) == 1u ? 0 : UINT8_MAX;
-    while (la_load32_acq(&stress.done) != (round - 1u) * FLAG_THREADS)
-      la_cpu_pause();
     lj_obj_setgcflags(&stress.object, initial);
     la_store32_rel(&stress.start, round);
-    while (la_load32_acq(&stress.done) != round * FLAG_THREADS)
-      la_cpu_pause();
+    wait_for_counter(&stress.done, round * FLAG_THREADS);
     assert(lj_obj_gcflags(&stress.object) == expected);
   }
 
