@@ -328,6 +328,7 @@ struct TGState {
   uint64_t str_vm_root_epoch;  /* Root scan at a certified Lua frame. */
   GCstr *str_source_pin;  /* Revalidated shared C API source. */
   StrTabHdr *strtab_active_hdr;
+  StrTabHdr *strtab_forward_hdr;  /* Overlapping pin during a directory move. */
   uint32_t strtab_active_depth;
   uint64_t strtab_active_epoch;  /* GC2 epoch of outermost table read pin. */
   StrCanonRec **strq_active_bucket;  /* Retains one quarantine record chain. */
@@ -589,6 +590,17 @@ static LJ_AINLINE void lj_tg_strtab_active_hdr_rel(TGState *tg,
 						   StrTabHdr *hdr)
 {
   la_storeptr_rel((void **)&tg->strtab_active_hdr, hdr);
+}
+
+static LJ_AINLINE StrTabHdr *lj_tg_strtab_forward_hdr_acq(const TGState *tg)
+{
+  return (StrTabHdr *)la_loadptr_acq((void *const *)&tg->strtab_forward_hdr);
+}
+
+static LJ_AINLINE void lj_tg_strtab_forward_hdr_rel(TGState *tg,
+						   StrTabHdr *hdr)
+{
+  la_storeptr_rel((void **)&tg->strtab_forward_hdr, hdr);
 }
 
 static LJ_AINLINE uint32_t lj_tg_strtab_active_depth_acq(const TGState *tg)

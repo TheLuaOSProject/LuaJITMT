@@ -378,6 +378,8 @@ static void strtab_active_enter(TGState *tg, StrTabHdr *hdr)
 static void strtab_active_leave(TGState *tg, StrTabHdr *hdr)
 {
   uint32_t depth = lj_tg_strtab_active_depth_acq(tg);
+  lj_assertX(lj_tg_strtab_forward_hdr_acq(tg) == NULL,
+	     "forward string table pin survived active leave");
   lj_assertX(depth != 0, "bad string table active depth");
   lj_assertX(lj_tg_strtab_active_hdr_acq(tg) == hdr,
 	     "string table active header mismatch");
@@ -390,25 +392,35 @@ static void strtab_active_leave(TGState *tg, StrTabHdr *hdr)
 typedef struct StrTabReaders {
   StrTabHdr *hdr;
   uint64_t epoch;
+  TGState *skip;
 } StrTabReaders;
 
 static int strtab_reader_visit(global_State *g, TGState *tg, void *ud)
 {
   const StrTabReaders *view = (const StrTabReaders *)ud;
-  return tg && tg->gl == g && lj_tg_strtab_active_depth_acq(tg) != 0 &&
-    lj_tg_strtab_active_hdr_acq(tg) == view->hdr &&
+  /* Sample forward before active. The transfer installs active before
+  ** clearing forward, so an overlapping scan can observe either pin. */
+  return tg && tg != view->skip && tg->gl == g &&
+    (lj_tg_strtab_forward_hdr_acq(tg) == view->hdr ||
+     (lj_tg_strtab_active_depth_acq(tg) != 0 &&
+      lj_tg_strtab_active_hdr_acq(tg) == view->hdr)) &&
     lj_tg_strtab_active_epoch_acq(tg) <= view->epoch;
+}
+
+static int strtab_readers_active(global_State *g, StrTabReaders *view)
+{
+  /* Bootstrap main and the current actor may have published a pin before
+  ** becoming discoverable through the registry. */
+  return strtab_reader_visit(g, g->main_tg, view) ||
+    strtab_reader_visit(g, lj_thr_get_tg(), view) ||
+    lj_tg_visit_live(g, strtab_reader_visit, view) != 0;
 }
 
 static int strtab_active_on_hdr_before(global_State *g, StrTabHdr *hdr,
 					       uint64_t epoch)
 {
-  StrTabReaders view = {hdr, epoch};
-  /* Bootstrap main and the current actor may have published a pin before
-  ** becoming discoverable through the registry. */
-  return strtab_reader_visit(g, g->main_tg, &view) ||
-    strtab_reader_visit(g, lj_thr_get_tg(), &view) ||
-    lj_tg_visit_live(g, strtab_reader_visit, &view) != 0;
+  StrTabReaders view = {hdr, epoch, NULL};
+  return strtab_readers_active(g, &view);
 }
 
 static int strtab_active_on_hdr(global_State *g, StrTabHdr *hdr)
@@ -679,55 +691,60 @@ ready:
 }
 
 static int strtab_finish_ready_copy(global_State *g, StrTabHdr *source,
-                                    StrTabHdr *target)
+                                    StrTabHdr *target, TGState *copy_finished)
 {
+  StrTabReaders view = {source, UINT64_MAX, copy_finished};
   void *expect = source;
   if (la_load32_acq(&target->copy_cursor) != 0)
     return 0;
   /* A new helper which races the pin scan rechecks the ready cursor
   ** after publishing its pin and never enters the old chains. */
   la_fence_seq();
-  if (strtab_active_on_hdr(g, source))
+  if (strtab_readers_active(g, &view))
     return 0;
   if (la_casptr((void **)&g->str.tabh, &expect, target, LA_ACQ_REL, LA_ACQ))
     strtab_retire(g, source);
   return 1;
 }
 
+static void strtab_copy_routes(lua_State *L, StrTabHdr *source,
+                              StrTabHdr *target, MSize until, int all)
+{
+  MSize cursor;
+  if (target->promote_bucket && !all) {
+    strtab_help_expand_bucket(L, source, target, until + 1u);
+  } else {
+    while ((cursor = la_load32_acq(&target->copy_cursor)) > until)
+      strtab_help_expand_bucket(L, source, target, cursor);
+  }
+}
+
 /* Consumes the caller's registry reader while copying under the exact
 ** source pin. A return of zero means caller must drop all cached headers. */
 static int strtab_help_expand(lua_State *L, StrTabHdr *source,
-                              StrTabHdr *target, MSize until, int all)
+                              StrTabHdr *target)
 {
   global_State *g = G(L);
   TGState *tg = L2TG(L);
-  int one = target->promote_bucket && !all;
   int registry = 1;
-  MSize cursor;
-  if (one ? lj_str_link_load_acq(&target->bucket[until]) != LJ_STRHASH_FROZEN :
-            la_load32_acq(&target->copy_cursor) <= until)
+  if (la_load32_acq(&target->copy_cursor) == 0)
     goto finish;
   strtab_active_enter(tg, source);
   la_fence_seq();
   if (lj_str_tabh_acq(g) == source &&
-      la_load32_acq(&target->copy_cursor) > until) {
+      la_load32_acq(&target->copy_cursor) != 0) {
     /* The ready-handoff fence observes this pin or we observe completion.
     ** While the pin prevents handoff the current source roots the target,
     ** and its topology claim excludes any destructive string sweep. */
     lj_gc2_smr_read_leave(g);
-    if (one) {
-      strtab_help_expand_bucket(L, source, target, until + 1u);
-    } else {
-      while ((cursor = la_load32_acq(&target->copy_cursor)) > until)
-        strtab_help_expand_bucket(L, source, target, cursor);
-    }
+    strtab_copy_routes(L, source, target, 0, 1);
     registry = lj_gc2_smr_read_try(g);
   }
   strtab_active_leave(tg, source);
 
 finish:
   if (registry)
-    (void)strtab_finish_ready_copy(g, source, target);
+    (void)strtab_finish_ready_copy(g, source, target, NULL);
   return registry;
 }
 
@@ -743,7 +760,7 @@ void lj_str_expand_terminal(lua_State *L)
     return;
   if (!lj_gc2_smr_read_try(g))
     abort();
-  if (strtab_help_expand(L, source, target, 0, 1))
+  if (strtab_help_expand(L, source, target))
     lj_gc2_smr_read_leave(g);
   if (lj_str_tabh_acq(g) == source)
     abort();
@@ -757,50 +774,65 @@ static StrTabHdr *strtab_enter_completed(lua_State *L, global_State *g,
                                         MSize len, int *selected_alg)
 {
   TGState *tg = L2TG(L);
-  StrTabHdr *source, *target, *result = NULL;
+  StrTabHdr *source, *target, *current;
+  uintptr_t topology;
   int hashalg = -1;
-  if (lj_tg_strtab_active_depth_acq(tg) != 0 || !lj_gc2_smr_read_try(g))
+  if (lj_tg_strtab_active_depth_acq(tg) != 0 ||
+      !(source = lj_str_tabh_acq(g)))
     return NULL;
-  source = lj_str_tabh_acq(g);
-  if (source && strtab_resize_acq(source) == LJ_STRTAB_RESIZE) {
-    uintptr_t topology = lj_str_topology_acq(source);
-    MSize i = sparse & source->mask;
-    target = lj_str_expand_target(topology);
-    if (target) {
-#if LUAJIT_SECURITY_STRHASH
-      if (strtab_copy_dense(source, target, sparse)) {
-        hashalg = 1;
-        i = hash_dense(g->str.seed, sparse, bytes, len) & source->mask;
-      } else {
-        hashalg = 0;
-      }
-#endif
-      if (!strtab_help_expand(L, source, target, i & target->mask, 0))
-        return NULL;
-    } else {
-      target = (StrTabHdr *)la_loadptr_acq((void *const *)&source->expand_to);
-      if (i < la_load32_acq(&source->copy_cursor))
-        target = NULL;
-    }
 
-    if (target) {
-      StrTabHdr *current;
-      strtab_active_enter(tg, target);
-      /* The target can become current during admission. Any following
-      ** destructive owner must observe this pin or be seen on recheck. */
-      la_fence_seq();
-      current = lj_str_tabh_acq(g);
-      if ((current == source || current == target) &&
-          !(strtab_resize_acq(target) & LJ_STRTAB_RESIZE)) {
-        *selected_alg = current == source ? hashalg : -1;
-        result = target;
-      } else {
-        strtab_active_leave(tg, target);
-      }
-    }
+  strtab_active_enter(tg, source);
+  la_fence_seq();
+  if (lj_str_tabh_acq(g) != source)
+    goto leave_source;
+  topology = lj_str_topology_acq(source);
+  if (topology <= LJ_STRTAB_TOPO_SECOND ||
+      (!(topology & LJ_STRTAB_TOPO_EXPAND) &&
+       (topology >> LJ_STRTAB_TOPO_SHIFT) == LJ_STRTAB_SWEEP))
+    return source;
+  target = lj_str_expand_target(topology);
+  if (!target) {
+    target = (StrTabHdr *)la_loadptr_acq((void *const *)&source->expand_to);
+    if (!target || (sparse & source->mask) < la_load32_acq(&source->copy_cursor))
+      goto leave_source;
   }
-  lj_gc2_smr_read_leave(g);
-  return result;
+
+  /* Retain both addresses through routing. The source can hand off in
+  ** parallel, so validate both possible current headers before using the
+  ** target. Retired storage now honors these same exact pins. */
+  lj_tg_strtab_forward_hdr_rel(tg, target);
+  la_fence_seq();
+  current = lj_str_tabh_acq(g);
+  if (current != source && current != target)
+    goto leave_target;
+  if (current == source && (topology & LJ_STRTAB_TOPO_EXPAND)) {
+    MSize i = sparse & source->mask;
+#if LUAJIT_SECURITY_STRHASH
+    hashalg = strtab_copy_dense(source, target, sparse);
+    if (hashalg)
+      i = hash_dense(g->str.seed, sparse, bytes, len) & source->mask;
+#endif
+    i &= target->mask;
+    /* If handoff missed our source publication, completion is already
+    ** visible and there can be no late write into the target chains. */
+    if (la_load32_acq(&target->copy_cursor) > i)
+      strtab_copy_routes(L, source, target, i, 0);
+    /* This actor has stopped touching the chains in the source. Its pin
+    ** still keeps the source header alive through the publication CAS. */
+    (void)strtab_finish_ready_copy(g, source, target, tg);
+  }
+  if (strtab_resize_acq(target) & LJ_STRTAB_RESIZE)
+    goto leave_target;
+  *selected_alg = hashalg;
+  lj_tg_strtab_active_hdr_rel(tg, target);
+  lj_tg_strtab_forward_hdr_rel(tg, NULL);
+  return target;
+
+leave_target:
+  lj_tg_strtab_forward_hdr_rel(tg, NULL);
+leave_source:
+  strtab_active_leave(tg, source);
+  return NULL;
 }
 
 /* A post-intern growth credit belongs to the producing header. Explicit
@@ -886,7 +918,7 @@ restart:
       str_test_canon(L, NULL, NULL, LJ_STR_TEST_CANON_EXPAND_PUBLISHED);
 #endif
       lj_gc2_markmem(g, newhdr);
-      if (strtab_help_expand(L, oldhdr, newhdr, 0, 1))
+      if (strtab_help_expand(L, oldhdr, newhdr))
         lj_gc2_smr_read_leave(g);
       return;
     }
@@ -2550,7 +2582,7 @@ uint32_t lj_str_gc2_sweep_step(global_State *g, uint32_t limit)
         /* SWEEP retains directory storage until the IDLE retire drain.
         ** Publish a ready copy before claiming its topology; a pinned or
         ** unfinished copy naturally defers string sweep for this cycle. */
-        if (!strtab_finish_ready_copy(g, hdr, pending)) {
+        if (!strtab_finish_ready_copy(g, hdr, pending, NULL)) {
           str_reclaim_exclusive_leave(g);
           lj_str_sweep_phase_rel(g, LJ_STR_SWEEP_DONE);
         }
@@ -3081,7 +3113,12 @@ uint32_t lj_str_reclaim_retired(global_State *g, uint64_t completed_epoch)
     }
     StrTabHdr *next = lj_str_retired_next_acq(hdr);
     lj_str_retired_next_rel(hdr, NULL);
-    if (lj_str_retire_epoch_acq(hdr) < completed_epoch) {
+    /* A directory pin may have been published after the handoff's pin scan
+    ** but before current moved. This scan follows publication of the move
+    ** and pairs with the reader's fence before accepting that snapshot. */
+    la_fence_seq();
+    if (lj_str_retire_epoch_acq(hdr) < completed_epoch &&
+        !strtab_active_on_hdr(g, hdr)) {
       lj_mem_free(g, hdr, lj_str_tabbytes(hdr));
       reclaimed++;
     } else {

@@ -612,6 +612,59 @@ static void check_paused_topology(lua_State *L, PausedTopology *p,
   lua_settop(L, top);
 }
 
+#ifdef LJ_GC2_TEST_HELPERS
+typedef struct HeldIdleReclaim {
+  global_State *g;
+  uint32_t started, release;
+} HeldIdleReclaim;
+
+static void *hold_string_registry_closed(void *arg)
+{
+  HeldIdleReclaim *held = (HeldIdleReclaim *)arg;
+  assert(lj_gc2_test_idle_reclaim_enter(held->g));
+  la_store32_rel(&held->started, 1);
+  while (!la_load32_acq(&held->release))
+    (void)lj_thr_retry_yield(NULL);
+  lj_gc2_test_idle_reclaim_leave(held->g);
+  return NULL;
+}
+
+static void check_intern_during_idle_reclaim(lua_State *L, StrTabHdr *source,
+                                            StrTabHdr *target)
+{
+  HeldIdleReclaim held = {G(L), 0, 0};
+  LJThr reclaim;
+  char bytes[64];
+  size_t len;
+  GCstr *s;
+  uint32_t i;
+  for (i = 0;; i++) {
+    len = (size_t)snprintf(bytes, sizeof(bytes), "intern-with-closed-SMR-%08x", i);
+    assert(len < sizeof(bytes));
+    if ((lj_str_test_hash(held.g, bytes, (MSize)len) & source->mask) == 0)
+      break;
+  }
+  assert(lj_str_link_load_acq(&target->bucket[0]) == LJ_STRHASH_FROZEN);
+  assert(lj_thr_create(&reclaim, hold_string_registry_closed, &held) == 0);
+  while (!la_load32_acq(&held.started))
+    test_sleep_without_tg(100000);
+  assert(!lj_gc2_smr_read_try(held.g));
+  /* This miss must help an unfinished route and insert a new identity while
+  ** the resize owner and the GC2 registry reclaimer are both parked. */
+  lua_pushlstring(L, bytes, len);
+  s = strV(L->top - 1);
+  lua_pushlstring(L, bytes, len);
+  assert(strV(L->top - 1) == s);
+  assert(lj_str_tabh_acq(held.g) == source);
+  assert(la_load32_acq(&target->copy_cursor) == 0);
+  assert(lj_tg_strtab_active_depth_acq(L2TG(L)) == 0);
+  assert(lj_tg_strtab_forward_hdr_acq(L2TG(L)) == NULL);
+  lua_pop(L, 2);
+  la_store32_rel(&held.release, 1);
+  assert(lj_thr_join(&reclaim, NULL) == 0);
+}
+#endif
+
 static void exercise_paused_allocation_pressure(void)
 {
   lua_State *L = luaL_newstate();
@@ -651,6 +704,9 @@ static void exercise_paused_allocation_pressure(void)
   assert(lj_str_retired_head_acq(g) == NULL);
   assert(lj_str_tabh_acq(g) == pause.hdr);
   assert(lj_str_expand_to_acq(pause.hdr) == target);
+#ifdef LJ_GC2_TEST_HELPERS
+  check_intern_during_idle_reclaim(L, pause.hdr, target);
+#endif
 
   lj_str_flush_num_credit(g, L2TG(L));
   before = lj_str_num_acq(g);

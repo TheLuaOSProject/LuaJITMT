@@ -35,7 +35,8 @@ and the reasons for retaining them.
 | TabNodeHdr.flags | free-slot count and generation flags | acquire loads and exact acq_rel CAS. Shared insertion debits one free-slot credit before publishing a key. Retirement forbids new debits, and a rebuild counts the successor's own empty slots. |
 | Node.key | write-once within a shared generation | publish the canonical key with a nil-to-key acq_rel CAS; readers acquire it and validate the generation. A nil value leaves the key semantically absent. |
 | Node.next | chain link | CAS rel insert; load acq walk |
-| strtab bucket head | chain link | CAS rel insert; load acq walk; bit0 = Harris mark, bit1 = secondary hash |
+| strtab bucket head | chain link | CAS rel insert; load acq walk; bit0 = Harris mark, bit1 = secondary hash, bit2 = frozen |
+| TG.strtab_active_hdr / TG.strtab_forward_hdr | exact source and destination directory pins | publish rel, fence seq, then validate the current directory; transfer writes active before clearing forward, and predicates load forward before active; retirement fences after the directory move and checks both pins |
 | g->str.mask | compatibility mirror | bootstrap store rlx; resize publish rel; diagnostic readers acq |
 | g->str.num | conservative string count | range fetch_add rlx; free/credit flush fetch_sub acq_rel; readers acq |
 | g->str.id | string ID range allocator | range fetch_add rlx; gaps are allowed |
