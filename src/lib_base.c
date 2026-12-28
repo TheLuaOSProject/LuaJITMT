@@ -245,8 +245,10 @@ LJLIB_CF(rawlen)		LJLIB_REC(.)
   int32_t len;
   if (L->top > o && tvisstr(o))
     len = (int32_t)strV(o)->len;
-  else
-    len = (int32_t)lj_tab_len(lj_lib_checktab(L, 1));
+  else {
+    lj_lib_checktab(L, 1);
+    len = (int32_t)lj_tab_len_lib(L);
+  }
   setintV(L->top-1, len);
   return 1;
 }
@@ -263,7 +265,7 @@ LJLIB_CF(unpack)
   (void)lj_lib_checktab(L, 1);
   i = lj_lib_optint(L, 2, 1);
   e = (L->base+3-1 < L->top && !tvisnil(L->base+3-1)) ?
-      lj_lib_checkint(L, 3) : (int32_t)lj_tab_len(tabV(L->base));
+      lj_lib_checkint(L, 3) : (int32_t)lj_tab_len_lib(L);
   if (i > e) return 0;
   nu = (uint32_t)e - (uint32_t)i;
   n = (int32_t)(nu+1);

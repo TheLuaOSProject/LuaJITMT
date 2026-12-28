@@ -912,6 +912,8 @@ LJ_FUNCA int lj_tab_next_pair_rooted(lua_State *L, cTValue *tabroot,
 LJ_FUNCA int32_t LJ_FASTCALL lj_tab_itern_rooted(lua_State *L,
 						 cTValue *tabroot,
 						 TValue *ctrl);
+LJ_FUNC lua_Number lj_tab_maxn(lua_State *L, GCtab *t);
+LJ_FUNC MSize lj_tab_len_lib(lua_State *L);
 LJ_FUNCA MSize LJ_FASTCALL lj_tab_len(GCtab *t);
 /* One bounded length attempt from an authoritative table TValue root. The
 ** exact actor/TG/state owner, table root, table allocation and paired current

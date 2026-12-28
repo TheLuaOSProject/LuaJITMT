@@ -635,7 +635,7 @@ static void exercise_resize_waits_for_owner(lua_State *L)
   lua_pop(L, 1);
 }
 
-static void exercise_resize_waits_for_retiring_owner(void)
+static void exercise_resize_waits_for_retiring_owner(const char *probe)
 {
   const MSize initial_size = LJ_MAX_COLOSIZE + 16;
   volatile int ready = 0, owner_start = 0, owner_done = 0;
@@ -647,6 +647,7 @@ static void exercise_resize_waits_for_retiring_owner(void)
   TValue *source;
 
   assert(L);
+  luaL_openlibs(L);
   lua_gc(L, LUA_GCSTOP, 0);
   lua_createtable(L, (int)initial_size, 0);
   t = tabV(L->top - 1);
@@ -666,6 +667,7 @@ static void exercise_resize_waits_for_retiring_owner(void)
   peer.start = &peer_start;
   peer.done = &peer_done;
   peer.asize = initial_size * 3u;
+  peer.probe = probe;
   resize_hook_tab = t;
   resize_hook_entered = &copying;
   resize_hook_release = &release;
@@ -679,9 +681,13 @@ static void exercise_resize_waits_for_retiring_owner(void)
   assert(!lj_tab_struct_control_is_desc(lj_tab_struct_control_acq(t)));
 
   lj_tab_test_reset_struct_owner_l_waits();
+  lj_tab_test_reset_wait_l_calls();
   lj_tab_test_set_wait_l_after_yield_hook(assert_resize_wait_unpinned);
   store_flag(&peer_start, 1);
-  assert(wait_for_count(lj_tab_test_struct_owner_l_waits, 1, 1000000));
+  if (probe)
+    assert(wait_for_count(lj_tab_test_wait_l_calls, 1, 1000000));
+  else
+    assert(wait_for_count(lj_tab_test_struct_owner_l_waits, 1, 1000000));
   assert(!load_flag(&peer_done) && !load_flag(&owner_done));
 
   store_flag(&release, 1);
@@ -692,7 +698,8 @@ static void exercise_resize_waits_for_retiring_owner(void)
   resize_hook_tab = NULL;
   resize_hook_entered = NULL;
   resize_hook_release = NULL;
-  assert(lj_tab_asize_acq(t) == peer.asize && lj_tab_array_acq(t) != source);
+  assert(lj_tab_asize_acq(t) == (probe ? owner.asize : peer.asize));
+  assert(lj_tab_array_acq(t) != source);
   lua_rawgeti(L, 1, 1);
   assert(lua_tointeger(L, -1) == 11);
   lua_close(L);
@@ -799,14 +806,14 @@ static int ffi_miscmap_for_resize(lua_State *L)
 }
 #endif
 
-static void exercise_metatable_cutover_owner(lua_State *L, const char *setup,
-					    const char *probe)
+static void exercise_hash_cutover_probe(lua_State *L, uint32_t asize,
+					const char *setup, const char *probe)
 {
   volatile int ready = 0, owner_start = 0, peer_start = 0;
   volatile int owner_done = 0, peer_done = 0, copying = 0, release = 0;
   ResizeCtx owner = { 0 }, peer = { 0 };
   pthread_t owner_thread, peer_thread;
-  GCtab *metatable;
+  GCtab *target;
   Node *oldnode;
 
   lua_settop(L, 0);
@@ -814,12 +821,13 @@ static void exercise_metatable_cutover_owner(lua_State *L, const char *setup,
   assert_lua_ok(L, luaL_loadstring(L, setup));
   assert_lua_ok(L, lua_pcall(L, 0, 2, 0));
   assert(tvistab(L->top - 2) && tvistab(L->top - 1));
-  metatable = tabV(L->top - 2);
-  oldnode = lj_tab_node_acq(metatable);
+  target = tabV(L->top - 2);
+  oldnode = lj_tab_node_acq(target);
   owner.L = new_child_with_table(L, 1);
   owner.ready = &ready;
   owner.start = &owner_start;
   owner.done = &owner_done;
+  owner.asize = asize;
   owner.hbits = 6;
   peer.L = new_child_with_table(L, 2);
   peer.ready = &ready;
@@ -827,7 +835,7 @@ static void exercise_metatable_cutover_owner(lua_State *L, const char *setup,
   peer.done = &peer_done;
   peer.probe = probe;
 
-  resize_hook_tab = metatable;
+  resize_hook_tab = target;
   resize_hook_entered = &copying;
   resize_hook_release = &release;
   lj_tab_test_set_resize_hash_cutover_hook(resize_hold_hook);
@@ -836,13 +844,13 @@ static void exercise_metatable_cutover_owner(lua_State *L, const char *setup,
   assert(wait_for_flag(&ready, 2, 1000000));
   store_flag(&owner_start, 1);
   assert(wait_for_flag(&copying, 1, 1000000));
-  assert(lj_tab_node_acq(metatable) == oldnode && lj_tab_node_is_retiring(oldnode));
-  assert(lj_tab_resize_desc_control_acq(metatable) != NULL);
+  assert(lj_tab_node_acq(target) == oldnode && lj_tab_node_is_retiring(oldnode));
+  assert(lj_tab_resize_desc_control_acq(target) != NULL);
   store_flag(&peer_start, 1);
   assert(wait_for_flag(&peer_done, 1, 1000000));
   assert(!load_flag(&owner_done));
-  assert(lj_tab_node_acq(metatable) != oldnode);
-  assert(lj_tab_resize_desc_control_acq(metatable) == NULL);
+  assert(lj_tab_node_acq(target) != oldnode);
+  assert(lj_tab_resize_desc_control_acq(target) == NULL);
 
   store_flag(&release, 1);
   assert(pthread_join(owner_thread, NULL) == 0 && owner.status == 0);
@@ -1822,6 +1830,11 @@ static void exercise_owner_reserved_key(void)
 
 int main(void)
 {
+  const char *compound_setup =
+    "local t = require('table.new')(0, 8)\n"
+    "t[1], t[2], t[3] = 3, 1, 2\n"
+    "t[-1000], t[1000.25] = true, false\n"
+    "return t, {t = t}";
   const char *lua_metatable_setup =
     "local mt = {__metatable = 'protected', __index = {answer = 73}}\n"
     "return mt, setmetatable({}, mt)";
@@ -1846,18 +1859,36 @@ int main(void)
   exercise_resize_owner(L, 1);
   exercise_hash_cutover_owner(L, 0);
   exercise_hash_cutover_owner(L, 1);
-  exercise_metatable_cutover_owner(L, lua_metatable_setup,
+  exercise_hash_cutover_probe(L, 0, compound_setup,
+    "local t = (...).t; assert(table.maxn(t) == 1000.25)");
+  exercise_hash_cutover_probe(L, 1024,
+    "local t = require('table.new')(0, 8); t[1001] = false; "
+    "return t, {t = t}",
+    "local t = (...).t; assert(table.maxn(t) == 1001)");
+  exercise_hash_cutover_probe(L, 0, compound_setup,
+    "local t = (...).t; assert(table.concat(t, 0) == '30102')");
+  exercise_hash_cutover_probe(L, 0, compound_setup,
+    "local t = (...).t; local a, b, c, d = unpack(t); "
+    "assert(a == 3 and b == 1 and c == 2 and d == nil)");
+  exercise_hash_cutover_probe(L, 0, compound_setup,
+    "local t = (...).t; table.sort(t); "
+    "assert(t[1] == 1 and t[2] == 2 and t[3] == 3)");
+#if LJ_52
+  exercise_hash_cutover_probe(L, 0, compound_setup,
+    "local t = (...).t; assert(rawlen(t) == 3)");
+#endif
+  exercise_hash_cutover_probe(L, 0, lua_metatable_setup,
     "assert(getmetatable(...) == 'protected')");
-  exercise_metatable_cutover_owner(L, lua_metatable_setup,
+  exercise_hash_cutover_probe(L, 0, lua_metatable_setup,
     "local t = ...; assert(t.answer == 73)");
 #if LJ_HASFFI
-  exercise_metatable_cutover_owner(L, ffi_metatable_setup,
+  exercise_hash_cutover_probe(L, 0, ffi_metatable_setup,
     "local t = ...; assert(t.value.answer == 73)");
-  exercise_metatable_cutover_owner(L, ffi_metatable_setup,
+  exercise_hash_cutover_probe(L, 0, ffi_metatable_setup,
     "local t = ...; assert(t.value + 2 == 75)");
   lua_pushcfunction(L, ffi_miscmap_for_resize);
   lua_setglobal(L, "ffi_miscmap_for_resize");
-  exercise_metatable_cutover_owner(L,
+  exercise_hash_cutover_probe(L, 0,
     "local ffi = require('ffi')\n"
     "return ffi_miscmap_for_resize(), {value = ffi.cast('int(*)(int)', nil)}",
     "local t = ...; assert(type(t.value.free) == 'function')");
@@ -1909,7 +1940,14 @@ int main(void)
 
   exercise_first_attach_cutover();
   exercise_owner_reserved_key();
-  exercise_resize_waits_for_retiring_owner();
+  exercise_resize_waits_for_retiring_owner(NULL);
+  exercise_resize_waits_for_retiring_owner("assert(table.maxn(...) == 1)");
+  exercise_resize_waits_for_retiring_owner("assert(table.concat(...) == '11')");
+  exercise_resize_waits_for_retiring_owner("assert(unpack(...) == 11)");
+  exercise_resize_waits_for_retiring_owner("local t = ...; table.sort(t); assert(t[1] == 11)");
+#if LJ_52
+  exercise_resize_waits_for_retiring_owner("assert(rawlen(...) == 1)");
+#endif
   printf("t-tab-struct-owner OK: table structure ownership is per-table\n");
   return 0;
 }

@@ -11029,7 +11029,80 @@ int32_t LJ_FASTCALL lj_tab_vmnext_forward(GCtab *t, uint32_t idx, TValue *out)
   return ok < 0 ? -1 : 0;
 }
 
-/* -- Table length calculation -------------------------------------------- */
+/* -- Numeric table bounds ------------------------------------------------ */
+
+static int tab_maxn_snapshot(GCtab *t, const TabForjitSnapshot *snap,
+			      lua_Number *maxp)
+{
+  MSize i;
+  int forwarded = 0;
+  lua_Number max = 0;
+  if (LJ_UNLIKELY(snap->asize && !snap->array))
+    return 0;
+  for (i = snap->asize; i > 1; i--) {
+    TValue val;
+    lj_tv_load_acq(&val, &snap->array[i-1]);
+    if (tvisforward(&val)) {
+      if (lj_tab_array_is_colocated(t, snap->array))
+	return 0;  /* Private inline freeze can precede the split flag. */
+      forwarded = 1;
+    }
+    if (!tvisnil(&val) && !tvistabinternal(&val)) {
+      max = (lua_Number)(i-1);
+      break;
+    }
+  }
+  if (snap->hmask) {
+    for (i = 0; i <= snap->hmask; i++) {
+      TValue key;
+      lua_Number num;
+      lj_tv_load_acq(&key, &snap->node[i].key);
+      if (!tvisnumber(&key))
+	continue;
+      num = numberVnum(&key);
+      if (num > max) {
+	TValue val;
+	lj_tv_load_acq(&val, &snap->node[i].val);
+	if (tv_rawload_acq(&snap->node[i].key) != tv_rawload(&key))
+	  return 0;
+	forwarded |= tvisforward(&val);
+	if (!tvisnil(&val) && !tvistabinternal(&val))
+	  max = num;
+      }
+    }
+  }
+  /* The owner's release precedes the final root check. A marker on a
+  ** stable vector has the usual absent-value meaning. */
+  if (forwarded && lj_tab_struct_owner_acq(t) != 0)
+    return 0;
+  *maxp = max;
+  return 1;
+}
+
+/* The library argument roots t. The scan only reads TValue tags and copied
+** numbers, so an owner epoch suffices for vector lifetime even when a weak
+** value's body is being retired. If migration is observed, restart the
+** whole scan to include keys that moved between the two parts. */
+lua_Number lj_tab_maxn(lua_State *L, GCtab *t)
+{
+  TGState *tg = L2TG(L);
+  for (;;) {
+    TabForjitSnapshot snap;
+    lua_Number max;
+    int valid;
+    tab_read_enter_owner(tg);
+    valid = tab_forjit_snapshot_acq(t, &snap) &&
+	    tab_maxn_snapshot(t, &snap, &max) &&
+	    tab_forjit_snapshot_current(t, &snap);
+    tab_read_leave_owner(tg);
+    if (valid)
+      return max;
+    /* Help under a fresh admission. Any retry wait can service a safepoint
+    ** once both vector roots have been dropped. */
+    if (!lj_tab_resize_help(L, t))
+      lj_tab_wait_l(L);
+  }
+}
 
 /* During local vector admission even a weak value's payload may retire. A
 ** length probe needs only presence. Bind its exact source before counting it. */
@@ -11446,6 +11519,48 @@ MSize lj_tab_len_rooted(lua_State *L, cTValue *tabroot)
     lj_gc2_lease_release(&table_lease);
     return len;
   }
+}
+
+/* The table is the checked first argument of an executing library frame.
+** Its live body includes the inline vector, and nilnode is immutable. This
+** bounded path needs no separate storage admission, including if another
+** mutator enters while it runs. A split or any real hash uses rooted length. */
+MSize lj_tab_len_lib(lua_State *L)
+{
+  global_State *g = G(L);
+  GCtab *t = tabV(L->base);
+  TValue *array = lj_tab_array_acq(t);
+  MSize asize = lj_tab_asize_acq(t);
+  int8_t colo = lj_tab_colo_acq(t);
+  MSize hi;
+
+  if (lj_tab_node_acq(t) != &g->nilnode ||
+      (array ? (!lj_tab_array_is_colocated(t, array) || colo <= 0 ||
+		asize > (MSize)colo) : asize != 0))
+    goto rooted;
+  hi = asize ? asize - 1u : 0;
+  if (hi) {
+    TValue val;
+    lj_tv_load_acq(&val, &array[hi]);
+    if (tvistabinternal(&val))
+      goto rooted;
+    if (tvisnil(&val)) {
+      MSize lo = 0;
+      while (hi - lo > 1u) {
+	MSize mid = (lo + hi) >> 1;
+	lj_tv_load_acq(&val, &array[mid]);
+	if (tvistabinternal(&val))
+	  goto rooted;
+	if (tvisnil(&val)) hi = mid; else lo = mid;
+      }
+      hi = lo;
+    }
+  }
+  if (LJ_LIKELY(lj_tab_array_acq(t) == array && lj_tab_colo_acq(t) == colo &&
+		lj_tab_asize_acq(t) == asize && lj_tab_node_acq(t) == &g->nilnode))
+    return hi;
+rooted:
+  return lj_tab_len_rooted(L, L->base);
 }
 
 /* Compute table length. Slow path with mixed array/hash lookups. */

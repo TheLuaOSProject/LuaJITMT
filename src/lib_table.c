@@ -57,72 +57,11 @@ LJLIB_LUA(table_getn) /*
   end
 */
 
-static int table_maxn_visible(cTValue *tv)
-{
-  return tv != NULL && !tvisnil(tv) && !tvistabinternal(tv);
-}
-
-static int table_maxn_visible_acq(cTValue *tv)
-{
-  TValue val;
-  if (tv == NULL)
-    return 0;
-  lj_tv_load_acq(&val, tv);
-  return table_maxn_visible(&val);
-}
-
-static int table_maxn_array_visible(GCtab *t, int32_t idx, TValue *slot)
-{
-  TValue val;
-  lj_tv_load_acq(&val, slot);
-  if (!tvisforward(&val))
-    return table_maxn_visible(&val);
-  return table_maxn_visible_acq(lj_tab_getint(t, idx));
-}
-
-static int table_maxn_hash_visible(lua_State *L, GCtab *t, TValue *key,
-				   TValue *slot)
-{
-  TValue val;
-  lj_tv_load_acq(&val, slot);
-  if (!tvisforward(&val))
-    return table_maxn_visible(&val);
-  if (tviskeylock(key))
-    return 0;
-  return table_maxn_visible_acq(lj_tab_get(L, t, key));
-}
-
 LJLIB_CF(table_maxn)
 {
   GCtab *t = lj_lib_checktab(L, 1);
-  TValue *array;
-  MSize asize;
-  Node *node;
-  MSize hmask;
-  lua_Number m = 0;
-  ptrdiff_t i;
-  /* The forwarded-value fallback can yield and service a handshake before the
-  ** outer scan resumes at its raw array/node snapshot. Publish one owner-local
-  ** epoch pin for the complete no-throw scan. */
-  lj_tab_read_enter(L2TG(L));
-  asize = lj_tab_array_snapshot_acq(t, &array);
-  for (i = (ptrdiff_t)asize - 1; i >= 0; i--) {
-    if (table_maxn_array_visible(t, (int32_t)i, &array[i])) {
-      m = (lua_Number)(int32_t)i;
-      break;
-    }
-  }
-  node = lj_tab_node_snapshot_acq(t, &hmask);
-  for (i = (ptrdiff_t)hmask; i >= 0; i--) {
-    TValue key;
-    lj_tv_load_acq(&key, &node[i].key);
-    if (tvisnumber(&key) && table_maxn_hash_visible(L, t, &key, &node[i].val)) {
-      lua_Number n = numberVnum(&key);
-      if (n > m) m = n;
-    }
-  }
-  lj_tab_read_leave(L2TG(L));
-  setnumV(L->top-1, m);
+  lua_Number max = lj_tab_maxn(L, t);
+  setnumV(L->top-1, max);
   return 1;
 }
 
@@ -198,12 +137,16 @@ LJLIB_CF(table_concat)		LJLIB_REC(.)
 {
   GCstr *sep;
   int32_t i, e, badtype = ~LJ_TNIL;
+  int numeric_sep;
   SBuf *sb, *sbx;
   (void)lj_lib_checktab(L, 1);
+  numeric_sep = L->base+1 < L->top && tvisnumber(L->base+1);
   sep = lj_lib_optstr(L, 2);
+  if (numeric_sep)
+    lj_state_stack_pubtv(L, L, L->base+1);
   i = lj_lib_optint(L, 3, 1);
   e = (L->base+3 < L->top && !tvisnil(L->base+3)) ?
-      lj_lib_checkint(L, 4) : (int32_t)lj_tab_len(tabV(L->base));
+      lj_lib_checkint(L, 4) : (int32_t)lj_tab_len_lib(L);
   sb = lj_buf_tmp_(L);
   sbx = lj_buf_puttab_rooted(sb, L->base, sep, i, e, &badtype);
   if (LJ_UNLIKELY(!sbx)) {  /* Error: bad element type. */
@@ -316,8 +259,9 @@ static void auxsort(lua_State *L, int l, int u)
 
 LJLIB_CF(table_sort)
 {
-  GCtab *t = lj_lib_checktab(L, 1);
-  int32_t n = (int32_t)lj_tab_len(t);
+  int32_t n;
+  lj_lib_checktab(L, 1);
+  n = (int32_t)lj_tab_len_lib(L);
   lua_settop(L, 2);
   table_sort_publish(L);
   if (!tvisnil(L->base+1))

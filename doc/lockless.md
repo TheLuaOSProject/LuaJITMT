@@ -103,6 +103,15 @@ their root payload before trying the GC gate. Concurrent stores can reopen
 that gate to pending by CAS. A held weak-write token can still defer GC
 closure while other writers continue.
 
+Default bounds for `table.concat`, `table.sort`, `unpack` and `rawlen` use
+rooted raw length. The checked library frame retains a colocated array, so
+its raw length can be computed directly while the inline size and nil hash
+root still match. Other layouts use the rooted path that can finish a
+published resize. `table.maxn` scans a retained array/hash pair and retries
+after a structural change. Both paths drop their vector retention before an
+L-aware wait on a private copy. Compound library operations read and write
+individual slots in order.
+
 The parser and bytecode loader normalize local captures before the prototype
 can execute. Lua closures share a closed heap cell with the owner frame,
 including while that frame is live during the first secondary admission.

@@ -9,7 +9,7 @@ and the reasons for retaining them.
 |---|---|---|
 | TValue in table array/hash, upvalue cell, registry, gcroot | shared slot | rlx (store: rlx; structural publish: rel) |
 | GCupval.v / closed | live closed-cell identity | constructors set `v` to the embedded TValue and set `closed` before publishing a cell. Parent slots and closures retain the same cell. The embedded TValue remains mutable. |
-| GCtab.array / node | RCU pointer | load acq / store rel or exact acq_rel CAS. Resize and rehash sample both roots and reject retiring vectors under a read epoch. A blocked resize contender drops its pins before waiting. |
+| GCtab.array / node | RCU pointer | load acq / store rel or exact acq_rel CAS. Resize and rehash sample both roots and reject retiring vectors under a read epoch. A blocked resize contender drops its pins before waiting. `table.maxn` also checks both roots and bounds, and releases its read epoch before helping or waiting. |
 | GCtab.arrayhdr / nodehdr (MRefs) | side-vector header | load acq / store rel; flags CAS acq_rel |
 | GCtab.asize / hmask / acap | size/capacity mirrors | load acq / store rel; snapshot against array/node headers where needed |
 | GCtab.freetop | hash free-cursor hint | load acq / store rel on GC64; correctness revalidates nodes or scans |
