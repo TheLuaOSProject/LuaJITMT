@@ -17,7 +17,6 @@
 #include "lj_tg.h"
 #include "lj_trace.h"
 
-#include <errno.h>
 #include <limits.h>
 
 enum {
@@ -73,18 +72,25 @@ void lj_chan_init(LJChan *ch, uint32_t capacity)
   ch->closed = 0;
   ch->enq = 0;
   ch->deq = 0;
-  ch->futex = 0;
-  ch->pad = 0;
+  ch->signal = 0;
   for (i = 0; i < cap; i++) {
     ch->slot[i].seq = chan_free_seq(i);
     setnilV(&ch->slot[i].tv);
   }
 }
 
+static LJ_AINLINE uint32_t chan_event(LJChan *ch)
+{
+  return ch ? (uint32_t)(la_load64_acq(&ch->signal) >> 32) : 0;
+}
+
 static void chan_wake_n(LJChan *ch, int n)
 {
-  la_add32_rlx(&ch->futex, 1);
-  la_futex_wake(&ch->futex, n);
+  /* The increment and waiter sample share one modification order. A waiter
+  ** missed by this sample will see a changed event when it registers. */
+  uint64_t old = la_add64_acqrel(&ch->signal, (uint64_t)1 << 32);
+  if ((uint32_t)old)
+    la_futex_wake(&ch->futex, n);
 }
 
 static void chan_wake_one(LJChan *ch)
@@ -101,7 +107,7 @@ static int chan_spin_changed(LJChan *ch, uint32_t f)
 {
   uint32_t i;
   for (i = 0; i < LJ_CHAN_SPINS; i++) {
-    if (la_load32_acq(&ch->futex) != f)
+    if (chan_event(ch) != f)
       return 1;
     la_cpu_pause();
   }
@@ -115,7 +121,9 @@ static int64_t chan_now_ns(void)
 
 static int64_t chan_deadline_ns(int64_t ns)
 {
-  int64_t now = chan_now_ns();
+  int64_t now;
+  if (ns < 0) return -1;
+  now = chan_now_ns();
   if (ns > INT64_MAX - now)
     return INT64_MAX;
   return now + ns;
@@ -123,46 +131,43 @@ static int64_t chan_deadline_ns(int64_t ns)
 
 static int64_t chan_remaining_ns(int64_t deadline)
 {
-  int64_t now = chan_now_ns();
+  int64_t now;
+  if (deadline < 0) return INT64_MAX;
+  now = chan_now_ns();
   return deadline > now ? deadline - now : 0;
 }
 
-static int chan_wait_timeout(lua_State *L, LJChan *ch, int64_t ns)
+static void chan_wait(lua_State *L, LJChan *ch, uint32_t event, int64_t ns)
 {
-  uint32_t f;
   TGState *tg;
   LJNativeFrame frame;
   uint32_t actions = 0;
   int had_stopreq = lj_safepoint_had_stopreq(L);
-  int rc;
-  if (ns <= 0)
-    return 1;
+  uint64_t registered;
   if (ns > 1000000)
     ns = 1000000;
-  f = la_load32_acq(&ch->futex);
   tg = L ? L2TG(L) : NULL;
-  if (chan_spin_changed(ch, f)) {
+  if (chan_spin_changed(ch, event)) {
     lj_safepoint_checkstop_fresh(L, 0, had_stopreq);
-    return 0;
+    return;
   }
   if (L) {
     lj_trace_abort_owner_before_park(L);
     lj_safepoint_channel_park_checkpoint(L, tg);
     lj_native_enter_l(L, &frame);
   }
-  rc = la_futex_wait(&ch->futex, f, ns);
+  /* The caller sampled event before testing the queue. Register after all
+  ** throwing work, then let the OS compare the event again as it parks. */
+  registered = la_add64_acqrel(&ch->signal, 1);
+  if ((uint32_t)(registered >> 32) == event)
+    (void)la_futex_wait(&ch->futex, event, ns);
+  (void)la_sub64_acqrel(&ch->signal, 1);
   if (L) {
     /* Revoke the grant before closing native state or servicing an interrupt. */
     if (tg) la_store32_rel(&tg->str_vm_channel_park, 0);
     actions = lj_native_leave_l(L, &frame);
   }
   lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
-  return rc != 0 && errno == ETIMEDOUT;
-}
-
-static void chan_wait(lua_State *L, LJChan *ch)
-{
-  (void)chan_wait_timeout(L, ch, INT64_MAX);
 }
 
 enum { CHAN_OPEN, CHAN_CLOSING, CHAN_SEALED };
@@ -280,6 +285,7 @@ static int chan_wait_rendezvous_send(lua_State *L, LJChan *ch, uint64_t pos,
 {
   int stack_published = 0;
   for (;;) {
+    uint32_t event = chan_event(ch);
     int rc = chan_rendezvous_send_status(ch, pos);
     int64_t waitns;
     if (rc != LJ_CHAN_FULL)
@@ -294,7 +300,7 @@ static int chan_wait_rendezvous_send(lua_State *L, LJChan *ch, uint64_t pos,
       lj_state_stack_pubrange(L, L);
       stack_published = 1;
     }
-    (void)chan_wait_timeout(L, ch, waitns);
+    chan_wait(L, ch, event, waitns);
   }
 }
 
@@ -388,59 +394,15 @@ int lj_chan_try_recv_gc(lua_State *L, LJChan *ch, TValue *out)
   return chan_try_recv_pub(L, ch, out);
 }
 
-int lj_chan_send(lua_State *L, LJChan *ch, cTValue *tv)
-{
-  int stack_tv = chan_tv_on_stack(L, tv);
-  ptrdiff_t tvofs = stack_tv ? savestack(L, tv) : 0;
-  for (;;) {
-    uint64_t pos = 0;
-    cTValue *curtv = stack_tv ? restorestack(L, tvofs) : tv;
-    int rc = chan_try_send_pos(L, ch, curtv, &pos);
-    if (rc == LJ_CHAN_OK) {
-      if (ch->rendezvous) {
-	while ((rc = chan_rendezvous_send_status(ch, pos)) == LJ_CHAN_FULL)
-	  chan_wait(L, ch);
-      }
-      return rc;
-    }
-    if (rc == LJ_CHAN_CLOSED)
-      return rc;
-    chan_wait(L, ch);
-  }
-}
-
-int lj_chan_recv(lua_State *L, LJChan *ch, TValue *out)
-{
-  for (;;) {
-    int rc = chan_try_recv_pub(NULL, ch, out);
-    if (rc != LJ_CHAN_EMPTY)
-      return rc;
-    chan_wait(L, ch);
-  }
-}
-
-int lj_chan_recv_gc(lua_State *L, LJChan *ch, TValue *out)
-{
-  int stack = chan_tv_on_stack(L, out);
-  ptrdiff_t ofs = stack ? savestack(L, out) : 0;
-  for (;;) {
-    int rc = chan_try_recv_pub(L, ch, stack ? restorestack(L, ofs) : out);
-    if (rc != LJ_CHAN_EMPTY)
-      return rc;
-    chan_wait(L, ch);
-  }
-}
-
 int lj_chan_send_timeout(lua_State *L, LJChan *ch, cTValue *tv, int64_t ns)
 {
   int64_t deadline;
   int stack_tv = chan_tv_on_stack(L, tv);
   int stack_published = 0;
   ptrdiff_t tvofs = stack_tv ? savestack(L, tv) : 0;
-  if (ns < 0)
-    return lj_chan_send(L, ch, tv);
   deadline = chan_deadline_ns(ns);
   for (;;) {
+    uint32_t event = chan_event(ch);
     uint64_t pos = 0;
     int64_t waitns;
     int rc;
@@ -460,45 +422,28 @@ int lj_chan_send_timeout(lua_State *L, LJChan *ch, cTValue *tv, int64_t ns)
       lj_state_stack_pubrange(L, L);
       stack_published = 1;
     }
-    (void)chan_wait_timeout(L, ch, waitns);
+    chan_wait(L, ch, event, waitns);
   }
 }
 
-int lj_chan_recv_timeout(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
+int lj_chan_send(lua_State *L, LJChan *ch, cTValue *tv)
 {
-  int64_t deadline;
-  int stack_published = 0;
-  if (ns < 0)
-    return lj_chan_recv(L, ch, out);
-  deadline = chan_deadline_ns(ns);
-  for (;;) {
-    int64_t waitns;
-    int rc = chan_try_recv_pub(NULL, ch, out);
-    if (rc == LJ_CHAN_OK || rc == LJ_CHAN_CLOSED)
-      return rc;
-    waitns = chan_remaining_ns(deadline);
-    if (waitns == 0)
-      return LJ_CHAN_TIMEOUT;
-    if (L && !stack_published) {
-      lj_state_stack_pubrange(L, L);
-      stack_published = 1;
-    }
-    (void)chan_wait_timeout(L, ch, waitns);
-  }
+  return lj_chan_send_timeout(L, ch, tv, -1);
 }
 
-int lj_chan_recv_timeout_gc(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
+static int chan_recv_timeout(lua_State *L, LJChan *ch, TValue *out,
+			     int64_t ns, int publish)
 {
   int64_t deadline;
   int stack_published = 0;
   int stack = chan_tv_on_stack(L, out);
   ptrdiff_t ofs = stack ? savestack(L, out) : 0;
-  if (ns < 0)
-    return lj_chan_recv_gc(L, ch, out);
   deadline = chan_deadline_ns(ns);
   for (;;) {
+    uint32_t event = chan_event(ch);
     int64_t waitns;
-    int rc = chan_try_recv_pub(L, ch, stack ? restorestack(L, ofs) : out);
+    int rc = chan_try_recv_pub(publish ? L : NULL, ch,
+			       stack ? restorestack(L, ofs) : out);
     if (rc == LJ_CHAN_OK || rc == LJ_CHAN_CLOSED)
       return rc;
     waitns = chan_remaining_ns(deadline);
@@ -508,8 +453,28 @@ int lj_chan_recv_timeout_gc(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
       lj_state_stack_pubrange(L, L);
       stack_published = 1;
     }
-    (void)chan_wait_timeout(L, ch, waitns);
+    chan_wait(L, ch, event, waitns);
   }
+}
+
+int lj_chan_recv_timeout(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
+{
+  return chan_recv_timeout(L, ch, out, ns, 0);
+}
+
+int lj_chan_recv_timeout_gc(lua_State *L, LJChan *ch, TValue *out, int64_t ns)
+{
+  return chan_recv_timeout(L, ch, out, ns, 1);
+}
+
+int lj_chan_recv(lua_State *L, LJChan *ch, TValue *out)
+{
+  return chan_recv_timeout(L, ch, out, -1, 0);
+}
+
+int lj_chan_recv_gc(lua_State *L, LJChan *ch, TValue *out)
+{
+  return chan_recv_timeout(L, ch, out, -1, 1);
 }
 
 int lj_chan_peek_gc(lua_State *L, LJChan *ch, TValue *out)

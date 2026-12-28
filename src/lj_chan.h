@@ -29,8 +29,16 @@ typedef struct LJChan {
   uint32_t closed;
   uint64_t enq;
   uint64_t deq;
-  uint32_t futex;
-  uint32_t pad;
+  union {
+    uint64_t signal;  /* High half: event sequence. Low half: parked waiters. */
+    struct {
+#if LJ_LE
+      uint32_t waiters, futex;
+#else
+      uint32_t futex, waiters;
+#endif
+    };
+  };
   LJChanSlot slot[1];
 } LJChan;
 

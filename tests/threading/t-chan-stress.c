@@ -128,6 +128,7 @@ static void test_basic(void)
   assert(lj_chan_try_send(ch, &in) == LJ_CHAN_CLOSED);
   assert(lj_chan_try_recv(ch, &out) == LJ_CHAN_CLOSED);
   assert(lj_chan_recv_timeout(NULL, ch, &out, 0) == LJ_CHAN_CLOSED);
+  assert((uint32_t)la_load64_acq(&ch->signal) == 0);
   free(ch);
 }
 
@@ -197,6 +198,14 @@ static void *reuse_while_sender_held(void *arg)
   LJChan *ch = (LJChan *)arg;
   TValue tv;
   while (!la_load32_acq(&publisher_held)) la_cpu_pause();
+  if (ch->cap == 4) {
+    /* The stopped sender has seen OPEN and still names this exact free
+    ** ticket. Closing must invalidate its CAS even without a competing send. */
+    lj_chan_close(ch);
+    assert(lj_chan_try_recv(ch, &tv) == LJ_CHAN_CLOSED);
+    la_store32_rel(&publisher_held, 2);
+    return NULL;
+  }
   setintV(&tv, 41);
   assert(lj_chan_try_send(ch, &tv) == LJ_CHAN_OK);
   assert(lj_chan_try_recv(ch, &tv) == LJ_CHAN_OK && tv_to_int(&tv) == 41);
@@ -221,7 +230,7 @@ static void test_sender_progress(lua_State *L, uint32_t capacity)
   rc = lj_chan_send(L, ch, &in);
   assert(pthread_join(peer, NULL) == 0);
   watched_root = NULL;
-  if (capacity == 2) {
+  if (capacity != 1) {
     assert(rc == LJ_CHAN_CLOSED);
     assert(lj_chan_try_recv(ch, &out) == LJ_CHAN_CLOSED);
   } else {
@@ -240,10 +249,12 @@ static void test_lagging_cursors(void)
   LJChan ch;
   TValue value, out;
   lj_chan_init(&ch, 1);
+  ch.signal = (uint64_t)UINT32_MAX << 32;
   ch.enq = ch.deq = UINT64_MAX;
   ch.slot[0].seq = UINT64_MAX - 1u;
   setintV(&value, 11);
   assert(lj_chan_try_send(&ch, &value) == LJ_CHAN_OK);
+  assert(la_load64_acq(&ch.signal) == 0);
   ch.enq = UINT64_MAX;
   assert(lj_chan_try_recv(&ch, &out) == LJ_CHAN_OK && tv_to_int(&out) == 11);
   ch.deq = UINT64_MAX;
@@ -310,6 +321,7 @@ static void test_rendezvous_close_send(void)
   assert(pthread_join(sender, NULL) == 0);
   assert(ctx.rc == LJ_CHAN_CLOSED);
   assert(la_load32_acq(&ctx.sent) == 2);
+  assert((uint32_t)la_load64_acq(&ch->signal) == 0);
   free(ch);
 }
 
@@ -343,6 +355,7 @@ static void test_stress(uint32_t capacity)
     assert(pthread_join(cons[i], NULL) == 0);
   for (i = 0; i < CHAN_TOTAL; i++)
     assert(stress.seen[i] == 1);
+  assert((uint32_t)la_load64_acq(&stress.ch->signal) == 0);
   free(stress.ch);
 }
 
@@ -355,6 +368,7 @@ int main(void)
   test_lagging_cursors();
   test_sender_progress(L, 1);
   test_sender_progress(L, 2);
+  test_sender_progress(L, 4);
   test_receiver_progress(L, 0);
   test_receiver_progress(L, 1);
   test_rendezvous(0);
