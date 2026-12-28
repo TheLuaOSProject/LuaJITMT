@@ -1,5 +1,5 @@
 /*
-** Focused x64 VM coverage for rooted rawget/TGETR point reads.
+** Focused x64 VM coverage for rooted table and global reads.
 */
 
 #include <assert.h>
@@ -15,6 +15,7 @@
 #include "lj_arch.h"
 #include "lj_atomic.h"
 #include "lj_bc.h"
+#include "lj_gc.h"
 #include "lj_obj.h"
 #include "lj_safepoint.h"
 #include "lj_tab.h"
@@ -78,6 +79,74 @@ static void assert_lua_ok(lua_State *L, int rc, const char *where)
     fprintf(stderr, "%s: %s\n", where, err ? err : "(nil)");
   }
   assert(rc == LUA_OK);
+}
+
+static GCfunc *global_reader;
+static GCtab *original_env, *replacement_env;
+static unsigned idle_hits;
+
+static void check_idle_hit(lua_State *L, GCtab *t, cTValue *value)
+{
+  assert(lj_tg_tab_read_depth_acq(L2TG(L)) != 0);
+  idle_hits++;
+  if (global_reader) {
+    assert(t == original_env && tvisstr(value));
+    assert(strcmp(strdata(strV(value)), "old") == 0);
+    /* Race setfenv after the result lease, before the stack publication. */
+    lj_func_env_rel(global_reader, replacement_env);
+    lj_gc_pubobjobj(L, global_reader, replacement_env);
+    global_reader = NULL;
+  }
+}
+
+static void exercise_idle_vm_reads(lua_State *L)
+{
+  TGState *tg = L2TG(L);
+  uint32_t depth = lj_tg_tab_read_depth_acq(tg);
+  int rc = luaL_dostring(L,
+    "jit.off()\n"
+    "local old, new = {v = 'old'}, {v = 'new'}\n"
+    "local function read() return v end\n"
+    "local function gets(t, k, a, b, c)\n"
+    "  a = a[k]; b = b[1]; c = c.v; k = t[k]\n"
+    "  return a, b, c, k, t[false]\n"
+    "end\n"
+    "local t = {42, v = 'old', [false] = new}\n"
+    "return gets, setfenv(read, old), old, new, t\n");
+  assert_lua_ok(L, rc, "load idle x64 reads");
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  lua_gc(L, LUA_GCSTOP, 0);
+  global_reader = funcV(L->top - 4);
+  original_env = tabV(L->top - 3);
+  replacement_env = tabV(L->top - 2);
+  lua_pushvalue(L, -4);
+  lj_tab_test_set_vm_idle_hook(check_idle_hit);
+  rc = lua_pcall(L, 0, 1, 0);
+  lj_tab_test_set_vm_idle_hook(NULL);
+  assert_lua_ok(L, rc, "GGET across environment replacement");
+  assert(global_reader == NULL && idle_hits == 1);
+  assert(strcmp(lua_tostring(L, -1), "new") == 0);
+  lua_pop(L, 1);
+  assert(lj_tg_tab_read_depth_acq(tg) == depth);
+
+  lua_pushvalue(L, -5);
+  lua_pushvalue(L, -2);
+  lua_pushliteral(L, "v");
+  lua_pushvalue(L, -4);
+  lua_pushvalue(L, -5);
+  lua_pushvalue(L, -6);
+  lj_tab_test_set_vm_idle_hook(check_idle_hit);
+  rc = lua_pcall(L, 5, 5, 0);
+  lj_tab_test_set_vm_idle_hook(NULL);
+  assert_lua_ok(L, rc, "TGETV/B/S operand and destination aliases");
+  assert(idle_hits == 6 && lj_tg_tab_read_depth_acq(tg) == depth);
+  assert(strcmp(lua_tostring(L, -5), "old") == 0);
+  assert(lua_tointeger(L, -4) == 42);
+  assert(strcmp(lua_tostring(L, -3), "old") == 0);
+  assert(strcmp(lua_tostring(L, -2), "old") == 0);
+  assert(lua_rawequal(L, -1, -7));
+  lua_pop(L, 10);
+  lua_gc(L, LUA_GCRESTART, 0);
 }
 
 static void patch_tgetv_to_tgetr(lua_State *L, const char *name)
@@ -307,6 +376,7 @@ int main(void)
   lua_State *L = luaL_newstate();
   assert(L != NULL);
   luaL_openlibs(L);
+  exercise_idle_vm_reads(L);
   exercise_rooted_vm_reads(L);
   exercise_library_tgetr(L);
   exercise_rooted_global_env(L);

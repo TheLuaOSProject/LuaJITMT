@@ -454,6 +454,15 @@ LJ_FUNC int lj_tab_getinttv_rooted_try(lua_State *L, cTValue *tabroot,
 ** interval and supports GC results and Huge vectors. It never waits for SMR. */
 LJ_FUNC int lj_tab_gettv_rooted_hit_try(lua_State *L, cTValue *tabroot,
 				     cTValue *keyroot, TValue *outroot);
+#if LJ_TARGET_X64
+/* Only the running interpreter may supply these frame/constant roots. */
+LJ_FUNC int lj_tab_getvm_idle_try(lua_State *L, cTValue *receiver,
+				 cTValue *key, TValue *out, int funcenv);
+#ifdef LJ_GC2_TEST_HELPERS
+typedef void (*LJTabVMIdleHook)(lua_State *L, GCtab *tab, cTValue *value);
+LJ_FUNC void lj_tab_test_set_vm_idle_hook(LJTabVMIdleHook hook);
+#endif
+#endif
 /* Positive raw-nil fast path for native indexing. Return one only after the
 ** authoritative raw lookup is ABSENT and a subsequent acquire-load observes
 ** NULL TAB_META, with the exact table/key roots and owner still current.

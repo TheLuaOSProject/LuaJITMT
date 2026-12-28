@@ -5450,9 +5450,9 @@ static LJ_AINLINE int tab_resolve_public_status(int status)
 /* Capture both table side vectors as one retryable logical generation. A
 ** resize publishes the array and hash roots separately, so validating only
 ** the side which contained the key can accept a mixed old/new snapshot and
-** manufacture a false miss while an integral key moves hash -> array. The SMR
-** reader held by the caller prevents either captured vector from being freed;
-** the paired root/metadata recheck below supplies the semantic linearization. */
+** manufacture a false miss while an integral key moves hash -> array. The
+** caller retains both vectors with SMR or a table read epoch. The paired
+** root/metadata recheck below supplies the semantic linearization. */
 static LJ_AINLINE int tab_forjit_snapshot_acq(GCtab *t,
 					      TabForjitSnapshot *snap)
 {
@@ -5913,6 +5913,81 @@ static int tab_get_current_forjit(GCtab *t, cTValue *key, TValue *out)
     return tab_val_absent(out) ? 0 : 1;
   return status;
 }
+
+#if LJ_TARGET_X64
+#ifdef LJ_GC2_TEST_HELPERS
+static LJTabVMIdleHook tab_vm_idle_hook;
+
+void lj_tab_test_set_vm_idle_hook(LJTabVMIdleHook hook)
+{
+  tab_vm_idle_hook = hook;
+}
+#endif
+
+/* Positive hits from GGET and TGET*. This owner is running Lua, with its
+** function, operands and constants live until the next checkpoint. A new
+** collection cannot pass MARK activation without that owner. Its table read
+** epoch protects both vectors from IDLE retirement across a concurrent resize
+** without writing a heap-wide reader counter.
+** Keep a separate lease on a collectable result through root publication.
+** On any refusal leave both inputs intact for the general rooted lookup. */
+int lj_tab_getvm_idle_try(lua_State *L, cTValue *receiver, cTValue *key,
+			 TValue *out, int funcenv)
+{
+  global_State *g = G(L);
+  TGState *tg = L->tg_hint;
+  GCtab *t;
+  TValue obj, k, value;
+  LJGC2Lease lease;
+  int retained = 0;
+  if (!tg || tg->gl != g || !L->cframe || lj_tg_load_cur_L(tg) != L ||
+      lj_tg_in_native_acq(tg) || !lj_tg_owns_state_acq(tg, L) ||
+      lj_thr_get_tg() != tg || !gc2_idle_unrequested_acq(g) ||
+      gc2_generational_acq(g) || mt_shutdown_acq(g))
+    return 0;
+  tab_read_enter_owner(tg);
+  lj_tv_load_acq(&obj, receiver);
+  lj_tv_load_acq(&k, key);
+  if (!(tvisstr(&k) || tvisnumber(&k) || tvisbool(&k)) ||
+      k.u32.hi == LJ_KEYINDEX || (tvisnum(&k) && tvisnan(&k)))
+    goto miss;
+  if (funcenv) {
+    if (!tvisfunc(&obj) || !(t = lj_func_env_acq(funcV(&obj))))
+      goto miss;
+  } else {
+    if (!tvistab(&obj))
+      goto miss;
+    t = tabV(&obj);
+  }
+  if (tab_get_current_forjit(t, &k, &value) != TAB_RESOLVE_FOUND ||
+      value.u32.hi == LJ_KEYINDEX)
+    goto miss;
+  if (tvisgcv(&value)) {
+    if (lj_gc2_tv_lease_acquire(g, &value, &lease) != LJ_GC2_TV_EDGE_VALID)
+      goto miss;
+    retained = 1;
+    if (!lj_str_tv_rescue_held(&value))
+      goto miss;
+  }
+#ifdef LJ_GC2_TEST_HELPERS
+  if (tab_vm_idle_hook)
+    tab_vm_idle_hook(L, t, &value);
+#endif
+  if (tv_rawload_acq(receiver) != tv_rawload(&obj) ||
+      tv_rawload_acq(key) != tv_rawload(&k) ||
+      (funcenv && lj_func_env_acq(funcV(&obj)) != t))
+    goto miss;
+  copyTVrel(L, out, &value);
+  tab_read_leave_owner(tg);
+  lj_gc2_publish_read_root(L, out, 1);
+  if (retained) lj_gc2_lease_release(&lease);
+  return 1;
+miss:
+  if (retained) lj_gc2_lease_release(&lease);
+  tab_read_leave_owner(tg);
+  return 0;
+}
+#endif
 
 static LJ_AINLINE int tab_rooted_get_key_valid(cTValue *key)
 {

@@ -237,6 +237,12 @@ enum {
   LJ_GC2_SWEEP
 };
 
+static LJ_AINLINE int gc2_idle_unrequested_acq(global_State *g)
+{
+  return la_load64_acq(&g->gc2.phase_leader) ==
+    gc2_phase_leader(LJ_GC2_IDLE, 0);
+}
+
 static LJ_AINLINE int gc2_request_idle_cas(global_State *g, uint32_t tid)
 {
   uint64_t idle = gc2_phase_leader(LJ_GC2_IDLE, 0);

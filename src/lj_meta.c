@@ -870,6 +870,10 @@ cTValue *lj_meta_tgettv_rooted(lua_State *L, cTValue *o, cTValue *k,
 cTValue *lj_meta_tgetenv_rooted(lua_State *L, cTValue *fnroot, cTValue *k,
 				       TValue *out)
 {
+#if LJ_TARGET_X64
+  if (lj_tab_getvm_idle_try(L, fnroot, k, out, 1))
+    return out;
+#endif
   return meta_tget_rooted_mode(L, fnroot, k, out, 1);
 }
 
@@ -878,7 +882,12 @@ cTValue *lj_meta_tgetenv_rooted(lua_State *L, cTValue *fnroot, cTValue *k,
 cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
 {
   const BCIns *pc = cframe_Lpc(L) - 1;
-  return meta_tget_rooted_mode(L, o, k, L->base + bc_a(*pc), 0);
+  TValue *out = L->base + bc_a(*pc);
+#if LJ_TARGET_X64
+  if (lj_tab_getvm_idle_try(L, o, k, out, 0))
+    return out;
+#endif
+  return meta_tget_rooted_mode(L, o, k, out, 0);
 }
 
 /* The paired store retains receiver/key anchors through its keyed CAS and

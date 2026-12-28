@@ -1198,7 +1198,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov BASE, L:RB->base
   |  test RC, RC
   |  jz >3
-  |  jmp ->cont_ra
+  |  ins_next				// Rooted hit already published Stk[RA].
   |
   |->vmeta_tgets:
   |  settp STR:RC, LJ_TSTR		// STR:RC = GCstr *
@@ -1235,6 +1235,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov BASE, L:RB->base
   |  test RC, RC
   |  jz >3
+  |  ins_next				// Same output contract as GGET.
+  |
+  |  // A returning __index call still needs to move its first result.
   |->cont_ra:				// BASE = base, RC = result
   |  endbr
   |  movzx RAd, PC_RA
@@ -5060,153 +5063,17 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
 
   case BC_TGETV:
-    |  ins_ABC	// RA = dst, RB = table, RC = key
+    |  // The helper resolves both register roots from the saved instruction.
     |  jmp ->vmeta_tgetv
-    |  mov TAB:RB, [BASE+RB*8]
-    |  mov RC, [BASE+RC*8]
-    |  checktab TAB:RB, ->vmeta_tgetv
-    |
-    |  // Integer key?
-    |.if DUALNUM
-    |  checkint RC, >5
-    |.else
-    |  // Convert number to int and back and compare.
-    |  checknum RC, >5
-    |  movd xmm0, RC
-    |  cvttsd2si RCd, xmm0
-    |  cvtsi2sd xmm1, RCd
-    |  ucomisd xmm0, xmm1
-    |  jne ->vmeta_tgetv		// Generic numeric key? Use fallback.
-    |.endif
-    |  x64_vm_tab_asize_acq ITYPEd, TAB:RB
-    |  x64_vm_tab_array_acq TMPR, TAB:RB
-    |  test TMPR, TMPR; jz >3
-    |  lea r8, [RB+TAB_COLO_SLOTS]
-    |  cmp TMPR, r8; je >3
-    |  x64_vm_tab_array_asize_acq ITYPEd, TMPR
-    |  x64_vm_tab_array_flags_acq r9d, TMPR
-    |  test r9d, TABARRAY_FLAG_RETIRING
-    |  jnz ->vmeta_tgetv
-    |3:
-    |  cmp RCd, ITYPEd			// Takes care of unordered, too.
-    |  jae ->vmeta_tgetv		// Not in array part? Use fallback.
-    |  shl RCd, 3
-    |  add RC, TMPR
-    |  // Get array slot.
-    |  mov ITYPE, [RC]
-    |  mov64 r9, LJ_TFORWARD_BITS
-    |  cmp ITYPE, r9
-    |  je ->vmeta_tgetv
-    |  cmp ITYPE, LJ_TNIL		// Avoid overwriting RB in fastpath.
-    |  je >2
-    |1:
-    |  mov [BASE+RA*8], ITYPE
-    |  add qword [DISPATCH+DISPATCH_TG(stack_dirty_epoch)], 1
-    |  x64_vm_tvalue_isgcv ITYPE, r8, r8d, ->vm_gc2_pubroot
-    |  ins_next
-    |
-    |2:  // Check for __index if table value is nil.
-    |  x64_vm_gcref_acq TAB:TMPR, TAB:RB->metatable
-    |  test TAB:TMPR, TAB:TMPR
-    |  jz <1
-    |  test byte TAB:TMPR->nomm, 1<<MM_index
-    |  jz ->vmeta_tgetv			// 'no __index' flag NOT set: check.
-    |  jmp <1
-    |
-    |5:  // String key?
-    |  cmp ITYPEd, LJ_TSTR; jne ->vmeta_tgetv
-    |  cleartp STR:RC
-    |  jmp ->BC_TGETS_Z
     break;
   case BC_TGETS:
-    |  ins_ABC	// RA = dst, RB = table, RC = str const (~)
+    |  ins_A_C	// RC = str const (~)
     |  not RC
     |  mov STR:RC, [KBASE+RC*8]
     |  jmp ->vmeta_tgets
-    |  mov TAB:RB, [BASE+RB*8]
-    |  not RC
-    |  mov STR:RC, [KBASE+RC*8]
-    |  checktab TAB:RB, ->vmeta_tgets
-    |->BC_TGETS_Z:	// RB = GCtab *, RC = GCstr *
-    |  x64_vm_tab_node_acq r8, TAB:RB
-    |  x64_vm_tab_node_flags_acq r9d, r8
-    |  test r9d, TABNODE_FLAG_RETIRING
-    |  jnz ->vmeta_tgets
-    |  x64_vm_tab_node_hmask_acq TMPRd, r8
-    |  and TMPRd, STR:RC->sid
-    |  imul TMPRd, #NODE
-    |  add NODE:TMPR, r8
-    |  settp ITYPE, STR:RC, LJ_TSTR
-    |1:
-    |  cmp NODE:TMPR->key, ITYPE
-    |  jne >4
-    |  // Get node value.
-    |  mov ITYPE, NODE:TMPR->val
-    |  mov64 r9, LJ_TFORWARD_BITS
-    |  cmp ITYPE, r9
-    |  je ->vmeta_tgets
-    |  cmp ITYPE, LJ_TNIL
-    |  je >5				// Key found, but nil value?
-    |2:
-    |  mov [BASE+RA*8], ITYPE
-    |  add qword [DISPATCH+DISPATCH_TG(stack_dirty_epoch)], 1
-    |  x64_vm_tvalue_isgcv ITYPE, r8, r8d, ->vm_gc2_pubroot
-    |  ins_next
-    |
-    |4:  // Follow hash chain.
-    |  x64_vm_node_next_acq NODE:TMPR, NODE:TMPR
-    |  test NODE:TMPR, NODE:TMPR
-    |  jnz <1
-    |  // End of hash chain: key not found, nil result.
-    |  mov ITYPE, LJ_TNIL
-    |
-    |5:  // Check for __index if table value is nil.
-    |  x64_vm_gcref_acq TAB:TMPR, TAB:RB->metatable
-    |  test TAB:TMPR, TAB:TMPR
-    |  jz <2				// No metatable: done.
-    |  test byte TAB:TMPR->nomm, 1<<MM_index
-    |  jnz <2				// 'no __index' flag set: done.
-    |  jmp ->vmeta_tgets		// Caveat: preserve STR:RC.
     break;
   case BC_TGETB:
-    |  ins_ABC	// RA = dst, RB = table, RC = byte literal
     |  jmp ->vmeta_tgetb
-    |  mov TAB:RB, [BASE+RB*8]
-    |  checktab TAB:RB, ->vmeta_tgetb
-    |  x64_vm_tab_asize_acq ITYPEd, TAB:RB
-    |  x64_vm_tab_array_acq TMPR, TAB:RB
-    |  test TMPR, TMPR; jz >3
-    |  lea r8, [RB+TAB_COLO_SLOTS]
-    |  cmp TMPR, r8; je >3
-    |  x64_vm_tab_array_asize_acq ITYPEd, TMPR
-    |  x64_vm_tab_array_flags_acq r9d, TMPR
-    |  test r9d, TABARRAY_FLAG_RETIRING
-    |  jnz ->vmeta_tgetb
-    |3:
-    |  cmp RCd, ITYPEd
-    |  jae ->vmeta_tgetb
-    |  shl RCd, 3
-    |  add RC, TMPR
-    |  // Get array slot.
-    |  mov ITYPE, [RC]
-    |  mov64 r9, LJ_TFORWARD_BITS
-    |  cmp ITYPE, r9
-    |  je ->vmeta_tgetb
-    |  cmp ITYPE, LJ_TNIL
-    |  je >2
-    |1:
-    |  mov [BASE+RA*8], ITYPE
-    |  add qword [DISPATCH+DISPATCH_TG(stack_dirty_epoch)], 1
-    |  x64_vm_tvalue_isgcv ITYPE, r8, r8d, ->vm_gc2_pubroot
-    |  ins_next
-    |
-    |2:  // Check for __index if table value is nil.
-    |  x64_vm_gcref_acq TAB:TMPR, TAB:RB->metatable
-    |  test TAB:TMPR, TAB:TMPR
-    |  jz <1
-    |  test byte TAB:TMPR->nomm, 1<<MM_index
-    |  jz ->vmeta_tgetb			// 'no __index' flag NOT set: check.
-    |  jmp <1
     break;
   case BC_TGETR:
     |  // Library bytecode proves the table/key shapes, but those proofs do
