@@ -6948,7 +6948,9 @@ static LJ_AINLINE void setresizemarkerV(TValue *o, uint64_t id, uint32_t kind)
 #define contptr(f)		((void *)(f))
 #define setcont(o, f)		((o)->u64 = (uint64_t)(uintptr_t)contptr(f))
 
-static LJ_AINLINE void checklivetv(lua_State *L, TValue *o, const char *msg)
+/* Check the private value about to be stored. A shared destination can
+** already hold an unrelated value by the time the store returns. */
+static LJ_AINLINE void checklivetv(lua_State *L, cTValue *o, const char *msg)
 {
   UNUSED(L); UNUSED(o); UNUSED(msg);
 #if LUA_USE_ASSERT
@@ -6969,8 +6971,10 @@ static LJ_AINLINE void setgcVraw(TValue *o, GCobj *v, uint32_t itype)
 
 static LJ_AINLINE void setgcV(lua_State *L, TValue *o, GCobj *v, uint32_t it)
 {
-  setgcVraw(o, v, it);
-  checklivetv(L, o, "store to dead GC object");
+  TValue tv;
+  setgcreft(tv.gcr, v, it);
+  checklivetv(L, &tv, "store to dead GC object");
+  tv_rawstore(o, tv.u64);
 }
 
 #define define_setV(name, type, tag) \
@@ -7024,14 +7028,18 @@ static LJ_AINLINE void setint64V(TValue *o, int64_t i)
 /* Copy tagged values. */
 static LJ_AINLINE void copyTV(lua_State *L, TValue *o1, const TValue *o2)
 {
-  tv_rawstore(o1, tv_rawload(o2));
-  checklivetv(L, o1, "copy of dead GC object");
+  TValue tv;
+  tv.u64 = tv_rawload(o2);
+  checklivetv(L, &tv, "copy of dead GC object");
+  tv_rawstore(o1, tv.u64);
 }
 
 static LJ_AINLINE void copyTVrel(lua_State *L, TValue *o1, const TValue *o2)
 {
-  tv_rawstore_rel(o1, tv_rawload(o2));
-  checklivetv(L, o1, "copy of dead GC object");
+  TValue tv;
+  tv.u64 = tv_rawload(o2);
+  checklivetv(L, &tv, "copy of dead GC object");
+  tv_rawstore_rel(o1, tv.u64);
 }
 
 static LJ_AINLINE void lj_registry_load_acq(global_State *g, TValue *out)

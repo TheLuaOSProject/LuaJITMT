@@ -76,6 +76,8 @@ jobs:
           done
           timeout 90 "$RUNNER_TEMP/t-tgregistry-slot"
           timeout 60 "$RUNNER_TEMP/t-vm-return-shutdown"
+          LUA_PATH="$PWD/src/?.lua;$PWD/tests/lib/?.lua;;" \
+            timeout 90 src/luajit -jon tests/threading/t-threading-api.lua
           for pool in 0 2; do
             POOL=$pool JIT=on SPIN=1 timeout 90 "$RUNNER_TEMP/t-tg-auto-reap"
             LJ_MT_SOAK_SHUTDOWN=1 LJ_MT_SOAK_GC=continuous \
