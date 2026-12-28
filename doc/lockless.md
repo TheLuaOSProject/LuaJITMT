@@ -83,6 +83,13 @@ stack. Cross-owner growth allocates from the current thread and returns
 the old block through the original arena's remote free path. No worker
 consumes a different allocator's private bump or bin state.
 
+Debug access claims the target frame. A sibling closure can still change
+a captured value. `debug.getlocal` leases that value until it reaches the
+caller's stack. On a failed read it drops its claim before waiting and
+resolves the level again. The C API keeps its target claimed while growing
+the result stack, locates the local by offset after growth, and restores
+the suspended state before propagating an error to the caller.
+
 Hash insertion reserves capacity in one generation. A stopped writer can
 leave a debit or a nil-valued key there. A resize can retire the generation
 and recover capacity while the writer is stopped. Collectable stores retain

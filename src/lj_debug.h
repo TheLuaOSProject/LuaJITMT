@@ -45,9 +45,9 @@ LJ_FUNC int lj_debug_getstack_claimed(lua_State *L, int level, lj_Debug *ar);
 LJ_FUNC int lj_debug_getinfo_claimed(lua_State *L, const char *what,
 				     lj_Debug *ar, int ext, GCfunc *fnarg,
 				     GCfunc **fnout, GCfunc **linesout);
-LJ_FUNC const char *lj_debug_getlocal_claimed(lua_State *L,
-					      const lj_Debug *ar, int n,
-					      TValue *tv, GCfunc **fnout);
+LJ_FUNC TValue *lj_debug_local_slot(lua_State *L, const lj_Debug *ar, int n,
+                                    const char **name, GCfunc **fnout);
+LJ_FUNC int lj_debug_pushlocal_try(lua_State *L, TValue *slot);
 LJ_FUNC const char *lj_debug_setlocal_claimed(lua_State *L,
 					      const lj_Debug *ar, int n,
 					      cTValue *tv, TValue **pubuv,

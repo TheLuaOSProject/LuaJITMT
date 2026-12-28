@@ -17,6 +17,7 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_debug.h"
+#include "lj_tab.h"
 #include "lj_state.h"
 #include "lj_thr.h"
 #include "lj_safepoint.h"
@@ -216,7 +217,7 @@ LJLIB_CF(debug_getlocal)
   int arg;
   lua_State *L1 = getthread(L, &arg);
   lj_Debug ar;
-  TValue tv;
+  TValue *src;
   GCfunc *fnroot = NULL;
   const char *name;
   int slot = lj_lib_checkint(L, arg+2);
@@ -228,25 +229,23 @@ LJLIB_CF(debug_getlocal)
   }
   level = lj_lib_checkint(L, arg+1);
   lj_state_checkstack(L, 3);
+retry:
   debug_claimthread(L, L1, &claim);
   if (!lj_debug_getstack_claimed(L1, level, &ar)) {
     lj_state_dropclaim(&claim);
     lj_err_arg(L, arg+1, LJ_ERR_LVLRNG);
   }
-  name = lj_debug_getlocal_claimed(L1, &ar, slot, &tv, &fnroot);
-  if (name) {
-    int rooted = 0;
-    copyTV(L, L->top, &tv);
-    lj_state_stack_pubtv(L, L, L->top);
-    L->top++;
-    if (fnroot) {
-      debug_pushfunc_root(L, fnroot);
-      rooted = 1;
+  src = lj_debug_local_slot(L1, &ar, slot, &name, &fnroot);
+  if (src) {
+    if (!lj_debug_pushlocal_try(L, src)) {
+      lj_state_dropclaim(&claim);
+      lj_tab_wait_l(L);
+      goto retry;  /* The target could have resumed. Resolve the level anew. */
     }
+    debug_pushfunc_root(L, fnroot);
     lj_state_dropclaim(&claim);
     lua_pushstring(L, name);
-    if (rooted)
-      lua_remove(L, -2);
+    lua_remove(L, -2);
     lua_pushvalue(L, -2);
     return 2;
   } else {

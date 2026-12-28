@@ -100,6 +100,38 @@ do
   assert(ok and v == "after-debug-setlocal", tostring(v))
 end
 
+-- A suspended frame owns its slot but a running closure may replace the
+-- captured value. The debugger must return a rooted value in either case.
+do
+  local co = coroutine.create(function(...)
+    local value = {0, 0}
+    coroutine.yield(function(v) value = v end)
+    return value
+  end)
+  local ok, replace = coroutine.resume(co, 1, 2)
+  assert(ok and type(replace) == "function")
+  assert(debug.getlocal(co, 1, -2147483648) == nil)
+  assert(debug.getlocal(co, 1, 2147483647) == nil)
+  local ready = th.channel(0)
+  local writer = th.spawn(function(set, q)
+    assert(q:send(true, 5))
+    for i = 1, 2048 do
+      set({i, -i})
+      if i % 128 == 0 then collectgarbage("step", 1) end
+    end
+  end, replace, ready)
+  assert(ready:recv(5))
+  for i = 1, 1024 do
+    local name, v = debug.getlocal(co, 1, 1)
+    assert(name == "value")
+    if i % 128 == 0 then collectgarbage() end
+    assert(v[1] == -v[2])
+  end
+  expect_join_ok(writer)
+  local resumed, v = coroutine.resume(co)
+  assert(resumed and v[1] == 2048)
+end
+
 do
   local co = coroutine.create(function(expected_id)
     local current_id = th.current():id()

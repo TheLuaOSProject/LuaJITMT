@@ -20,6 +20,7 @@
 #include "lj_gc2.h"
 #include "lj_frame.h"
 #include "lj_bc.h"
+#include "lj_str.h"
 #include "lj_strfmt.h"
 #include "lj_vm.h"
 #include "lj_trace.h"
@@ -236,12 +237,12 @@ static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
     if (pc != NO_BCPOS) {
       GCproto *pt = funcproto(fn);
       if ((proto_flags_acq(pt) & PROTO_VARARG)) {
-	slot1 = pt->numparams + (BCReg)(-(int)slot1);
+	slot1 = pt->numparams + (0u - slot1);
 	if (frame_isvarg(frame)) {  /* Vararg frame has been set up? (pc!=0) */
 	  nextframe = frame;
 	  frame = frame_prevd(frame);
 	}
-	if (frame + slot1+LJ_FR2 < nextframe) {
+	if ((ptrdiff_t)slot1 + LJ_FR2 < nextframe - frame) {
 	  *name = "(*vararg)";
 	  return frame+slot1;
 	}
@@ -249,11 +250,12 @@ static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
     }
     return NULL;
   }
-  if (pc != NO_BCPOS &&
-      (*name = debug_varname(funcproto(fn), pc, slot1-1)) != NULL)
-    ;
-  else if (slot1 > 0 && frame + slot1+LJ_FR2 < nextframe)
+  if (pc == NO_BCPOS ||
+      (*name = debug_varname(funcproto(fn), pc, slot1-1)) == NULL) {
+    if (slot1 == 0 || (ptrdiff_t)slot1 + LJ_FR2 >= nextframe - frame)
+      return NULL;
     *name = "(*temporary)";
+  }
   return frame+slot1;
 }
 
@@ -522,22 +524,49 @@ int lj_debug_getstack_claimed(lua_State *L, int level, lj_Debug *ar)
   }
 }
 
-const char *lj_debug_getlocal_claimed(lua_State *L, const lj_Debug *ar, int n,
-				      TValue *tv, GCfunc **fnout)
+/* Resolve while the original frames are still in place. The function-only
+** form reports a name without requesting a stack result. */
+TValue *lj_debug_local_slot(lua_State *L, const lj_Debug *ar, int n,
+                            const char **name, GCfunc **fnout)
 {
-  const char *name = NULL;
-  TValue *o = debug_localname(L, (const lua_Debug *)ar, &name, (BCReg)n);
-  if (fnout) *fnout = NULL;
-  if (name) {
-    GCupval *uv;
-    if (fnout) *fnout = debug_func_from_ar(L, ar, NULL, NULL);
-    o = debug_localcell(o, &uv);
-    if (uv)
-      lj_tv_load_acq(tv, o);
-    else
-      copyTV(L, tv, o);
+  TValue *slot = NULL;
+  *name = NULL;
+  if (ar) {
+    slot = debug_localname(L, (const lua_Debug *)ar, name, (BCReg)n);
+    if (slot && fnout) *fnout = debug_func_from_ar(L, ar, NULL, NULL);
+  } else if (L->top > L->base && tvisfunc(L->top-1) &&
+             isluafunc(funcV(L->top-1))) {
+    *name = debug_varname(funcproto(funcV(L->top-1)), 0, (BCReg)n-1);
   }
-  return name;
+  return slot;
+}
+
+/* A frame claim protects the local slot and the cell it names. Another
+** closure may still replace a cell's payload. Keep the sampled value alive
+** through publication on the caller's stack, with no wait inside a lease. */
+int lj_debug_pushlocal_try(lua_State *L, TValue *slot)
+{
+  GCupval *uv;
+  TValue *src = debug_localcell(slot, &uv);
+  TValue value;
+  LJGC2Lease lease = {0};
+  if (uv) {
+    lj_tv_load_acq(&value, src);
+    if (tvisgcv(&value) &&
+        (lj_gc2_tv_lease_acquire(G(L), &value, &lease) != LJ_GC2_TV_EDGE_VALID ||
+         tv_rawload_acq(src) != tv_rawload(&value) ||
+         !lj_str_tv_rescue_held(&value))) {
+      lj_gc2_lease_release(&lease);
+      return 0;
+    }
+  } else {
+    copyTV(L, &value, src);
+  }
+  copyTVrel(L, L->top, &value);
+  L->top++;
+  lj_gc2_publish_read_root(L, L->top-1, 1);
+  lj_gc2_lease_release(&lease);
+  return 1;
 }
 
 const char *lj_debug_setlocal_claimed(lua_State *L, const lj_Debug *ar, int n,
@@ -560,40 +589,6 @@ const char *lj_debug_setlocal_claimed(lua_State *L, const lj_Debug *ar, int n,
       copyTV(L, o, tv);
     }
   }
-  return name;
-}
-
-LUA_API const char *lua_getlocal(lua_State *L, const lua_Debug *ar, int n)
-{
-  LJStateClaim claim;
-  const char *name = NULL;
-  if (!lj_state_resumeclaim(L, lj_thr_api_id(G(L)), &claim))
-    lj_err_callermsg(debug_errstate(L), "thread busy");
-  if (ar) {
-    TValue *o = debug_localname(L, ar, &name, (BCReg)n);
-    if (name) {
-      GCupval *uv;
-      if ((mref(L->maxstack, char) - (char *)L->top) <=
-	  (ptrdiff_t)sizeof(TValue)) {
-	int status = lj_state_cpgrowstack(L, 1);
-	if (status != LUA_OK) {
-	  if (L->top > L->base) L->top--;
-	  lj_state_dropclaim(&claim);
-	  lj_err_callermsg(debug_errstate(L), status == LUA_ERRMEM ?
-			   "not enough memory" : "stack overflow");
-	}
-      }
-      o = debug_localcell(o, &uv);
-      if (uv)
-	lj_tv_load_acq(L->top, o);
-      else
-	copyTV(L, L->top, o);
-      incr_top(L);
-    }
-  } else if (tvisfunc(L->top-1) && isluafunc(funcV(L->top-1))) {
-    name = debug_varname(funcproto(funcV(L->top-1)), 0, (BCReg)n-1);
-  }
-  lj_state_dropclaim(&claim);
   return name;
 }
 

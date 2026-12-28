@@ -711,7 +711,7 @@ return function(add)
         build_and_run_c(t, t:tmp("lj_t-debug-getinfo-error"),
                         "api/t-debug-getinfo-error.c", {
           libs = { "-lm", "-ldl", "-pthread",
-                   "-Wl,--wrap=lj_tab_new,--wrap=lj_tab_setint" }
+                   "-Wl,--wrap=lj_tab_new,--wrap=lj_tab_setint,--wrap=lj_mem_realloc" }
         })
       end
       print("M5 API/debug/JIT claim cleanup boundaries passed")

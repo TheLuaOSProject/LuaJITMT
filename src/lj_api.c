@@ -3248,6 +3248,38 @@ static const char *api_accessupvalue(lua_State *L, int idx, int n, int store)
   return name;
 }
 
+static TValue *api_debug_pushlocal(lua_State *L, lua_CFunction dummy, void *ud)
+{
+  ptrdiff_t ofs = *(ptrdiff_t *)ud;
+  UNUSED(dummy);
+  lj_state_checkstack(L, 1);
+  while (!lj_debug_pushlocal_try(L, restorestack(L, ofs)))
+    lj_tab_wait_l(L);
+  return NULL;
+}
+
+LUA_API const char *lua_getlocal(lua_State *L, const lua_Debug *ar, int n)
+{
+  lua_State *errL = api_errstate(L);
+  ApiResumeError error;
+  LJStateClaim claim;
+  const char *name;
+  TValue *slot;
+  api_resumeclaim_prepare(L, errL, &claim, &error);
+  slot = lj_debug_local_slot(L, (const lj_Debug *)ar, n, &name, NULL);
+  if (slot) {
+    /* Stack growth can relocate the local. Protect the same suspended-state
+    ** boundary as getinfo and rebind the slot after any growth or retry. */
+    ptrdiff_t ofs = savestack(L, slot);
+    int status = api_vm_prepare_claimed(L, errL, &claim, &error, &ofs,
+                                        api_debug_pushlocal);
+    if (status) lj_err_propagate(errL, status);
+  }
+  api_resume_error_discard(&error);
+  lj_state_dropresumeclaim(&claim);
+  return name;
+}
+
 typedef struct ApiDebugResults {
   GCfunc *fn, *lines;
   int input;

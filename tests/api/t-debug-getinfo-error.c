@@ -1,4 +1,4 @@
-/* Errors while constructing active lines for a local or suspended state. */
+/* Errors while returning debug information from a local or suspended state. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,6 +29,14 @@ static void fail_at(lua_State *L, int stage)
     }
     lj_err_mem(L);
   }
+}
+
+void *__real_lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz);
+void *__wrap_lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz)
+{
+  if (failure == 3 && L == target && p == tvref(L->stack) && nsz > osz)
+    fail_at(L, 3);
+  return __real_lj_mem_realloc(L, p, osz, nsz);
 }
 
 GCtab *__real_lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);
@@ -128,6 +136,39 @@ static void check_error(enum Target mode, int by_function, int stage, int runtim
   lua_close(L);
 }
 
+static int request_local(lua_State *L)
+{
+  lua_Debug ar = {0};
+  (void)L;
+  assert(lua_getstack(target, 1, &ar));
+  failure = 3;
+  (void)lua_getlocal(target, &ar, 1);
+  return 0;
+}
+
+static void check_local_growth_failure(void)
+{
+  lua_State *L = luaL_newstate();
+  int top;
+  assert(L);
+  luaL_openlibs(L);
+  target = lua_newthread(L);
+  assert(luaL_loadstring(target, chunk) == 0);
+  assert(lua_resume(target, 0) == LUA_YIELD);
+  while (target->top < tvref(target->maxstack)-1)
+    lua_pushnil(target);
+  top = lua_gettop(target);
+  runtime_error = fired = 0;
+  lua_pushcfunction(L, request_local);
+  assert(lua_pcall(L, 0, 0, 0) == LUA_ERRMEM && fired == 1);
+  assert(lj_tg_cur_L(G(L)) == L && target->tg_hint == NULL);
+  assert(lj_state_owner_acq(target) == 0 && lua_status(target) == LUA_YIELD);
+  assert(lua_gettop(target) == top);
+  lua_settop(target, 0);
+  assert(lua_resume(target, 0) == 0 && lua_tointeger(target, -1) == 42);
+  lua_close(L);
+}
+
 int main(void)
 {
   int mode, by_function, stage, runtime;
@@ -136,6 +177,7 @@ int main(void)
       for (stage = 1; stage <= 2; stage++)
         for (runtime = 0; runtime <= 1; runtime++)
           check_error((enum Target)mode, by_function, stage, runtime);
+  check_local_growth_failure();
   puts("t-debug-getinfo-error OK");
   return 0;
 }

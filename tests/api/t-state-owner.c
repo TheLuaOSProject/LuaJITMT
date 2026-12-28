@@ -742,6 +742,36 @@ static void check_lua_getinfo_unowned(lua_State *L)
   lua_settop(L, 0);
 }
 
+static void check_lua_getlocal_unowned(lua_State *L)
+{
+  lua_State *co;
+  lua_Debug ar = { 0 };
+  uintptr_t oldstack;
+  const char *name;
+  int top;
+
+  lua_settop(L, 0);
+  co = lua_newthread(L);
+  assert(luaL_loadstring(L, "local value = 42; coroutine.yield(); return value") == 0);
+  lua_xmove(L, co, 1);
+  assert(lua_resume(co, 0) == LUA_YIELD);
+  assert(lua_getstack(co, 1, &ar));
+  assert(co->tg_hint == NULL && lj_state_owner_acq(co) == 0);
+
+  top = lua_gettop(co);
+  while (co->top < tvref(co->maxstack) - 1)
+    lua_pushnil(co);
+  oldstack = (uintptr_t)tvref(co->stack);
+  name = lua_getlocal(co, &ar, 1);
+  assert((uintptr_t)tvref(co->stack) != oldstack);
+  assert(co->tg_hint == NULL && lj_state_owner_acq(co) == 0);
+  assert(lj_tg_cur_L(G(L)) == L && lua_status(co) == LUA_YIELD);
+  assert(name && strcmp(name, "value") == 0 && lua_tointeger(co, -1) == 42);
+  lua_settop(co, top);
+  assert(lua_resume(co, 0) == LUA_OK && lua_tointeger(co, -1) == 42);
+  lua_settop(L, 0);
+}
+
 static void check_coroutine_resume_unowned(lua_State *L)
 {
   uint32_t tid = lj_thr_current_id(G(L));
@@ -1740,6 +1770,7 @@ int main(void)
   check_lua_load_unowned(L);
   check_aux_result_api_unowned(L);
   check_lua_getinfo_unowned(L);
+  check_lua_getlocal_unowned(L);
   check_coroutine_resume_unowned(L);
   check_coroutine_wrap_unowned(L);
   ljt_lua_assert_ok(L, luaL_dostring(L,
