@@ -994,6 +994,7 @@ void lj_safepoint_channel_park_checkpoint(lua_State *L, TGState *tg)
   ffid = lj_func_ffid_acq(curr_func(L));
   if (ffid != FF_threading_channel_recv && ffid != FF_threading_channel_send)
     return;
+  lj_gc2_clear_unused_wait_slots(L);
   /* A local ACK can win as the previous wait ends. Its restored frame can
   ** witness that epoch too, after an actual owner-side rescan. */
   epoch = la_load64_acq(&tg->str_owner_scan_epoch);

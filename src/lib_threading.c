@@ -1431,6 +1431,7 @@ LJLIB_CF(threading_thread_join)
   int has_timeout;
   has_timeout = L->base + 1 < L->top;
   ns = threading_timeout_ns(L, 2, 1, -1);
+  lj_gc2_clear_unused_wait_slots(L);
   return threading_join_core(L, th, has_timeout, ns);
 }
 
@@ -1519,6 +1520,7 @@ LJLIB_CF(threading_mutex_lock)
     {
       uint32_t actions;
       int had_stopreq = lj_safepoint_had_stopreq(L);
+      lj_gc2_clear_unused_wait_slots(L);
       actions = threading_futex_wait_l(L, &m->state, LJ_MUTEX_LOCKED,
 				       THREADING_NATIVE_WAIT_SLICE_NS);
       lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
@@ -1971,7 +1973,9 @@ LJLIB_CF(threading_sleep)
   }
   {
     int had_stopreq = lj_safepoint_had_stopreq(L);
-    uint32_t actions = lj_thr_sleep_ns(L, ns);
+    uint32_t actions;
+    lj_gc2_clear_unused_wait_slots(L);
+    actions = lj_thr_sleep_ns(L, ns);
     lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
   }
   return 0;

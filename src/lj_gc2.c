@@ -8911,20 +8911,57 @@ static int gc2_parked_wait_frame(global_State *g, lua_State *L)
 	 ffid == FF_threading_sleep || ffid == FF_threading_mutex_lock;
 }
 
+static int gc2_can_clear_stack_tail(lua_State *L)
+{
+  TGState *tg = G2TG(G(L));
+  return LJ_FR2 && tg && tg->gl == G(L) && lj_tg_load_cur_L(tg) == L &&
+    lj_tg_owns_state_acq(tg, L) && !lj_tg_in_native_acq(tg) &&
+    lj_safepoint_outer_lua_frame(L, tg);
+}
+
+/* Only the physical owner may erase stack storage. Keep the full extent of
+** older Lua frames, including a caller suspended at a protected call, and
+** any higher open upvalue. The open list is ordered by descending slot. */
+static void gc2_clear_stack_tail(lua_State *L, TValue *frame, TValue *top)
+{
+  TValue *bot = tvref(L->stack) + LJ_FR2;
+  TValue *limit = tvref(L->maxstack);
+  GCobj *uv;
+  if (top < L->top) top = L->top;
+  for (; frame > bot; frame = frame_prev(frame)) {
+    if (tvisfunc(frame-1) && isluafunc(frame_func(frame))) {
+      TValue *end = frame + 1 + funcproto(frame_func(frame))->framesize;
+      if (end > top) top = end;
+    }
+  }
+  uv = lj_state_openupval_acq(L);
+  if (uv && uvval(gco2uv(uv)) >= top)
+    top = uvval(gco2uv(uv)) + 1;
+  for (; top < limit; top++)
+    if (!lj_tv_isnil_acq(top))
+      setnilV(top);
+}
+
+/* A remote parked-wait scan ends at the last active frame. A subsequent
+** resume, trace or larger Lua frame can expose the discarded storage again,
+** after a referent has committed to reclamation. Clear it before the native
+** grant, retaining even the unused registers of the immediate Lua caller. */
+void lj_gc2_clear_unused_wait_slots(lua_State *L)
+{
+  if (gc2_can_clear_stack_tail(L))
+    gc2_clear_stack_tail(L, L->base-1, L->top);
+}
+
 /* At a direct interpreter call, slots above its arguments and all live
 ** caller registers are available for reuse. Clear them before an explicit
 ** collection can retire their referents. A later dispatch or native wait
 ** can scan a wider stack than this physical owner. */
 void lj_gc2_clear_unused_call_slots(lua_State *L)
 {
-  TGState *tg = G2TG(G(L));
-  TValue *bot, *limit, *top, *frame, *caller;
+  TValue *bot, *top, *frame, *caller;
   const BCIns *pc;
   GCproto *pt;
-  GCobj *uv;
-  if (!LJ_FR2 || !tg || tg->gl != G(L) || lj_tg_load_cur_L(tg) != L ||
-      !lj_tg_owns_state_acq(tg, L) || lj_tg_in_native_acq(tg) ||
-      !lj_safepoint_outer_lua_frame(L, tg))
+  if (!gc2_can_clear_stack_tail(L))
     return;
   bot = tvref(L->stack) + LJ_FR2;
   frame = L->base - 1;
@@ -8942,23 +8979,8 @@ void lj_gc2_clear_unused_call_slots(lua_State *L)
   if ((uintptr_t)pc <= (uintptr_t)proto_bc(pt) ||
       (uintptr_t)pc > (uintptr_t)(proto_bc(pt) + pt->sizebc))
     return;
-  limit = tvref(L->maxstack);
   top = caller + 1 + gc2_cur_topslot(pt, pc, 0, NULL);
-  if (top < L->top) top = L->top;
-  for (frame = frame_prev(caller); frame > bot; frame = frame_prev(frame)) {
-    if (tvisfunc(frame-1) && isluafunc(frame_func(frame))) {
-      TValue *end = frame + 1 + funcproto(frame_func(frame))->framesize;
-      if (end > top) top = end;
-    }
-  }
-  /* Open stack upvalues are ordered by descending slot. */
-  uv = lj_state_openupval_acq(L);
-  if (uv && uvval(gco2uv(uv)) >= top)
-    top = uvval(gco2uv(uv)) + 1;
-  while (top < limit) {
-    setnilV(top);
-    top++;
-  }
+  gc2_clear_stack_tail(L, frame_prev(caller), top);
 }
 
 static TValue *gc2_stack_scan_top(global_State *g, lua_State *L, int parked,

@@ -1,9 +1,35 @@
-/* An explicit collection can widen its next scan after a fixed Lua-to-C call. */
+/* A collection or native park can be followed by a wider stack scan. */
 #include <assert.h>
 #include <stdio.h>
 
 #include "lj_state.h"
 #include "../lib/lua_fixture_helpers.h"
+
+/* A popped value can outlive the frame which created it. Put the slot past
+** every caller frame, where a parked root scan will deliberately stop short. */
+static ptrdiff_t tail;
+
+static int seed_tail(lua_State *L)
+{
+  assert(lua_checkstack(L, 192));
+  lua_settop(L, 128);
+  lua_pushfstring(L, "dropped-%p", (void *)L);
+  tail = savestack(L, L->top - 1);
+  lua_settop(L, 0);
+  assert(tvisstr(restorestack(L, tail)));
+  return 0;
+}
+
+static int check_tail(lua_State *L)
+{
+  TValue *slot = restorestack(L, tail);
+  assert(slot > L->top && slot < tvref(L->maxstack));
+  if (lua_toboolean(L, 1))
+    assert(tvisnil(slot));
+  else
+    assert(tvisstr(slot));
+  return 0;
+}
 
 static int check_slots(lua_State *L)
 {
@@ -41,7 +67,28 @@ static void check_state(lua_State *L)
 {
   lua_register(L, "check_slots", check_slots);
   lua_register(L, "nested_call", nested_call);
+  lua_register(L, "seed_tail", seed_tail);
+  lua_register(L, "check_tail", check_tail);
   ljt_lua_dostring(L,
+    "local th = require('threading')\n"
+    "local ch, guard = th.channel(1), {token = 93}\n"
+    "local function read() return guard.token end\n"
+    "local function park(clear, ...)\n"
+    "  seed_tail()\n"
+    "  local value, why = ch:recv(...)\n"
+    "  check_tail(clear)\n"
+    "  assert(value == nil and why == 'timeout' and read() == 93)\n"
+    "  assert(ch:send(guard))\n"
+    "  seed_tail()\n"
+    "  local ok, reason = ch:send(guard, 0.005)\n"
+    "  check_tail(clear)\n"
+    "  assert(ok == nil and reason == 'timeout' and ch:recv() == guard)\n"
+    "  seed_tail()\n"
+    "  th.sleep(0)\n"
+    "  check_tail(clear)\n"
+    "end\n"
+    "park(true, 0.005)\n"
+    "nested_call(function() park(false, 0.005) end, false)\n"
     "local function fixed(collect, clear)\n"
     "  local obj, guard = {}, {token = 93}\n"
     "  local function read() return guard.token end\n"
