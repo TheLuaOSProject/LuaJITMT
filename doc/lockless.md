@@ -69,6 +69,13 @@ operations contend or let a stale wake authorize a new operation.
 | GC pacing, `lj_gc.h`, `lj_api.c` | The automatic threshold, public STOP and temporary finalizer pause share one word. Changing the live thread count never saves or restores pacing. A finalizer clears only its own pause. The pause percentage and allocation limit publish together. Each assist derives its budget from the current step multiplier. | Sole-mutator physical reclamation can exclude a new attachment. Shutdown waits for attached threads and in-flight admissions before freeing the heap. |
 | Allocation and retirement, `lj_arena.c`, `lj_tg.c` | Thread-local allocation, atomic bitmap transitions, sparse directory scans and batched thread retirement avoid one shared allocator lock. | Safe reuse needs readers to leave and active owners to pass a grace boundary. OS allocation, thread creation and deallocation have their own progress limits. |
 
+The main thread can take over a dead allocator only while other mutators
+and GC workers are absent. It tries metadata exclusion and checks existing
+readers before touching owner-private lists. If admission fails the dead
+allocator remains registered. During transfer, only incoming owned arenas
+need their free runs rebuilt. The destination keeps its bins and private
+bump interval. Suspending the transfer can still delay a new attachment.
+
 Hash insertion reserves capacity in one generation. A stopped writer can
 leave a debit or a nil-valued key there. A resize can retire the generation
 and recover capacity while the writer is stopped. Collectable stores retain

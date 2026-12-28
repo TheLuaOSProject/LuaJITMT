@@ -8108,19 +8108,27 @@ void lj_arena_alloc_clear_marks(TGAlloc *alloc)
   }
 }
 
+/* Add the free runs of the newly owned prefix to the existing bins.
+** Each arena must be absent from the bins before this scan. */
+static void arena_rebuild_owned_prefix(TGAlloc *alloc, uint32_t k,
+				       GCArena *stop)
+{
+  GCArena *a;
+  for (a = alloc->owned[k]; a != stop; a = lj_arena_next_acq(a)) {
+    ArenaRebuildFree rf;
+    rf.alloc = alloc;
+    rf.a = a;
+    rf.bump_cell = alloc->bump[k].a == a ? alloc->bump[k].cell : 0;
+    rf.bump_end = alloc->bump[k].a == a ? alloc->bump[k].end : 0;
+    lj_arena_scan_free_runs(a, arena_rebuild_free_run, &rf);
+  }
+}
+
 void lj_arena_alloc_rebuild_free_kind(TGAlloc *alloc, uint32_t k)
 {
   if (k < LJ_ARENA_NKINDS) {
-    GCArena *a;
     arena_clear_bins(alloc, k);
-    for (a = alloc->owned[k]; a != NULL; a = lj_arena_next_acq(a)) {
-      ArenaRebuildFree rf;
-      rf.alloc = alloc;
-      rf.a = a;
-      rf.bump_cell = alloc->bump[k].a == a ? alloc->bump[k].cell : 0;
-      rf.bump_end = alloc->bump[k].a == a ? alloc->bump[k].end : 0;
-      lj_arena_scan_free_runs(a, arena_rebuild_free_run, &rf);
-    }
+    arena_rebuild_owned_prefix(alloc, k, NULL);
   }
 }
 
@@ -8902,6 +8910,7 @@ uint32_t lj_arena_alloc_transfer(TGAlloc *dst, TGAlloc *src)
   progress_g = owner_tg ? owner_tg->gl : NULL;
   for (k = 0; k < LJ_ARENA_NKINDS; k++) {
     LJArenaBump *b = &src->bump[k];
+    GCArena *old_owned = dst->owned[k];
     uint32_t *plain_free_wake = k == LJ_ARENAK_PLAIN ?
       arena_alloc_plain_free_wake(dst) : NULL;
     uint32_t moved;
@@ -8920,6 +8929,11 @@ uint32_t lj_arena_alloc_transfer(TGAlloc *dst, TGAlloc *src)
     n += moved;
     src->owned[k] = NULL;
     la_store32_rel(&src->owned_count[k], 0);
+    /* Transfer prepends disjoint arenas. Existing destination runs and its
+    ** private bump retain their exact owner. Rebuilding them under the TG
+    ** reclamation gate would rescan the main heap on every worker exit.
+    ** NEEDSWEEP, quarantine and reclaimed lists publish runs on adoption. */
+    arena_rebuild_owned_prefix(dst, k, old_owned);
     moved = arena_transfer_list(&dst->needsweep[k], src->needsweep[k],
 				owner_tid, progress_g, plain_free_wake);
     arena_list_count_add(&dst->needsweep_count[k], moved);
@@ -8943,7 +8957,6 @@ uint32_t lj_arena_alloc_transfer(TGAlloc *dst, TGAlloc *src)
 	n++;
       }
     }
-    lj_arena_alloc_rebuild_free_kind(dst, k);
   }
   {
     GCArena *a = (GCArena *)la_xchgptr_acqrel(

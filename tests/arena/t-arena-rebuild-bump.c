@@ -342,7 +342,7 @@ static int test_tail(uint32_t flags)
 static int test_transfer(uint32_t flags)
 {
   Work dst, src;
-  Span *p, *q, *source, *half, *suffix;
+  Span *p, *q, *source, *half, *left, *right, *first, *second;
   BumpSnapshot saved;
   Coverage c;
   GCArena *source_arena;
@@ -352,7 +352,10 @@ static int test_transfer(uint32_t flags)
   int ok;
   init(&dst, flags); init(&src, flags);
   p = take(&dst, 1024); (void)take(&dst, 16);
-  q = take(&dst, 1024); (void)take(&dst, 16); exhaust(&dst);
+  q = take(&dst, 1024); (void)take(&dst, 16);
+  left = take(&dst, 128); right = take(&dst, 128);
+  (void)take(&dst, 16); exhaust(&dst);
+  drop(&dst, left); drop(&dst, right);
   drop(&dst, q); drop(&dst, p); half = take(&dst, 512); assert(half->p == p->p);
   source = take(&src, 1024); (void)take(&src, 16); drop(&src, source);
   source_arena = src.alloc.bump[src.kind].a;
@@ -361,6 +364,9 @@ static int test_transfer(uint32_t flags)
   saved = snapshot(&dst);
   assert(lj_arena_alloc_transfer(&dst.alloc, &src.alloc) == 1u);
   unchanged(&dst, &saved);
+  /* The destination's two adjacent runs keep their own boundaries.
+  ** A full rebuild on every transfer would coalesce and rewrite them. */
+  assert(lj_arena_state(lj_arena_of(right->p), lj_arena_cellof(right->p)) == 1u);
   assert(src.alloc.owned[src.kind] == NULL && src.alloc.bump[src.kind].a == NULL);
   assert(src.alloc.bump[src.kind].cell == 0 && src.alloc.bump[src.kind].end == 0);
   assert(lj_arena_alloc_owned_count_acq(&src.alloc, src.kind) == 0u);
@@ -373,20 +379,21 @@ static int test_transfer(uint32_t flags)
   assert(arenas == 2u);
   c = coverage(&dst); ok = c.available == c.expected;
   assert(take(&dst, 512)->p == p->p + 512);
-  suffix = take(&dst, 1024); ok &= suffix->p == q->p;
   /* Drain the transferred original tail by real allocations, then require
-  ** the exact source free block. No new mapping is needed at either end. */
+  ** both exact 1024-byte holes. Either arena can be first in the large bin. */
   for (offset = 0; offset < tail_bytes;) {
     size_t bytes = tail_bytes - offset;
     Span *s;
     if (bytes > LJ_HUGE_THRESHOLD) bytes = LJ_HUGE_THRESHOLD;
     s = take(&dst, bytes); ok &= s->p == source_tail + offset; offset += bytes;
   }
-  ok &= take(&dst, 1024)->p == source->p &&
+  first = take(&dst, 1024); second = take(&dst, 1024);
+  ok &= ((first->p == q->p && second->p == source->p) ||
+         (first->p == source->p && second->p == q->p)) &&
         lj_arena_alloc_owned_count_acq(&dst.alloc, dst.kind) == arenas;
-  printf("transfer kind=%s free_cells=%u/%u destination_suffix=%d "
+  printf("transfer kind=%s free_cells=%u/%u "
          "arenas=%u->%u %s\n", flags ? "traversable" : "plain",
-         c.available, c.expected, suffix->p == q->p, arenas,
+         c.available, c.expected, arenas,
          lj_arena_alloc_owned_count_acq(&dst.alloc, dst.kind), ok ? "PASS" : "FAIL");
   lj_arena_alloc_fini(&src.alloc); finish(&dst); return ok;
 }
