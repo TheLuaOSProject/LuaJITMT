@@ -967,9 +967,15 @@ static LJ_AINLINE uint32_t jit_token_tid_l(lua_State *L, jit_State *J)
 int lj_jit_token_try(jit_State *J)
 {
   global_State *g = J2G(J);
-  TGState *tg = J2TG(J);
-  uint32_t tid = tg ? lj_tg_tid_acq(tg) : 0;
+  TGState *tg;
+  uint32_t tid;
   uint32_t expect = 0;
+  /* Retain shared ownership of this cache line while a compiler or its
+  ** callback reservation is busy. Only zero authorizes the ownership CAS. */
+  if (jit_owner_word_acq(g) != 0)
+    return 0;
+  tg = J2TG(J);
+  tid = tg ? lj_tg_tid_acq(tg) : 0;
   if (tid == 0)
     return 0;
   return jit_token_cas(g, &expect, tid);
@@ -978,8 +984,11 @@ int lj_jit_token_try(jit_State *J)
 int lj_jit_token_try_l(lua_State *L, jit_State *J)
 {
   global_State *g = J2G(J);
-  uint32_t tid = jit_token_tid_l(L, J);
+  uint32_t tid;
   uint32_t expect = 0;
+  if (jit_owner_word_acq(g) != 0)
+    return 0;
+  tid = jit_token_tid_l(L, J);
   return tid != 0 && jit_token_cas(g, &expect, tid);
 }
 

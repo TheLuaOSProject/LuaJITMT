@@ -2899,6 +2899,13 @@ assert(util.traceinfo(1), "SNEW readiness loop did not trace")
     description = "color-state JIT GC-step pacing behavior",
     run = function(t)
       clean_build(t)
+      if jit.os == "Linux" and t.target_arch == "x64" then
+        build_and_run_c(t, t:tmp("lj_t-jit-exit-pacing"),
+                        "jit/t-jit-exit-pacing.c", {
+          build = false, timeout = "15s",
+          libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_tg_any_jit_active" }
+        })
+      end
       luajit_code(t, [=[
 local util = require("jit.util")
 jit.opt.start("hotloop=1","hotexit=1")

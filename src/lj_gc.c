@@ -4188,11 +4188,22 @@ void lj_gc2_freeall(global_State *g)
 }
 
 #if LJ_HASJIT
-static int gc_jit_phase_threshold_exit_due(global_State *g)
+/* Test whether GC owes an exit before consulting the active JIT census.
+** The current carrier can prove a positive result without borrowing
+** registry slots from every mutator it would otherwise have to visit. */
+static int gc_jit_active_for_exit(global_State *g)
+{
+#if LJ_DISPATCH_TG_ONLY
+  TGState *tg = G2TG(g);
+  if (tg && lj_tg_jit_active_acq(tg))
+    return 1;
+#endif
+  return lj_tg_any_jit_active(g);
+}
+
+static int gc_jit_phase_threshold_due(global_State *g)
 {
   uint32_t phase;
-  if (!lj_tg_any_jit_active(g))
-    return 0;
   if (!lj_gc2_jit_entry_open(g))
     return 1;
   phase = gc2_phase_acq(g);
@@ -4204,10 +4215,15 @@ static int gc_jit_phase_threshold_exit_due(global_State *g)
     lj_gc_total_load(g) >= lj_gc_threshold_load(g);
 }
 
+static int gc_jit_phase_threshold_exit_due(global_State *g)
+{
+  return gc_jit_phase_threshold_due(g) && gc_jit_active_for_exit(g);
+}
+
 int lj_gc2_jit_needs_exit(global_State *g)
 {
-  return gc_jit_phase_threshold_exit_due(g) ||
-	 (lj_tg_any_jit_active(g) && gc_hard_assist_due_jit(g));
+  return (gc_jit_phase_threshold_due(g) || gc_hard_assist_due_jit(g)) &&
+	 gc_jit_active_for_exit(g);
 }
 #else
 #define lj_gc2_jit_needs_exit(g)	0
