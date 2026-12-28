@@ -877,7 +877,12 @@ static void str_resize(lua_State *L, MSize newmask, const StrTabHdr *source)
   if (!lj_gc2_smr_read_try(g))
     return;
   oldhdr = lj_str_tabh_acq(g);
-  if (source && (oldhdr != source || newmask != (oldhdr->mask << 1) + 1u)) {
+  /* Do not allocate a directory for an opportunistic grow that cannot
+  ** claim this generation. Each count refill retries after a sweep or
+  ** nested reader leaves. Recheck the claim after allocation below. */
+  if (source && (oldhdr != source || newmask != (oldhdr->mask << 1) + 1u ||
+                 (lj_str_topology_acq(oldhdr) & ~LJ_STRTAB_TOPO_SECOND) != 0 ||
+                 lj_tg_strtab_active_depth_acq(L2TG(L)) != 0)) {
     lj_gc2_smr_read_leave(g);
     return;
   }

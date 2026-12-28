@@ -40,10 +40,10 @@
 #include "lj_cdata.h"
 #include "lj_clib.h"
 #endif
-#include "lj_trace.h"
 #include "lj_arena.h"
 
 #define GCACTIVEAUTOSTEPS	64u
+#define GCAUTOSTRBATCHES	16u
 
 static GCSize gc_step_debt_quantum(global_State *g)
 {
@@ -4230,6 +4230,7 @@ static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
   int drove = 0;
   int done = 0;
   int mark_dispatch_yield = 0;
+  uint32_t string_batches = 0;
   if (step_limit == 0)
     step_limit = 1;
   setvmstate(g, GC);
@@ -4244,6 +4245,16 @@ static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
       if (finished >= sweep_limit)
 	break;
       sweep_limit -= (uint32_t)finished;
+      /* Directory walks can fill a whole worker batch without finishing
+      ** an arena. Limit automatic turns spent tagging or unlinking so
+      ** allocation can resume between batches. Acquisition and grace
+      ** epochs still use the ordinary step budget. */
+      if (gc2_sweep_bridge_ready_acq(g)) {
+        uint32_t strphase = lj_str_sweep_phase_acq(g);
+        if ((strphase == LJ_STR_SWEEP_TAG || strphase == LJ_STR_SWEEP_UNLINK) &&
+            string_batches++ >= GCAUTOSTRBATCHES)
+          break;
+      }
     }
     if (phase == LJ_GC2_IDLE && gc2_cycle_leader_acq(g) == 0 &&
 	!threshold_step)

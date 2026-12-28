@@ -350,6 +350,49 @@ static void pause_moved_string(lua_State *L, GCstr *s, StrCanonRec *rec,
     test_sleep_without_tg(100000);
 }
 
+/* A sweep stabilizes the table but leaves insertions live. Each new
+** count block must avoid allocating a replacement it cannot publish. */
+static void exercise_growth_during_sweep(void)
+{
+  lua_State *L = luaL_newstate();
+  PausedTopology pause = { 0 };
+  global_State *g;
+  StrTabHdr *hdr;
+  MSize i, mask;
+  const char *identity;
+  assert(L);
+  lua_gc(L, LUA_GCSTOP, 0);
+  g = G(L);
+  hdr = lj_str_tabh_acq(g);
+  mask = hdr->mask;
+  pause.observer = L;
+  paused_topology = &pause;
+  lj_str_test_set_canon_hook(pause_moved_string);
+  assert(lj_str_sweep_claim(L, hdr));
+  for (i = 0; i <= mask; i++) {
+    char bytes[48];
+    int len = snprintf(bytes, sizeof(bytes), "sweep-growth-%08x", i);
+    assert(len > 0 && (size_t)len < sizeof(bytes));
+    lua_pushlstring(L, bytes, (size_t)len);
+    lua_pop(L, 1);
+  }
+  lj_str_flush_num_credit(g, L2TG(L));
+  assert(lj_str_num_acq(g) > mask);
+  lua_pushliteral(L, "sweep-growth-held");
+  identity = lua_tostring(L, -1);
+  assert(lj_str_tabh_acq(g) == hdr && pause.allocations == 0);
+  lj_str_sweep_release(hdr);
+
+  lj_str_flush_num_credit(g, L2TG(L));
+  lua_pushliteral(L, "sweep-growth-retry");
+  assert(lj_str_mask_acq(g) == (mask << 1) + 1u && pause.allocations == 1);
+  lua_pushliteral(L, "sweep-growth-held");
+  assert(lua_tostring(L, -1) == identity);
+  lj_str_test_set_canon_hook(NULL);
+  paused_topology = NULL;
+  lua_close(L);
+}
+
 static void *move_string_worker(void *ud)
 {
   PausedTopology *p = (PausedTopology *)ud;
@@ -1508,6 +1551,7 @@ int main(void)
   (void)lua_gc(L, LUA_GCSTOP, 0);
   exercise_canonical_quarantine(L);
   lua_close(L);
+  exercise_growth_during_sweep();
   exercise_paused_topology_hits();
   exercise_paused_allocation_pressure();
   exercise_stale_growth(1);
