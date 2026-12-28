@@ -1707,7 +1707,7 @@ static int thr_main_claim(lua_State *L, int closing)
   if (L->cframe != NULL ||
       lj_tg_in_native_acq(tg) != 0 || lj_tg_tab_read_depth_acq(tg) != 0 ||
       lj_tg_strtab_active_depth_acq(tg) != 0 ||
-      lj_tg_strq_active_depth_acq(tg) != 0 ||
+      lj_tg_strq_active_bucket_acq(tg) != NULL ||
       lj_tg_lexstate_acq(tg) != NULL || lj_tg_jit_active_acq(tg) ||
 #if LJ_HASJIT
       !lj_jit_event_sessions_detach_ready(tg) ||

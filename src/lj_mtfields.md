@@ -40,6 +40,7 @@ and the reasons for retaining them.
 | g->str.num | conservative string count | range fetch_add rlx; free/credit flush fetch_sub acq_rel; readers acq |
 | g->str.id | string ID range allocator | range fetch_add rlx; gaps are allowed |
 | g->str.second | secondary-hash table flag | store rel under table claim; readers acq |
+| TG.strq_active_bucket | exact quarantine bucket metadata pin | store rel and fence seq before the first bucket load; clear rel after the last record access; reclaimer fences after unlink and scans acq before reuse; directory tiers persist until close |
 | J->tracev / TraceVec.slot[i] | RCU vector + publish-once slots | vector store rel / load acq. Slot store rel after mcode sync / load acq. Under a contended recorder a numeric flush can linearize at a vacant or unpublished slot, or at a retained body that has already relinquished the number. It validates the directory generation and keeps the normal transaction for an inconclusive observation or a body that still owns the number. |
 | J->L | recorder-token owner pointer | store rel / load acq; only unchanged token owner may restore or clear |
 | J->activemcode | preowned active-mcode retirement records | CAS rel/acq; batch exchange at full flush; raw nodes marked from JIT roots |

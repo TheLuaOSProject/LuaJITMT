@@ -72,7 +72,7 @@ static void force_cancel(lua_State *L, GCstr *s, StrCanonRec *rec,
                          uint32_t stage)
 {
   (void)s;
-  if (stage == LJ_STR_TEST_CANON_Q_PINNED_BEFORE_PUBLISH) {
+  if (stage == LJ_STR_TEST_CANON_Q_BEFORE_PUBLISH) {
     claimed_main = lj_str_tabh_acq(G(L));
     assert(lj_str_sweep_claim(L, claimed_main));
     cancelled = rec;

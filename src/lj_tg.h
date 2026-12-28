@@ -330,9 +330,7 @@ struct TGState {
   StrTabHdr *strtab_active_hdr;
   uint32_t strtab_active_depth;
   uint64_t strtab_active_epoch;  /* GC2 epoch of outermost table read pin. */
-  StrCanonHdr *strq_active_hdr;
-  uint32_t strq_active_depth;
-  uint64_t strq_active_epoch;  /* GC2 epoch of outermost quarantine pin. */
+  StrCanonRec **strq_active_bucket;  /* Retains one quarantine record chain. */
   uint32_t tab_read_depth;
   uint64_t tab_read_epoch;  /* GC2 epoch of outermost long table-vector read. */
   StrID strid_next;
@@ -615,37 +613,16 @@ static LJ_AINLINE void lj_tg_strtab_active_epoch_rel(TGState *tg,
   la_store64_rel(&tg->strtab_active_epoch, epoch);
 }
 
-static LJ_AINLINE StrCanonHdr *lj_tg_strq_active_hdr_acq(const TGState *tg)
+static LJ_AINLINE StrCanonRec **lj_tg_strq_active_bucket_acq(const TGState *tg)
 {
-  return (StrCanonHdr *)la_loadptr_acq((void *const *)&tg->strq_active_hdr);
+  return (StrCanonRec **)la_loadptr_acq(
+    (void *const *)&tg->strq_active_bucket);
 }
 
-static LJ_AINLINE void lj_tg_strq_active_hdr_rel(TGState *tg,
-						  StrCanonHdr *hdr)
+static LJ_AINLINE void lj_tg_strq_active_bucket_rel(TGState *tg,
+						  StrCanonRec **bucket)
 {
-  la_storeptr_rel((void **)&tg->strq_active_hdr, hdr);
-}
-
-static LJ_AINLINE uint32_t lj_tg_strq_active_depth_acq(const TGState *tg)
-{
-  return la_load32_acq(&tg->strq_active_depth);
-}
-
-static LJ_AINLINE void lj_tg_strq_active_depth_rel(TGState *tg,
-						    uint32_t depth)
-{
-  la_store32_rel(&tg->strq_active_depth, depth);
-}
-
-static LJ_AINLINE uint64_t lj_tg_strq_active_epoch_acq(const TGState *tg)
-{
-  return la_load64_acq(&tg->strq_active_epoch);
-}
-
-static LJ_AINLINE void lj_tg_strq_active_epoch_rel(TGState *tg,
-							    uint64_t epoch)
-{
-  la_store64_rel(&tg->strq_active_epoch, epoch);
+  la_storeptr_rel((void **)&tg->strq_active_bucket, bucket);
 }
 
 static LJ_AINLINE uint32_t lj_tg_tab_read_depth_acq(const TGState *tg)

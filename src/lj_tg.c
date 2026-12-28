@@ -325,9 +325,7 @@ static void tg_init_common(global_State *g, TGState *tg, lua_State *L)
   tg->strtab_active_hdr = NULL;
   tg->strtab_active_depth = 0;
   tg->strtab_active_epoch = 0;
-  tg->strq_active_hdr = NULL;
-  tg->strq_active_depth = 0;
-  tg->strq_active_epoch = 0;
+  tg->strq_active_bucket = NULL;
   tg->tab_read_depth = 0;
   tg->tab_read_epoch = 0;
   tg->strid_next = 0;
@@ -878,7 +876,7 @@ void lj_tg_detach(global_State *g, TGState *tg)
   ** leak and cannot be recovered by publishing DEAD. */
   if (lj_tg_tab_read_depth_acq(tg) != 0 || lj_tg_lexstate_acq(tg) != NULL ||
       lj_tg_strtab_active_depth_acq(tg) != 0 ||
-      lj_tg_strq_active_depth_acq(tg) != 0 ||
+      lj_tg_strq_active_bucket_acq(tg) != NULL ||
       la_loadptr_acq((void *const *)&tg->str_source_pin) != NULL)
     abort();
   /* DETACHING closes lifecycle publication before the first descriptor root

@@ -70,7 +70,7 @@ typedef struct CanonRaceCtx {
   TGState *worker_tg;
   GCstr *s;
   StrCanonRec *rec;
-  StrCanonHdr *qhdr;
+  StrCanonRec **qbucket;
   int driver_top;
   uint32_t pause_stage;
   uint32_t reached;
@@ -812,12 +812,9 @@ static void canonical_race_hook(lua_State *L, GCstr *s, StrCanonRec *rec,
     return;
   assert(rec != NULL);
   ctx->rec = rec;
-  if (stage == LJ_STR_TEST_CANON_Q_PINNED_BEFORE_PUBLISH ||
-      stage == LJ_STR_TEST_CANON_Q_BODY_HELD) {
-    ctx->qhdr = lj_tg_strq_active_hdr_acq(L2TG(L));
-    assert(ctx->qhdr != NULL);
-    assert(lj_tg_strq_active_depth_acq(L2TG(L)) != 0);
-  }
+  ctx->qbucket = rec->bucket;
+  if (stage == LJ_STR_TEST_CANON_Q_BODY_HELD)
+    assert(lj_tg_strq_active_bucket_acq(L2TG(L)) == ctx->qbucket);
   la_store32_rel(&ctx->reached, 1);
   while (la_load32_acq(&ctx->release) == 0)
     test_sleep_without_tg(100000);
@@ -837,9 +834,7 @@ static void *canonical_race_worker(void *arg)
     ctx->result = lj_str_new(L, strdata(ctx->s), ctx->s->len) == ctx->s;
   else
     ctx->result = lj_str_test_quarantine_detach(L, ctx->s);
-  ctx->active_cleared =
-    lj_tg_strq_active_hdr_acq(ctx->worker_tg) == NULL &&
-    lj_tg_strq_active_depth_acq(ctx->worker_tg) == 0;
+  ctx->active_cleared = lj_tg_strq_active_bucket_acq(ctx->worker_tg) == NULL;
   lj_threading_detach(L, 1);
   la_store32_rel(&ctx->done, 1);
   return NULL;
@@ -895,6 +890,70 @@ static int canonical_qbucket_contains(StrCanonHdr *hdr, StrCanonRec *want)
   return 0;
 }
 
+static StrCanonRec *close_quarantine_fixture(lua_State *L, StrCanonHdr *hdr,
+                                            MSize index, int same_bucket)
+{
+  char bytes[LJ_HUGE_THRESHOLD + 1u];
+  global_State *g = G(L);
+  GCstr *s;
+  unsigned i = 0;
+  memset(bytes, 'q', sizeof(bytes));
+  do {
+    snprintf(bytes, 9, "%08x", i++);
+  } while (((lj_str_test_hash(g, bytes, sizeof(bytes)) & hdr->mask) == index) !=
+           same_bucket);
+  s = lj_str_new(L, bytes, sizeof(bytes));
+  assert(lj_str_test_quarantine_detach(L, s));
+  assert(lj_str_test_quarantine_close(g, s));
+  return lj_str_canon_record(lj_str_canon_acq(s));
+}
+
+static void exercise_quarantine_bucket_grace(void)
+{
+  lua_State *L = luaL_newstate();
+  global_State *g;
+  StrCanonHdr *hdr;
+  StrCanonRec *same, *other;
+  GCstr *key, *same_body, *other_body;
+  CanonRaceCtx ctx;
+  LJThr worker;
+  uint64_t completed;
+  MSize index;
+  assert(L != NULL);
+  g = G(L);
+  (void)lua_gc(L, LUA_GCSTOP, 0);
+  hdr = lj_str_qtabh_acq(g);
+  key = lj_str_newlit(L, "quarantine reader keeps this bucket");
+  index = key->hash & hdr->mask;
+  same = close_quarantine_fixture(L, hdr, index, 1);
+  same_body = lj_str_body_retired_str_acq(same);
+  other = close_quarantine_fixture(L, hdr, index, 0);
+  other_body = lj_str_body_retired_str_acq(other);
+  assert(lj_str_test_quarantine_detach(L, key));
+  canonical_race_start(&ctx, L, key, LJ_STR_TEST_CANON_Q_BODY_HELD, &worker);
+  assert(ctx.qbucket == same->bucket && ctx.qbucket != other->bucket);
+
+  /* Model two completed grace periods while an exact bucket remains pinned.
+  ** The reader can still reach metadata in its own chain. Neither that pin
+  ** nor the exact lease on key retains the unrelated huge string. */
+  completed = lj_gc2_retire_epoch(g) + LJ_GC2_GRACE_EPOCHS;
+  (void)lj_gc2_reclaim_retired(g, completed);
+  assert(la_load32_acq(&same->status) & LJ_STR_CANONREC_Q_UNLINKED);
+  assert(la_load32_acq(&other->status) & LJ_STR_CANONREC_Q_UNLINKED);
+  (void)lj_gc2_reclaim_retired(g, completed);
+  assert(lj_gc2_mem_registered_known(g, same));
+  assert(lj_gc2_mem_registered_known(g, same_body));
+  assert(!lj_gc2_mem_registered_known(g, other));
+  assert(!lj_gc2_mem_registered_known(g, other_body));
+
+  canonical_race_finish(&ctx, &worker);
+  (void)lj_gc2_reclaim_retired(g, completed);
+  assert(!lj_gc2_mem_registered_known(g, same));
+  assert(!lj_gc2_mem_registered_known(g, same_body));
+  assert(lj_str_newlit(L, "quarantine reader keeps this bucket") == key);
+  lua_close(L);
+}
+
 static void exercise_canonical_quarantine(lua_State *L)
 {
   static const char publish_prefix[] =
@@ -947,15 +1006,14 @@ static void exercise_canonical_quarantine(lua_State *L)
   assert(lj_arena_ishuge(lj_arena_of(spublish)));
   assert(lj_str_canon_acq(spublish) == LJ_STR_CANON_LIVE);
   canonical_race_start(&ctx, L, spublish,
-	LJ_STR_TEST_CANON_Q_PINNED_BEFORE_PUBLISH, &worker);
+	LJ_STR_TEST_CANON_Q_BEFORE_PUBLISH, &worker);
   assert(ctx.rec != NULL);
-  assert(ctx.qhdr == oldhdr);
-  assert(!canonical_qbucket_contains(ctx.qhdr, ctx.rec));
+  assert(ctx.qbucket == &oldhdr->bucket[spublish->hash & oldmask]);
+  assert(!canonical_qbucket_contains(oldhdr, ctx.rec));
   assert(la_load32_acq(&ctx.rec->status) == LJ_STR_CANONREC_LIST_ONLY);
   assert(lj_str_canon_acq(spublish) == LJ_STR_CANON_LIVE);
   assert(ctx.worker_tg != NULL);
-  assert(lj_tg_strq_active_hdr_acq(ctx.worker_tg) == oldhdr);
-  assert(lj_tg_strq_active_depth_acq(ctx.worker_tg) == 1u);
+  assert(lj_tg_strq_active_bucket_acq(ctx.worker_tg) == NULL);
   assert(lj_str_quarantine_resize(L, (oldmask << 1) + 1u));
   assert(lj_str_quarantine_resize(L, (oldmask << 2) + 3u));
   assert(lj_str_qtabh_acq(g)->older->older == oldhdr);
@@ -1015,7 +1073,7 @@ static void exercise_canonical_quarantine(lua_State *L)
 		       &worker);
   assert(lj_arena_hugetab_lookup(&L2TG(L)->huge, spublish, &huge));
   assert(huge.readers != 0);
-  assert(lj_str_quarantine_resize(L, (ctx.qhdr->mask << 1) + 1u));
+  assert(lj_str_quarantine_resize(L, (lj_str_qtabh_acq(g)->mask << 1) + 1u));
   assert(lj_str_new(L, strdata(spublish), spublish->len) == spublish);
   canonical_race_finish(&ctx, &worker);
   assert(lj_arena_hugetab_lookup(&L2TG(L)->huge, spublish, &huge));
@@ -1551,6 +1609,7 @@ int main(void)
   (void)lua_gc(L, LUA_GCSTOP, 0);
   exercise_canonical_quarantine(L);
   lua_close(L);
+  exercise_quarantine_bucket_grace();
   exercise_growth_during_sweep();
   exercise_paused_topology_hits();
   exercise_paused_allocation_pressure();

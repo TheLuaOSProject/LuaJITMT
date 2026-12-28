@@ -416,60 +416,6 @@ static int strtab_active_on_hdr(global_State *g, StrTabHdr *hdr)
   return strtab_active_on_hdr_before(g, hdr, UINT64_MAX);
 }
 
-static void strq_active_enter(TGState *tg, StrCanonHdr *hdr)
-{
-  uint32_t depth = lj_tg_strq_active_depth_acq(tg);
-  if (depth == 0) {
-    lj_tg_strq_active_hdr_rel(tg, hdr);
-    lj_tg_strq_active_epoch_rel(tg, gc2_hs_epoch_acq(tg->gl));
-  } else {
-    lj_assertX(lj_tg_strq_active_hdr_acq(tg) == hdr,
-	       "nested canonical quarantine enter changed header");
-  }
-  lj_tg_strq_active_depth_rel(tg, depth + 1u);
-}
-
-static void strq_active_leave(TGState *tg, StrCanonHdr *hdr)
-{
-  uint32_t depth = lj_tg_strq_active_depth_acq(tg);
-  lj_assertX(depth != 0, "bad canonical quarantine active depth");
-  lj_assertX(lj_tg_strq_active_hdr_acq(tg) == hdr,
-	     "canonical quarantine active header mismatch");
-  depth--;
-  lj_tg_strq_active_depth_rel(tg, depth);
-  if (depth == 0)
-    lj_tg_strq_active_hdr_rel(tg, NULL);
-}
-
-/* The pin protects record metadata. Every directory is retained for the life
-** of the universe, so a concurrent grow cannot invalidate a bucket address. */
-static StrCanonHdr *strq_try_pin(global_State *g, TGState *tg)
-{
-  StrCanonHdr *hdr = lj_str_qtabh_acq(g);
-  if (!tg || !hdr || lj_tg_strq_active_depth_acq(tg))
-    return NULL;
-  strq_active_enter(tg, hdr);
-  la_fence_seq();
-  return hdr;
-}
-
-static StrCanonHdr *strq_enter(lua_State *L, global_State *g)
-{
-  TGState *tg = L2TG(L);
-  StrCanonHdr *hdr = lj_tg_strq_active_depth_acq(tg) ?
-    lj_tg_strq_active_hdr_acq(tg) : lj_str_qtabh_acq(g);
-  if (hdr) {
-    strq_active_enter(tg, hdr);
-    la_fence_seq();
-  }
-  return hdr;
-}
-
-static void strq_leave(lua_State *L, StrCanonHdr *hdr)
-{
-  strq_active_leave(L2TG(L), hdr);
-}
-
 static int strtab_topology_claim(StrTabHdr *hdr, MSize state)
 {
   uintptr_t expect = lj_str_topology_acq(hdr);
@@ -1275,18 +1221,18 @@ int lj_str_gc2_rescue_held(GCstr *s, StrCanonRec *expected)
 }
 
 /* Consult the authoritative secondary canonical directory after a true main
-** table miss. The pin retains records in the sampled generation. An exact
+** table miss. The bucket pin retains the metadata for this chain. An exact
 ** body lease holds a candidate while inspecting its header and bytes.
 ** A losing body admission cannot certify absence: interning must retry after
 ** releasing any main-table pin. */
-static GCstr *strcanon_lookup_bucket(lua_State *L, StrCanonHdr *hdr,
+static GCstr *strcanon_lookup_bucket(lua_State *L, StrCanonRec **bucket,
                                      const char *str, MSize len,
                                      StrHash hash, int *retry)
 {
   global_State *g = G(L);
   StrCanonRec *rec;
   GCstr *found = NULL;
-  for (rec = lj_str_qbucket_acq(&hdr->bucket[hash & hdr->mask]);
+  for (rec = lj_str_qbucket_acq(bucket);
        rec != NULL;
        rec = lj_str_qnext_acq(rec)) {
     GCstr *s;
@@ -1335,16 +1281,24 @@ static GCstr *strcanon_lookup(lua_State *L, const char *str, MSize len,
                              StrHash hash, int *retry)
 {
   global_State *g = G(L);
-  StrCanonHdr *pin, *tier;
+  TGState *tg = L2TG(L);
+  StrCanonHdr *tier;
   GCstr *found = NULL;
   *retry = 0;
-  if (lj_str_qcount_acq(g) == 0 || !(pin = strq_enter(L, g)))
+  if (lj_str_qcount_acq(g) == 0)
     return NULL;
   for (tier = lj_str_qtabh_acq(g); tier; tier = tier->older) {
-    found = strcanon_lookup_bucket(L, tier, str, len, hash, retry);
+    StrCanonRec **bucket = &tier->bucket[hash & tier->mask];
+    /* All tiers remain allocated until close. Pin just this chain before
+    ** sampling its first edge. The walk does not allocate or call Lua. */
+    lj_assertG(lj_tg_strq_active_bucket_acq(tg) == NULL,
+               "nested canonical quarantine bucket read");
+    lj_tg_strq_active_bucket_rel(tg, bucket);
+    la_fence_seq();
+    found = strcanon_lookup_bucket(L, bucket, str, len, hash, retry);
+    lj_tg_strq_active_bucket_rel(tg, NULL);
     if (found || *retry) break;
   }
-  strq_leave(L, pin);
   return found;
 }
 
@@ -2101,11 +2055,12 @@ static void strq_preserve_body(global_State *g, GCstr *s)
 
 /* The incoming bucket address is published with the record. Unlink can
 ** always find it even if another TG installed newer tiers in the meantime. */
-static void strq_publish(StrCanonHdr *hdr, StrCanonRec *rec)
+static void strq_publish(StrCanonRec *rec)
 {
-  StrCanonRec **bucket = &hdr->bucket[rec->hash & hdr->mask];
+  StrCanonRec **bucket = rec->bucket;
   StrCanonRec *head = lj_str_qbucket_acq(bucket);
-  rec->bucket = bucket;
+  /* A publisher only copies the observed head address into its own record.
+  ** Even if that address is reused, the CAS chains the live bucket head. */
   do {
     lj_str_qnext_rel(rec, head);
   } while (!lj_str_qbucket_cas(bucket, &head, rec));
@@ -2115,12 +2070,12 @@ static void strq_publish(StrCanonHdr *hdr, StrCanonRec *rec)
 static void strcanon_bucket_publish(lua_State *L, global_State *g,
 				    StrCanonRec *rec)
 {
-  StrCanonHdr *hdr = strq_enter(L, g);
+  StrCanonHdr *hdr = lj_str_qtabh_acq(g);
   lj_assertG(hdr != NULL, "canonical quarantine is not initialized");
+  rec->bucket = &hdr->bucket[rec->hash & hdr->mask];
   str_test_canon(L, lj_str_body_retired_str_acq(rec), rec,
-		 LJ_STR_TEST_CANON_Q_PINNED_BEFORE_PUBLISH);
-  strq_publish(hdr, rec);
-  strq_leave(L, hdr);
+		 LJ_STR_TEST_CANON_Q_BEFORE_PUBLISH);
+  strq_publish(rec);
 }
 
 int lj_str_test_quarantine_detach(lua_State *L, GCstr *s)
@@ -2143,8 +2098,8 @@ int lj_str_test_quarantine_detach(lua_State *L, GCstr *s)
   rec = str_body_retire_new(g, s, hdr);
   if (!rec)
     return 0;
-  /* Establish durable metadata ownership before the Q-header pin can wait or
-  ** service a safepoint. LIST_ONLY never owns the still-main-linked body. */
+  /* Establish durable metadata ownership before publishing the reservation.
+  ** LIST_ONLY never owns the still-main-linked body. */
   la_store32_rel(&rec->status, LJ_STR_CANONREC_LIST_ONLY);
   lj_str_body_retired_epoch_rel(rec, lj_gc2_retire_epoch(g));
   str_body_retired_push(g, rec);
@@ -2348,18 +2303,16 @@ static uint32_t str_sweep_unlink_active(global_State *g, StrTabHdr *mainhdr,
   MSize count;
   uintptr_t canon = LJ_STR_CANON_CANDIDATE, active, next, current;
 
-  qhdr = strq_try_pin(g, tg);
+  qhdr = lj_str_qtabh_acq(g);
   if (!qhdr)
     goto keep;
   rec = str_body_retire_new(g, s, mainhdr);
-  if (!rec) {
-    strq_active_leave(tg, qhdr);
+  if (!rec)
     goto keep;
-  }
+  rec->bucket = &qhdr->bucket[rec->hash & qhdr->mask];
   la_store32_rel(&rec->status, LJ_STR_CANONREC_LIST_ONLY);
   str_body_retired_push(g, rec);
-  strq_publish(qhdr, rec);
-  strq_active_leave(tg, qhdr);
+  strq_publish(rec);
 
   active = lj_str_canon_pack(rec, LJ_STR_CANON_QACTIVE);
   if (!lj_str_canon_cas(s, &canon, active)) {
@@ -2859,37 +2812,30 @@ static void strq_count_remove(global_State *g)
 ** reader of the removed record keeps its successor through the unlink grace. */
 static int strq_unlink(global_State *g, StrCanonRec *rec)
 {
-  TGState *tg = lj_thr_get_tg_fallback(g);
-  StrCanonHdr *hdr = strq_try_pin(g, tg);
-  StrCanonRec **link, *cur;
-  int unlinked;
-  if (!hdr)
-    return 0;
-  link = rec->bucket;
+  StrCanonRec **link = rec->bucket;
+  StrCanonRec *cur;
   while ((cur = lj_str_qbucket_acq(link)) != NULL && cur != rec)
     link = &cur->qnext;
   if (LJ_UNLIKELY(cur != rec)) {
     lj_assertG(0, "canonical quarantine lost a linked record");
     abort();
   }
-  unlinked = lj_str_qbucket_cas(link, &cur, lj_str_qnext_acq(rec));
-  strq_active_leave(tg, hdr);
-  return unlinked;
+  return lj_str_qbucket_cas(link, &cur, lj_str_qnext_acq(rec));
 }
 
 static int strq_readers_visit(global_State *g, TGState *tg, void *ud)
 {
-  UNUSED(g); UNUSED(ud);
-  return lj_tg_strq_active_depth_acq(tg) != 0;
+  UNUSED(g);
+  return lj_tg_strq_active_bucket_acq(tg) == ud;
 }
 
-static int strq_readers_active(global_State *g)
+static int strq_readers_active(global_State *g, StrCanonRec **bucket)
 {
   /* Pair with the reader fence before its first bucket load. A reader not
   ** observed by this scan must observe the already-published unlink. */
   la_fence_seq();
-  return strq_readers_visit(g, g->main_tg, NULL) ||
-    lj_tg_visit_live(g, strq_readers_visit, NULL) != 0;
+  return strq_readers_visit(g, g->main_tg, bucket) ||
+    lj_tg_visit_live(g, strq_readers_visit, bucket) != 0;
 }
 
 /* Publish the rescued body to the current main generation. Older chain
@@ -2982,7 +2928,7 @@ static int strq_retire_record(global_State *g, StrCanonRec *rec,
     return 0;
   }
   if (!str_retire_grace(completed, la_load64_acq(&rec->q_unlink_epoch)) ||
-      strq_readers_active(g))
+      strq_readers_active(g, rec->bucket))
     return 0;
   if (owns_body) {
     LJGCDestructCtx dctx;
