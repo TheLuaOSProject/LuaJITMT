@@ -838,7 +838,7 @@ return function(add)
 
   add({
     name = "m6_jit_hotcount_generation",
-    description = "generation-aware TG-local JIT hotcount reset",
+    description = "TG-local hotcount resets and concurrent JIT option updates",
     run = function(t)
       local flags = gc2_test_cflags
       if jit.os == "OSX" and jit.arch == "arm64" then
@@ -852,6 +852,10 @@ return function(add)
                         build = false, clean = false, timeout = "30s",
                         cflags = flags
                       })
+      if jit.arch == "x64" then
+        luajit_file(t, t:path("tests", "jit/t-jit-option-race.lua"),
+                    { lua_path = true, timeout = "60s" })
+      end
       print("M6 TG-local JIT hotcount generation passed")
     end
   })

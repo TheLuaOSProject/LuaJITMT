@@ -1184,6 +1184,10 @@ typedef struct jit_State {
   TRef slot[LJ_MAX_JSLOTS+LJ_STACK_EXTRA];  /* Stack slot map. */
 
   int32_t param[JIT_P__MAX];  /* JIT engine parameters. */
+  /* Recorder-private copy. Only the recorder owner may read or write it.
+  ** Public option updates apply independently to subsequent recordings. */
+  uint32_t record_flags;
+  int32_t record_param[JIT_P__MAX];
 
   MCode *exitstubgroup[LJ_MAX_EXITSTUBGR];  /* Exit stub group addresses. */
 

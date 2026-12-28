@@ -58,6 +58,47 @@ static void assert_filled(TGState *tg, HotCount value, uint64_t generation)
     assert(tg->hotcount[i] == value);
 }
 
+#if LJ_TARGET_X64
+static int publish_during_loop(lua_State *L)
+{
+  global_State *g = G(L);
+  jit_param_rel(G2J(g), JIT_P_hotloop, (int32_t)luaL_checkinteger(L, 1));
+  assert(lj_dispatch_hotcount_publish(g) !=
+         lj_tg_hotcount_applied_generation_acq(L2TG(L)));
+  return 0;
+}
+
+static void test_lazy_loop_resets(lua_State *L)
+{
+  static const char *const loops[] = {
+    "local n=0; for i=1,3 do if i==1 then publish(101) end; n=n+i end; return n",
+    "local n=0; while n<6 do if n==0 then publish(102) end; n=n+2 end; return n",
+    "local n=0; for _,v in pairs({1,2,3}) do "
+    "if n==0 then publish(103) end; n=n+v end; return n",
+    "local n=0; for _,v in ipairs({1,2,3}) do "
+    "if n==0 then publish(104) end; n=n+v end; return n"
+  };
+  TGState *tg = L2TG(L);
+  unsigned i, j;
+  lua_register(L, "publish", publish_during_loop);
+  for (i = 0; i < sizeof(loops)/sizeof(loops[0]); i++) {
+    HotCount value = (HotCount)((101 + i) * HOTCOUNT_LOOP - 1);
+    uint64_t generation = desired_generation(G(L));
+    unsigned decrements = 0;
+    ljt_lua_dostring(L, loops[i]);
+    assert(lua_tointeger(L, -1) == 6);
+    lua_pop(L, 1);
+    assert(desired_generation(G(L)) == generation + 1);
+    assert(lj_tg_hotcount_applied_generation_acq(tg) == generation + 1);
+    for (j = 0; j < HOTCOUNT_SIZE; j++) {
+      assert(tg->hotcount[j] <= value);
+      decrements += value - tg->hotcount[j];
+    }
+    assert(decrements > 0 && decrements <= 8 * HOTCOUNT_LOOP);
+  }
+}
+#endif
+
 static void clear_stopreq(TGState *tg)
 {
   (void)lj_tg_flags_and_rlx(
@@ -274,6 +315,36 @@ int main(void)
   assert_filled(main_tg, value, generation);
   assert_filled(&peer, value, generation);
   assert(gc2_hs_pending_acq(g) == 0);
+
+#if LJ_TARGET_X64
+  /* A suspended, non-native peer cannot ACK anything. A parameter update
+  ** must complete without claiming its poll or writing its private array. */
+  (void)lj_native_leave_tg(&peer);
+  jit_param_rel(J, JIT_P_hotloop, 19);
+  lj_dispatch_init_hotcount(g);
+  assert(gc2_hs_pending_acq(g) == 0);
+  assert(lj_tg_reqmask_acq(&peer) == 0 && lj_tg_poll_acq(&peer) == 0);
+  assert_filled(&peer, value, generation);
+  lj_native_enter(&peer);
+  generation++;
+  value = (HotCount)(19u * HOTCOUNT_LOOP - 1u);
+  assert_filled(main_tg, value, generation);
+
+  /* Simulate a peer publishing a fresh template. The interpreter must
+  ** preserve decoded arguments and consume it before using the bucket. */
+  assert(luaL_dostring(L, "return function(a, b) return a*10+b end") == 0);
+  lua_pushinteger(L, 8);
+  lua_pushinteger(L, 3);
+  jit_param_rel(J, JIT_P_hotloop, 21);
+  generation = lj_dispatch_hotcount_publish(g);
+  assert(lj_tg_hotcount_applied_generation_acq(main_tg) != generation);
+  assert(lua_pcall(L, 2, 1, 0) == 0);
+  assert(lua_tointeger(L, -1) == 83);
+  lua_pop(L, 1);
+  assert(lj_tg_hotcount_applied_generation_acq(main_tg) == generation);
+  test_lazy_loop_resets(L);
+  generation = desired_generation(g);
+#endif
 
   /* Runtime collision writes are isolated even when another live TG hashes the
   ** same PC. */

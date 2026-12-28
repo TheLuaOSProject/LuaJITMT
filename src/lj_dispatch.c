@@ -135,14 +135,13 @@ void lj_dispatch_init(GG_State *GG)
 /* The low 16 bits are the exact HotCount bucket template. The remaining high
 ** bits are a non-wrapping generation, published with the template by one
 ** 64-bit CAS so attach/ACK readers cannot accept a torn pair. */
-#define HOTCOUNT_RESET_GENERATION_SHIFT 16u
 #define HOTCOUNT_RESET_VALUE_MASK UINT64_C(0xffff)
 #define HOTCOUNT_RESET_GENERATION_MAX \
-  (UINT64_MAX >> HOTCOUNT_RESET_GENERATION_SHIFT)
+  (UINT64_MAX >> LJ_HOTCOUNT_GENERATION_SHIFT)
 
 static LJ_AINLINE uint64_t hotcount_reset_generation(uint64_t word)
 {
-  return word >> HOTCOUNT_RESET_GENERATION_SHIFT;
+  return word >> LJ_HOTCOUNT_GENERATION_SHIFT;
 }
 
 static LJ_AINLINE HotCount hotcount_reset_value(uint64_t word)
@@ -158,22 +157,24 @@ uint64_t lj_dispatch_hotcount_publish(global_State *g)
   uint64_t oldword;
   if (!main_tg || !G2J(g))
     return 0;
-  hotloop = (uint32_t)jit_param_acq(G2J(g), JIT_P_hotloop);
-  start = (HotCount)(hotloop * (uint32_t)HOTCOUNT_LOOP - 1u);
   oldword = lj_tg_hotcount_reset_word_acq(main_tg);
   for (;;) {
     uint64_t generation = hotcount_reset_generation(oldword);
     uint64_t desired;
+    /* A rival option writer can win the generation CAS. Re-read the
+    ** parameter after sampling its word so we never reinstall a stale value. */
+    hotloop = (uint32_t)jit_param_acq(G2J(g), JIT_P_hotloop);
+    start = (HotCount)(hotloop * (uint32_t)HOTCOUNT_LOOP - 1u);
     if (LJ_UNLIKELY(generation == HOTCOUNT_RESET_GENERATION_MAX))
       abort();  /* A wrapped generation could falsely satisfy a stale TG. */
     generation++;
-    desired = (generation << HOTCOUNT_RESET_GENERATION_SHIFT) |
+    desired = (generation << LJ_HOTCOUNT_GENERATION_SHIFT) |
       (uint64_t)start;
     if (lj_tg_hotcount_reset_word_cas(main_tg, &oldword, desired)) {
       /* Dekker half for generation publication versus TG list attachment.
       ** The attaching owner fences after its successful list CAS and then
       ** rechecks this word. Thus either that recheck consumes this generation
-      ** or the following handshake list scan consumes the new TG. */
+      ** or a counted reset sees the TG. A lazy reset checks before use. */
       la_fence_seq();
       return generation;
     }
@@ -200,18 +201,23 @@ uint64_t lj_dispatch_hotcount_apply_tg(global_State *g, TGState *tg)
     ** complete refill. Only the exact word sampled above may authorize the
     ** applied-generation release publication. */
     if (lj_tg_hotcount_reset_word_acq(main_tg) == word) {
-      lj_tg_hotcount_applied_generation_rel(tg, generation);
+      lj_tg_hotcount_applied_word_rel(tg, word);
       return generation;
     }
   }
 }
 
-/* Publish a new desired template, then make its completion a normal counted
-** safepoint boundary over the mandatory legacy TG list. */
+/* The x64 interpreter consumes the template on the next use of a bucket.
+** Keep the caller current now and leave every other owner's storage alone. */
 void lj_dispatch_init_hotcount(global_State *g)
 {
-  if (lj_dispatch_hotcount_publish(g) != 0)
+  if (lj_dispatch_hotcount_publish(g) != 0) {
+#if LJ_TARGET_X64
+    (void)lj_dispatch_hotcount_apply_tg(g, G2TG(g));
+#else
     (void)lj_gc2_handshake(g, LJ_GC2_HS_RESET_HOTCOUNT);
+#endif
+  }
 }
 #endif
 

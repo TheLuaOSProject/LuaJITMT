@@ -215,7 +215,7 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
   default:
     break;
   }
-  if (J->cur.nins < (IRRef)jit_param_acq(J, JIT_P_minstitch) + REF_BASE) {
+  if (J->cur.nins < (IRRef)J->record_param[JIT_P_minstitch] + REF_BASE) {
     lj_trace_err_info(J, LJ_TRERR_TRACEUV);
   } else {
     /* Can only stitch from Lua call. */

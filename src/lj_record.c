@@ -477,7 +477,7 @@ void lj_record_stop(jit_State *J, TraceLink linktype, TraceNo lnk)
   J->cur.link = (uint16_t)lnk;
   /* Looping back at the same stack level? */
   if (lnk == J->cur.traceno && J->framedepth + J->retdepth == 0) {
-    if (jit_flags_acq(J) & JIT_F_OPT_LOOP)
+    if (J->record_flags & JIT_F_OPT_LOOP)
       goto nocanon;  /* Do not canonicalize or we lose the narrowing. */
     if (J->cur.root)  /* Otherwise ensure we always link to the root trace. */
       J->cur.link = J->cur.root;
@@ -1530,7 +1530,7 @@ static int check_downrec_unroll(jit_State *J, GCproto *pt)
 	  count++;
       if (count) {
 	if (J->pc == J->startpc) {
-	if (count + J->tailcalled > jit_param_acq(J, JIT_P_recunroll))
+	if (count + J->tailcalled > J->record_param[JIT_P_recunroll])
 	    return 1;
 	} else {
 	  lj_trace_err(J, LJ_TRERR_DOWNREC);
@@ -2367,7 +2367,7 @@ static void rec_idx_bump(jit_State *J, RecordIndex *ix)
 static void rec_idx_abc(jit_State *J, TRef asizeref, TRef ikey, uint32_t asize)
 {
   /* Try to emit invariant bounds checks. */
-  if ((jit_flags_acq(J) & (JIT_F_OPT_LOOP|JIT_F_OPT_ABC)) ==
+  if ((J->record_flags & (JIT_F_OPT_LOOP|JIT_F_OPT_ABC)) ==
       (JIT_F_OPT_LOOP|JIT_F_OPT_ABC)) {
     IRRef ref = tref_ref(ikey);
     IRIns *ir = IR(ref);
@@ -3304,7 +3304,7 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	xref = emitir(IRT(IR_NEWREF, IRT_PGC), ix->tab, key);
 	keybarrier = 0;  /* NEWREF already takes care of the key barrier. */
 #ifdef LUAJIT_ENABLE_TABLE_BUMP
-	if ((jit_flags_acq(J) & JIT_F_OPT_SINK))  /* Avoid a separate flag. */
+	if ((J->record_flags & JIT_F_OPT_SINK))  /* Avoid a separate flag. */
 	  rec_idx_bump(J, ix);
 #endif
       }
@@ -3412,7 +3412,7 @@ static void rec_tsetm(jit_State *J, BCReg ra, BCReg rn, int32_t i)
   ix.tab = getslot(J, ra-1);
   ix.idxchain = 0;
 #ifdef LUAJIT_ENABLE_TABLE_BUMP
-  if ((jit_flags_acq(J) & JIT_F_OPT_SINK)) {
+  if ((J->record_flags & JIT_F_OPT_SINK)) {
     TValue *array;
     MSize asize = lj_tab_array_snapshot_acq(t, &array);
     if (asize < (MSize)(i+rn-ra))
@@ -4274,7 +4274,7 @@ static void check_call_unroll(jit_State *J, TraceNo lnk)
       count++;
   }
   if (J->pc == J->startpc) {
-    if (count + J->tailcalled > jit_param_acq(J, JIT_P_recunroll)) {
+    if (count + J->tailcalled > J->record_param[JIT_P_recunroll]) {
       J->pc++;
       if (J->framedepth + J->retdepth == 0)
 	lj_record_stop(J, LJ_TRLINK_TAILREC, J->cur.traceno);  /* Tail-rec. */
@@ -4282,7 +4282,7 @@ static void check_call_unroll(jit_State *J, TraceNo lnk)
 	lj_record_stop(J, LJ_TRLINK_UPREC, J->cur.traceno);  /* Up-recursion. */
     }
   } else {
-    int32_t callunroll = jit_param_acq(J, JIT_P_callunroll);
+    int32_t callunroll = J->record_param[JIT_P_callunroll];
     if (count > callunroll) {
       if (lnk) {  /* Possible tail- or up-recursion. */
 	lj_trace_test_note_call_unroll_abort(lnk);
@@ -5293,8 +5293,8 @@ void lj_record_ins(jit_State *J)
 #undef rcv
 
   /* Limit the number of recorded IR instructions and constants. */
-  if (J->cur.nins > REF_FIRST+(IRRef)jit_param_acq(J, JIT_P_maxrecord) ||
-      J->cur.nk < REF_BIAS-(IRRef)jit_param_acq(J, JIT_P_maxirconst))
+  if (J->cur.nins > REF_FIRST+(IRRef)J->record_param[JIT_P_maxrecord] ||
+      J->cur.nk < REF_BIAS-(IRRef)J->record_param[JIT_P_maxirconst])
     lj_trace_err(J, LJ_TRERR_TRACEOV);
 }
 
@@ -5404,6 +5404,13 @@ void lj_record_setup(jit_State *J, BCIns root_iterl)
 {
   uint32_t i;
 
+  /* jit.opt.start commits each option separately. Sample after the TRACE-start
+  ** callback and keep one set of optimizer assumptions through code emission,
+  ** including retries. Cache sizes and hot counters remain live controls. */
+  J->record_flags = jit_flags_acq(J);
+  for (i = 0; i < JIT_P__MAX; i++)
+    J->record_param[i] = jit_param_acq(J, i);
+
 #if LJ_TARGET_ARM64
   memset(&J->arm64_child_return, 0, sizeof(J->arm64_child_return));
 #endif
@@ -5432,8 +5439,8 @@ void lj_record_setup(jit_State *J, BCIns root_iterl)
   J->framedepth = 0;
   J->retdepth = 0;
 
-  J->instunroll = jit_param_acq(J, JIT_P_instunroll);
-  J->loopunroll = jit_param_acq(J, JIT_P_loopunroll);
+  J->instunroll = J->record_param[JIT_P_instunroll];
+  J->loopunroll = J->record_param[JIT_P_loopunroll];
   J->tailcalled = 0;
   J->loopref = 0;
   J->root_startins_pending = 0;
@@ -5501,10 +5508,10 @@ void lj_record_setup(jit_State *J, BCIns root_iterl)
       lj_snap_add(J);
   sidecheck:
     if ((trace_nchild_acq(rec_traceref_live(J, J->cur.root)) >=
-	 (MSize)jit_param_acq(J, JIT_P_maxside) ||
+	 (MSize)J->record_param[JIT_P_maxside] ||
 	 snap_count_acq(&snap[J->exitno]) >=
-	 (uint32_t)jit_param_acq(J, JIT_P_hotexit) +
-	 (uint32_t)jit_param_acq(J, JIT_P_tryside))) {
+	 (uint32_t)J->record_param[JIT_P_hotexit] +
+	 (uint32_t)J->record_param[JIT_P_tryside])) {
       if (bc_op(*J->pc) == BC_JLOOP) {
 	GCtrace *T = rec_traceref_live(J, bc_d(*J->pc));
 	BCIns startins = trace_startins_acq(T);

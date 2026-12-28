@@ -19,6 +19,7 @@
 typedef uint16_t HotCount;
 
 /* Number of hot counter hash table entries (must be a power of two). */
+#define LJ_HOTCOUNT_GENERATION_SHIFT 16u
 #define HOTCOUNT_SIZE		64
 #define HOTCOUNT_PCMASK		((HOTCOUNT_SIZE-1)*sizeof(HotCount))
 
@@ -414,13 +415,11 @@ struct TGState {
   ** FLUSH delivery.  Secondary TG copies remain NULL.  Keeping it after the
   ** callback owner preserves every published event-substrate offset. */
   GCstr *jit_trace_flush_reason;
-  /* Append-only hotcount reset publication. The packed desired word in the
-  ** main TG is the universe-global {generation, HotCount template}; secondary
-  ** copies remain zero. Every TG release-publishes applied_generation only
-  ** after its owner (or a certified native-park leader) has filled all buckets.
-  ** Keeping both fields at the tail preserves every established VM/JIT offset. */
+  /* The main TG publishes a packed {generation, HotCount template}.
+  ** Each owner (or its native-park leader) records the same word after
+  ** filling its private buckets. The x64 VM compares these words directly. */
   uint64_t hotcount_reset_word;
-  uint64_t hotcount_applied_generation;
+  uint64_t hotcount_applied_word;
 #endif
   /* Tail-only one-shot arbitration between a pending-root flusher and the
   ** sealed JIT trace-body publisher. Zero is idle; neither contender waits or
@@ -446,7 +445,7 @@ LJ_STATIC_ASSERT(offsetof(TGState, profile_request) ==
 #if LJ_HASJIT
 LJ_STATIC_ASSERT((offsetof(TGState, jit_event_sessions.sequence) & 7u) == 0);
 LJ_STATIC_ASSERT((offsetof(TGState, hotcount_reset_word) & 7u) == 0);
-LJ_STATIC_ASSERT((offsetof(TGState, hotcount_applied_generation) & 7u) == 0);
+LJ_STATIC_ASSERT((offsetof(TGState, hotcount_applied_word) & 7u) == 0);
 LJ_STATIC_ASSERT((offsetof(LJJitEventSessions, next_generation) & 7u) == 0);
 LJ_STATIC_ASSERT((offsetof(LJJitEventSessions, active_generation) & 7u) == 0);
 LJ_STATIC_ASSERT((offsetof(LJJitEventSessions, slot[0].generation) & 7u) == 0);
@@ -537,7 +536,7 @@ LJ_STATIC_ASSERT(offsetof(TGState, jit_trace_flush_reason) +
 LJ_STATIC_ASSERT(offsetof(TGState, hotcount_reset_word) >=
 		 offsetof(TGState, jit_trace_flush_reason) +
 		 sizeof(((TGState *)0)->jit_trace_flush_reason));
-LJ_STATIC_ASSERT(offsetof(TGState, hotcount_applied_generation) >=
+LJ_STATIC_ASSERT(offsetof(TGState, hotcount_applied_word) >=
 		 offsetof(TGState, hotcount_reset_word) +
 		 sizeof(((TGState *)0)->hotcount_reset_word));
 #if LJ_64
@@ -1414,20 +1413,14 @@ static LJ_AINLINE int lj_tg_hotcount_reset_word_cas(TGState *tg,
 static LJ_AINLINE uint64_t
 lj_tg_hotcount_applied_generation_acq(const TGState *tg)
 {
-  return la_load64_acq(&tg->hotcount_applied_generation);
+  return la_load64_acq(&tg->hotcount_applied_word) >>
+	 LJ_HOTCOUNT_GENERATION_SHIFT;
 }
 
 static LJ_AINLINE void
-lj_tg_hotcount_applied_generation_store_rlx(TGState *tg,
-						     uint64_t generation)
+lj_tg_hotcount_applied_word_rel(TGState *tg, uint64_t word)
 {
-  la_store64_rlx(&tg->hotcount_applied_generation, generation);
-}
-
-static LJ_AINLINE void
-lj_tg_hotcount_applied_generation_rel(TGState *tg, uint64_t generation)
-{
-  la_store64_rel(&tg->hotcount_applied_generation, generation);
+  la_store64_rel(&tg->hotcount_applied_word, word);
 }
 #endif
 

@@ -309,7 +309,7 @@ static void tg_init_common(global_State *g, TGState *tg, lua_State *L)
 	 sizeof(tg->jit_event_callback_owner));
   la_storeptr_rlx((void **)&tg->jit_trace_flush_reason, NULL);
   lj_tg_hotcount_reset_word_store_rlx(tg, 0);
-  lj_tg_hotcount_applied_generation_store_rlx(tg, 0);
+  la_store64_rlx(&tg->hotcount_applied_word, 0);
 #endif
   lj_tg_store_cur_L(tg, L);
   lj_tg_lexstate_rel(tg, NULL);

@@ -33,10 +33,11 @@ static void *peer_main(void *arg)
   la_store32_rel(&p->ready, 1);
   wait_word(&p->start);
   (void)lj_native_leave(p->L);
+  /* Request the counted boundary explicitly. An x64 jit.opt.start reset
+  ** alone deliberately leaves other owners' private buckets untouched. */
   if (p->action == LJ_GC2_HS_RESET_HOTCOUNT)
-    lj_dispatch_init_hotcount(g);
-  else
-    assert(lj_safepoint_handshake(g, p->action) >= 2);
+    assert(lj_dispatch_hotcount_publish(g) != 0);
+  assert(lj_safepoint_handshake(g, p->action) >= 2);
   /* The contender can now request its own redispatch epoch. */
   lj_native_enter(tg);
   wait_word(&p->leave);
@@ -62,6 +63,13 @@ static void check(enum Binding binding, uint32_t action)
   raw = binding == EXACT ? self : (outer ? G(outer)->main_tg : NULL);
   assert(lj_thr_get_tg() == raw && G2TG(g) == self);
   if (outer) outer_epoch = gc2_hs_epoch_acq(G(outer));
+#if LJ_TARGET_X64
+  generation = lj_tg_hotcount_applied_generation_acq(self);
+  epoch = gc2_hs_epoch_acq(g);
+  ljt_lua_dostring(L, "jit.opt.start('hotloop=19')");
+  assert(lj_tg_hotcount_applied_generation_acq(self) == generation + 1);
+  assert(gc2_hs_epoch_acq(g) == epoch && lj_thr_get_tg() == raw);
+#endif
   assert(luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_ON));
   lua_gc(L, LUA_GCCOLLECT, 0);
   lua_gc(L, LUA_GCSTOP, 0);

@@ -16147,7 +16147,7 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
     case LJ_TRACE_END:
       trace_pendpatch(J, 1);
       J->loopref = 0;
-      if ((jit_flags_acq(J) & JIT_F_OPT_LOOP) &&
+      if ((J->record_flags & JIT_F_OPT_LOOP) &&
 	  J->cur.link == J->cur.traceno && J->framedepth + J->retdepth == 0) {
 	setvmstate(J2G(J), OPT);
 	lj_opt_dce(J);
@@ -17955,7 +17955,7 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc, lua_State *L)
     (void)lj_safepoint_ack_check(L);
   /* Reset hotcount. */
   (void)hotcount_setl(g, L, pc,
-	jit_param_acq(J, JIT_P_hotloop)*HOTCOUNT_LOOP);
+	(HotCount)((uint32_t)jit_param_acq(J, JIT_P_hotloop)*HOTCOUNT_LOOP));
 #if LJ_ARM64_JIT_ROOT_RECORDER_FAIL_CLOSED
   /* Compile the complete JIT surface without permitting recorder ownership,
   ** trace publication, or native entry when ARM64 recording is disabled. */

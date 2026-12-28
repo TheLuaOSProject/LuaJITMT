@@ -3297,7 +3297,7 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
   as->J = J;
   as->T = T;
   J->curfinal = lj_trace_alloc(J->L, T);  /* This copies the IR, too. */
-  as->flags = jit_flags_acq(J);
+  as->flags = J->record_flags;
   as->loopref = J->loopref;
   as->realign = NULL;
   as->loopinv = 0;

@@ -601,29 +601,33 @@ static void expect_flush_waits_for_token(lua_State *L, const char *code,
     ljt_lua_dostring(L, "assert(lj_m6_token_tracecount() == 0)\n");
 }
 
-static void expect_opt_start_waits_for_token(lua_State *L)
+static void expect_opt_start_without_token(lua_State *L)
 {
-  TokenReleaseCtx ctx;
-  pthread_t th;
   global_State *g = G(L);
-  ctx.g = g;
-  ctx.owner = foreign_token_owner(L);
-  ctx.released = 0;
-  jit_owner_test_rel(g, ctx.owner, 0);
-  assert(pthread_create(&th, NULL, release_jit_token_after_delay, &ctx) == 0);
-  ljt_lua_dostring(L, "jit.opt.start('hotloop=3', 'hotexit=4', '-sink')\n");
-  assert(pthread_join(th, NULL) == 0);
-  assert(la_load32_acq(&ctx.released) == 1);
-  assert(jit_token_acq(g) == 0);
-  assert(jit_param_acq(G2J(g), JIT_P_hotloop) == 3);
-  assert(jit_param_acq(G2J(g), JIT_P_hotexit) == 4);
-  assert((jit_flags_acq(G2J(g)) & JIT_F_OPT_SINK) == 0);
-
+  jit_State *J = G2J(g);
+  uint32_t owner = foreign_token_owner(L);
+  uint32_t recording = J->record_flags;
+  int32_t unroll = J->record_param[JIT_P_callunroll];
+  /* No release thread. Option changes and errors must complete while the
+  ** owner is stopped, without touching the active recorder snapshot. */
+  jit_owner_test_rel(g, owner, 0);
+  ljt_lua_dostring(L,
+    "jit.opt.start()\n"
+    "jit.opt.start('2', 'hotloop=3', 'hotexit=4', 'callunroll=23', '-sink')\n");
+  assert(jit_token_acq(g) == owner);
+  assert(jit_param_acq(J, JIT_P_hotloop) == 3);
+  assert(jit_param_acq(J, JIT_P_hotexit) == 4);
+  assert(jit_param_acq(J, JIT_P_callunroll) == 23);
+  assert((jit_flags_acq(J) & JIT_F_OPT_MASK) == JIT_F_OPT_2);
   ljt_lua_dostring(L,
     "local ok = pcall(jit.opt.start, 'hotloop=5', 'not_an_option')\n"
     "assert(not ok)\n");
-  assert(jit_token_acq(g) == 0);
-  assert(jit_param_acq(G2J(g), JIT_P_hotloop) == 5);
+  assert(jit_token_acq(g) == owner);
+  assert(jit_param_acq(J, JIT_P_hotloop) == 5);
+  assert(J->record_flags == recording);
+  assert(J->record_param[JIT_P_callunroll] == unroll);
+  jit_owner_test_rel(g, 0, 0);
+  ljt_lua_dostring(L, "jit.opt.start('3', 'callunroll=3')\n");
 }
 
 static void expect_token_wait_stopreq(lua_State *L, const char *code)
@@ -1156,16 +1160,13 @@ int main(void)
     "for tr = 1, 1024 do\n"
     "  if util.traceinfo(tr) then jit.flush(tr); break end\n"
     "end\n", 0);
-  expect_opt_start_waits_for_token(L);
+  expect_opt_start_without_token(L);
   expect_token_wait_stopreq(L,
     "local ok, err = pcall(jit.flush)\n"
     "assert(not ok and tostring(err):find('VM shutdown', 1, true))\n");
   make_token_flush_trace(L);
   expect_token_wait_stopreq(L,
     "local ok, err = pcall(jit.flush, 1)\n"
-    "assert(not ok and tostring(err):find('VM shutdown', 1, true))\n");
-  expect_token_wait_stopreq(L,
-    "local ok, err = pcall(jit.opt.start, 'hotloop=9')\n"
     "assert(not ok and tostring(err):find('VM shutdown', 1, true))\n");
 
   expect_gc_trace_free_defers_for_token(L);

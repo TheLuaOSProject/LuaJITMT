@@ -114,6 +114,7 @@ typedef struct GG_State {
 #define G2J(gl)		((gl)->jitp)
 #define L2J(L)		(G(L)->jitp)
 #define J2TG(J)		G2TG(J2G(J))
+#define GG_G2HOTRESET	(GG_OFS(main_tg.hotcount_reset_word) - GG_OFS(g))
 #define GG_G2J		(GG_OFS(J) - GG_OFS(g))
 #define GG_G2DISP	(GG_OFS(dispatch) - GG_OFS(g))
 #define GG_DISP2G	(GG_OFS(g) - GG_OFS(dispatch))
@@ -163,9 +164,9 @@ static LJ_AINLINE int hotcount_setl(global_State *g, lua_State *L,
 LJ_FUNC void lj_dispatch_init(GG_State *GG);
 #if LJ_HASJIT
 LJ_FUNC void lj_dispatch_init_hotcount(global_State *g);
-/* Atomically publish the next universe-global reset template. The returned
-** generation becomes complete only after an HS_RESET_HOTCOUNT handshake has
-** driven every live legacy-list TG's applied generation to it. */
+/* Atomically publish the next reset template. On x64 each owner checks the
+** generation before decrementing its private buckets. An explicit counted
+** HS_RESET_HOTCOUNT still gives a synchronous completion boundary. */
 LJ_FUNC uint64_t lj_dispatch_hotcount_publish(global_State *g);
 LJ_FUNC uint64_t lj_dispatch_hotcount_apply_tg(global_State *g, TGState *tg);
 /* Install/preserve the exact recorder owner's TG-local dispatch overlay.

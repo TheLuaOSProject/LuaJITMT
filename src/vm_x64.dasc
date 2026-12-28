@@ -526,8 +526,20 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 |
 #define PC2PROTO(field)  ((int)offsetof(GCproto, field)-(int)sizeof(GCproto))
 |
+|// The main TG is embedded at a fixed offset from G. Both words are
+|// aligned and compare the generation and bucket template in one load.
+|.macro hotcount_sync
+|  load_G TMPR
+|  mov TMPR, [TMPR+GG_G2HOTRESET]
+|  cmp TMPR, [DISPATCH+DISPATCH_TG(hotcount_applied_word)]
+|  je >9
+|  call ->vm_hotcount_reset
+|9:
+|.endmacro
+|
 |// Decrement hashed hotcount and trigger trace recorder if zero.
 |.macro hotloop, reg
+|  hotcount_sync
 |  mov reg, PCd
 |  shr reg, 1
 |  and reg, HOTCOUNT_PCMASK
@@ -536,6 +548,7 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 |.endmacro
 |
 |.macro hotcall, reg
+|  hotcount_sync
 |  mov reg, PCd
 |  shr reg, 1
 |  and reg, HOTCOUNT_PCMASK
@@ -2888,6 +2901,24 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov RA, [RB-40]
   |  mov MULTRES, RAd			// Restore MULTRES for *M ins.
   |  jmp <4
+  |
+  |.if JIT
+  |->vm_hotcount_reset:
+  |  // Owner only. Replicate the low 16 bits without disturbing decoded
+  |  // operands, BASE, or MULTRES. A racing reset is seen on the next use.
+  |  movd xmm0, TMPRd
+  |  pshuflw xmm0, xmm0, 0
+  |  punpcklqdq xmm0, xmm0
+  {
+    int i;
+    LJ_STATIC_ASSERT(HOTCOUNT_SIZE % 8 == 0 && sizeof(HotCount) == 2);
+    for (i = 0; i < HOTCOUNT_SIZE; i += 8) {
+      |  movdqu [DISPATCH+TG_DISP2HOT+2*i], xmm0
+    }
+  }
+  |  mov [DISPATCH+DISPATCH_TG(hotcount_applied_word)], TMPR  // TSO release.
+  |  ret
+  |.endif
   |
   |->vm_hotloop:			// Hot loop counter underflow.
   |.if JIT

@@ -1147,25 +1147,21 @@ static int jitopt_param(jit_State *J, const char *str)
   return 0;  /* No match. */
 }
 
-/* jit.opt.start(flags...) */
+/* jit.opt.start(flags...). The public words are atomic. A running compiler
+** uses its own copy and cannot observe a mid-trace optimizer change. Keep
+** stock left-to-right updates, including those preceding an invalid option. */
 LJLIB_CF(jit_opt_start)
 {
   jit_State *J = L2J(L);
   int nargs = (int)(L->top - L->base);
   if (nargs == 0) {
-    int token = lj_jit_token_acquire_wait(J);
     jit_flags_setmask(J, JIT_F_OPT_MASK, JIT_F_OPT_DEFAULT);
-    if (token)
-      lj_jit_token_release(J);
   } else {
     int i;
     for (i = 1; i <= nargs; i++) {
       const char *str = strdata(lj_lib_checkstr(L, i));
-      int token = lj_jit_token_acquire_wait(J);
       int ok = jitopt_level(J, str) || jitopt_flag(J, str) ||
 	       jitopt_param(J, str);
-      if (token)
-	lj_jit_token_release(J);
       if (!ok)
 	lj_err_callerv(L, LJ_ERR_JITOPT, str);
     }

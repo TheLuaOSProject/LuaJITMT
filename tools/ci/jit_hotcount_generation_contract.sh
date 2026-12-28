@@ -18,11 +18,11 @@ require_source '^#define LJ_GC2_HS_RESET_HOTCOUNT[[:space:]]+0x00002000u$' \
   src/lj_gc2.h 'hotcount reset lost its dedicated handshake bit'
 require_source 'uint64_t hotcount_reset_word;' src/lj_tg.h \
   'main-TG packed desired hotcount publication is missing'
-require_source 'uint64_t hotcount_applied_generation;' src/lj_tg.h \
+require_source 'uint64_t hotcount_applied_word;' src/lj_tg.h \
   'per-TG applied hotcount generation is missing'
 require_source 'lj_tg_hotcount_reset_word_cas' src/lj_dispatch.c \
   'desired hotcount template/generation is no longer one atomic publication'
-require_source 'lj_tg_hotcount_applied_generation_rel' src/lj_dispatch.c \
+require_source 'lj_tg_hotcount_applied_word_rel' src/lj_dispatch.c \
   'owner fill lost its release-published applied generation'
 require_source 'LJ_GC2_HS_REDISPATCH\|LJ_GC2_HS_RESET_HOTCOUNT' \
   src/lj_dispatch.c 'JIT off-to-on no longer combines redispatch and reset'
