@@ -294,6 +294,12 @@ static int begin(lua_State *L)
 static int park_seen(lua_State *L)
 {
   int seen = late_roots ? atomic_load(&late_scan) : atomic_load(&parked);
+  if (seen && !pool && target_phase == LJ_GC2_SWEEP && !late_roots &&
+      gc2_fixpoint_epoch_actions_acq(G(L))) {
+    /* A productive drain can still be suspended at this acknowledgement.
+    ** Check the first allocation before later allocations can repay debt. */
+    assert(lj_gc_threshold_load(G(L)) <= lj_gc_total_load(G(L)));
+  }
   if (pool_close_hot) {
     TGState *peer = atomic_load(&peer_tg);
     atomic_store(&hot_alloc_seen, 1);

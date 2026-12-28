@@ -151,6 +151,10 @@ static int finish_allocation(lua_State *L)
     }
     assert(gc2_jit_phase_gate_acq(g) == 0);
     assert(gc2_hs_pending_acq(g) != 0);
+    /* An allocation which entered from IDLE must not inherit the longer
+    ** idle checkpoint while the new cycle is suspended on this peer. */
+    if (lj_gc_auto_running(g))
+      assert(lj_gc_threshold_load(g) <= lj_gc_total_load(g));
     assert(lj_tg_mark_active_acq(L2TG(L)) && lj_tg_alloc_black_acq(L2TG(L)));
   }
   lua_gc(L, LUA_GCSTOP, 0);

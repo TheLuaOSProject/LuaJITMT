@@ -48,10 +48,8 @@
 static GCSize gc_step_debt_quantum(global_State *g)
 {
   /*
-  ** Idle threshold publication stays close to the GC2 allocation trigger so a
-  ** cycle starts promptly. Once GC2 is active, automatic allocation checks are
-  ** only a bounded progress hook; use a larger quantum so mark fixpoint root
-  ** snapshots are not retried at the idle trigger cadence.
+  ** While active, schedule another bounded allocation assist well before
+  ** the next idle allocation checkpoint. A single turn can change phase.
   */
   if (gc2_phase_acq(g) != LJ_GC2_IDLE)
     return (GCSize)LJ_GC2_ACTIVE_AUTO_STEP;
@@ -4222,14 +4220,14 @@ int lj_gc2_jit_needs_exit(global_State *g)
 static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
 {
   global_State *g = G(L);
-  GCSize quantum = gc_step_debt_quantum(g);
+  GCSize quantum;
   int32_t ostate = vmstate_load_acq(g);
   uint64_t sweep_arenas0 = gc2_sweep_owner_arenas_acq(g);
   uint64_t work0 = gc2_worker_runs_acq(g);
   int running = gc_logical_running(g);
   int drove = 0;
   int done = 0;
-  int mark_dispatch_yield = 0;
+  int keep_due = 0;
   uint32_t string_batches = 0;
   if (step_limit == 0)
     step_limit = 1;
@@ -4263,8 +4261,10 @@ static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
     done = lj_gc2_step_automatic(L, sweep_limit);
     /* The next owner ACK or threshold turn retries this retained boundary. */
     if (gc2_mark_activation_request_acq(g) ||
-	gc2_fixpoint_epoch_actions_acq(g))
+	gc2_fixpoint_epoch_actions_acq(g)) {
+      keep_due = 1;
       break;
+    }
     /* A retained owner ends this automatic batch as well as the inner step. */
     if (gc2_deferred_epoch_acq(g) != defer0)
       break;
@@ -4277,7 +4277,7 @@ static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
     ** postpone MARK indefinitely. */
     if (gc2_phase_acq(g) == LJ_GC2_MARK && lj_gc2_jit_entry_open(g) &&
 	gc2_jit_mark_auto_yield_take(g)) {
-      mark_dispatch_yield = 1;
+      keep_due = 1;
       break;
     }
   }
@@ -4288,11 +4288,13 @@ static int gc2_step_auto(lua_State *L, int threshold_step, uint32_t step_limit)
     vmstate_store_rel(g, ostate);
     return done ? 1 : (drove ? 0 : -1);
   }
-  /* Give native code its dispatch opportunity while keeping the next
-  ** allocation due when the collector yielded or did no SWEEP work. */
-  if (mark_dispatch_yield || (running && gc2_phase_acq(g) == LJ_GC2_SWEEP &&
-			      gc2_worker_runs_acq(g) == work0))
-    quantum = 0;
+  /* An earlier drain can have finished useful work before yielding to
+  ** a peer ACK. The ACK completes that boundary, not the remaining batch.
+  ** Keep the next allocation due without waiting for the peer here. */
+  if (running && gc2_phase_acq(g) == LJ_GC2_SWEEP &&
+      gc2_worker_runs_acq(g) == work0)
+    keep_due = 1;
+  quantum = keep_due ? 0 : gc_step_debt_quantum(g);
   lj_gc_threshold_store(g, lj_gc_total_load(g) + quantum);
   vmstate_store_rel(g, ostate);
   return -1;
