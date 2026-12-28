@@ -1334,9 +1334,9 @@ static void gc2_sweep_pin(GC2SweepPin *pin, uint32_t kind, const void *gate,
 static GC2SweepBridgeResult gc2_sweep_prepare_bridge_result(global_State *g);
 static uint32_t gc2_worker_drain_inner(global_State *g, TGState *logical_tg,
 				       uint32_t limit, uint32_t *progress,
-				       int hold_mark_gate, GC2SweepPin *pinned);
+				       GC2SweepPin *pinned);
 static uint32_t gc2_worker_drain_logical(global_State *g, TGState *tg,
-					 uint32_t limit, int hold_mark_gate);
+					 uint32_t limit);
 typedef struct GC2MarkScope GC2MarkScope;
 static int gc2_mark_thread_root_obj_status(global_State *g, GCobj *o);
 static void gc2_mark_thread_root_obj(global_State *g, GCobj *o);
@@ -1352,7 +1352,6 @@ static uint32_t gc2_drain_ssb_owned(global_State *g);
 static uint32_t lj_gc2_drain_ssb(global_State *g);
 static int lj_gc2_ssb_empty(global_State *g);
 static int gc2_ssb_published_empty(global_State *g);
-static int gc2_ssb_detached_empty(global_State *g);
 static int gc2_weak_owned_peer_active(global_State *g);
 static LJ_NOINLINE uint32_t gc2_drain_published_ssb_to_grey(global_State *g,
 							    uint32_t limit);
@@ -2903,7 +2902,7 @@ static void *gc2_worker_main(void *arg)
       freed = gc2_finreg_udata_drain(g);
       defer0 = gc2_deferred_epoch_acq(g);
       step = gc2_worker_drain_inner(
-	g, tg, LJ_GC2_WORKER_DRAIN_BATCH, &forward, 0, NULL);
+	g, tg, LJ_GC2_WORKER_DRAIN_BATCH, &forward, NULL);
       if (gc2_deferred_epoch_acq(g) != defer0) {
 	deferred = 1;
 	break;
@@ -3221,7 +3220,7 @@ int lj_gc2_collect_active(lua_State *L)
       }
       defer0 = gc2_deferred_epoch_acq(g);
       if (gc2_worker_drain_logical(g, tg,
-					   LJ_GC2_WORKER_DRAIN_BATCH, 0) != 0) {
+					   LJ_GC2_WORKER_DRAIN_BATCH) != 0) {
 	if (gc2_deferred_epoch_acq(g) != defer0)
 	  return 0;
 	(void)lj_safepoint_ack(L);
@@ -3273,7 +3272,7 @@ int lj_gc2_collect_active(lua_State *L)
 	return 0;
       gc2_finreg_udata_drain(g);
       (void)gc2_worker_drain_inner(g, tg, LJ_GC2_SWEEP_BATCH, &progress,
-                                   0, &pinned);
+                                   &pinned);
       if (progress && !pinned.gate) {
 	if (gc2_deferred_epoch_acq(g) != defer0)
 	  return 0;
@@ -3400,7 +3399,7 @@ static int gc2_step(lua_State *L, uint32_t budget, uint32_t sweep_limit,
 	(void)gc2_mark_complete_result(g, L, 1, available, 1);
 	continue;
       }
-      drained = gc2_worker_drain_logical(g, tg, available, 0);
+      drained = gc2_worker_drain_logical(g, tg, available);
       if (gc2_deferred_epoch_acq(g) != defer0)
 	break;
       if (drained != 0) {
@@ -3452,7 +3451,7 @@ static int gc2_step(lua_State *L, uint32_t budget, uint32_t sweep_limit,
       if (gc2_deferred_epoch_acq(g) != defer0)
 	break;
       if (gc2_worker_drain_logical(g, tg,
-					   sweep_limit, 0) != 0) {
+					   sweep_limit) != 0) {
 	if (gc2_deferred_epoch_acq(g) != defer0)
 	  break;
 	(void)lj_safepoint_ack(L);
@@ -13009,7 +13008,7 @@ static int gc2_weak_owned_peer_active(global_State *g)
 
 static uint32_t gc2_mark_drain_owned_bounded(global_State *g, uint32_t limit)
 {
-  uint32_t total = 0;
+  uint32_t total = 0, converted = 0, grey_count = 0;
   uint64_t defer0 = g ? gc2_deferred_epoch_acq(g) : 0;
   while (g && total < limit) {
     TGState *tg = G2TG(g);
@@ -13032,11 +13031,19 @@ static uint32_t gc2_mark_drain_owned_bounded(global_State *g, uint32_t limit)
     recovery = total < limit && !stop_quantum ?
       gc2_recovery_drain_owned(g, limit - total, &stop_quantum) : 0;
     total += recovery;
+    converted += moved + active;
+    grey_count += grey;
     step = moved + active + grey + recovery;
     if (stop_quantum || step == 0 ||
 	gc2_thread_scan_needscan_pending_acq(g) != 0)
       break;
   }
+  if (total)
+    gc2_worker_runs_add(g, 1);
+  if (converted)
+    gc2_worker_ssb_converted_add(g, converted);
+  if (grey_count)
+    gc2_worker_grey_drained_add(g, grey_count);
   return total;
 }
 
@@ -15723,12 +15730,6 @@ static int lj_gc2_ssb_empty(global_State *g)
       return 0;
   }
   return 1;
-}
-
-static int gc2_ssb_detached_empty(global_State *g)
-{
-  return !g || (gc2_worker_active_acq(g) == 0 &&
-		gc2_ssb_published_empty(g) && gc2_recovery_empty(g));
 }
 
 int lj_gc2_test_ssb_push(global_State *g, GCobj *o)
@@ -23242,7 +23243,7 @@ static uint32_t gc2_worker_finalizer_drain(global_State *g, uint32_t limit)
 
 static uint32_t gc2_worker_drain_inner(global_State *g, TGState *logical_tg,
 				       uint32_t limit, uint32_t *progress,
-				       int hold_mark_gate, GC2SweepPin *pinned)
+				       GC2SweepPin *pinned)
 {
   uint32_t phase, n = 0, converted = 0, recovered = 0, weak = 0, sweep = 0;
   uint32_t finalizer = 0;
@@ -23415,11 +23416,7 @@ static uint32_t gc2_worker_drain_inner(global_State *g, TGState *logical_tg,
   if (progress)
     *progress = gc2_deferred_epoch_acq(g) != defer0 ? 0 :
       (total > limit ? limit : total);
-  /* A leader-side fixpoint round already owns a closed-gate observation across
-  ** both drains and its root snapshot. Its nested non-owner drain must not
-  ** convert that proof into an ordinary cooperative mutator turn. Background
-  ** and public worker quanta retain the bounded reopen behavior. */
-  if (!hold_mark_gate && mark_gate_closed &&
+  if (mark_gate_closed &&
       gc2_phase_acq(g) == LJ_GC2_MARK &&
       gc2_mark_close_intent_acq(g) == 0)
     gc2_jit_phase_gate_open_mark(g, 1);
@@ -23446,41 +23443,21 @@ uint32_t lj_gc2_worker_drain(global_State *g, uint32_t limit)
   if (g && limit)
     gc2_finreg_udata_drain(g);
   return gc2_worker_drain_inner(g, tg && tg->gl == g ? tg : NULL,
-					limit, NULL, 0, NULL);
+					limit, NULL, NULL);
 }
 
 static uint32_t gc2_worker_drain_logical(global_State *g, TGState *tg,
-					 uint32_t limit, int hold_mark_gate)
+					 uint32_t limit)
 {
   uint32_t progress = 0;
-  if (!hold_mark_gate)
-    gc2_finreg_udata_drain(g);
-  (void)gc2_worker_drain_inner(
-    g, tg, limit, &progress, hold_mark_gate, NULL);
+  gc2_finreg_udata_drain(g);
+  (void)gc2_worker_drain_inner(g, tg, limit, &progress, NULL);
   return progress;
 }
 
-static uint32_t gc2_worker_drain_budget(global_State *g, TGState *tg,
-					uint32_t limit)
-{
-  uint32_t n = 0;
-  while (n < limit && (!gc2_grey_empty(g) || !lj_gc2_ssb_empty(g))) {
-    uint32_t step = gc2_worker_drain_logical(g, tg, limit - n, 1);
-    if (step == 0)
-      break;
-    if (step > limit - n)
-      n = limit;
-    else
-      n += step;
-  }
-  return n;
-}
-
 static uint32_t gc2_fixpoint_drain(global_State *g, TGState *logical_tg,
-				    uint32_t limit, int worker_owned)
+				    uint32_t limit)
 {
-  if (!worker_owned)
-    return gc2_worker_drain_budget(g, logical_tg, limit);
   if (logical_tg && logical_tg->gl == g &&
       !lj_tg_flags_test_acq(logical_tg, TGF_DEAD))
     (void)gc2_flush_ssb(g, logical_tg, 0);
@@ -23719,7 +23696,7 @@ static int gc2_mark_root_snapshot(global_State *g, int automatic)
 }
 
 static uint32_t gc2_fixpoint_round(global_State *g, lua_State *L,
-				    uint32_t limit, int worker_owned, int automatic)
+				    uint32_t limit, int automatic)
 {
   TGState *logical_tg = L ? L2TG(L) : lj_thr_get_tg();
   uint32_t phase, fixpoint, work_pending;
@@ -23747,14 +23724,13 @@ static uint32_t gc2_fixpoint_round(global_State *g, lua_State *L,
     return 0;
   }
   (void)gc2_marks_this_round_xchg_acqrel(g, 0);
-  (void)gc2_fixpoint_drain(g, logical_tg, limit, worker_owned);
+  (void)gc2_fixpoint_drain(g, logical_tg, limit);
   if (gc2_deferred_epoch_acq(g) != defer0) {
     gc2_fixpoint_rounds_add(g, 1);
     return 0;
   }
   work_pending = !gc2_grey_empty(g) || !gc2_recovery_empty(g) ||
-    !(worker_owned ? gc2_ssb_published_empty(g) :
-		       gc2_ssb_detached_empty(g));
+    !gc2_ssb_published_empty(g);
   if (work_pending && gc2_thread_scan_needscan_pending_acq(g) == 0) {
     /*
     ** A root snapshot cannot close the mark fixpoint while older grey work is
@@ -23779,7 +23755,7 @@ static uint32_t gc2_fixpoint_round(global_State *g, lua_State *L,
       return 0;
     }
   }
-  (void)gc2_fixpoint_drain(g, logical_tg, limit, worker_owned);
+  (void)gc2_fixpoint_drain(g, logical_tg, limit);
   if (gc2_deferred_epoch_acq(g) != defer0) {
     gc2_fixpoint_rounds_add(g, 1);
     return 0;
@@ -23803,7 +23779,7 @@ static uint32_t gc2_fixpoint_round(global_State *g, lua_State *L,
       gc2_fixpoint_rounds_add(g, 1);
       return 0;
     }
-    (void)gc2_fixpoint_drain(g, logical_tg, limit, worker_owned);
+    (void)gc2_fixpoint_drain(g, logical_tg, limit);
     if (gc2_deferred_epoch_acq(g) != defer0) {
       gc2_fixpoint_rounds_add(g, 1);
       return 0;
@@ -23844,12 +23820,20 @@ static uint32_t gc2_fixpoint_round(global_State *g, lua_State *L,
 
 uint32_t lj_gc2_fixpoint_round(global_State *g, lua_State *L, uint32_t limit)
 {
-  return gc2_fixpoint_round(g, L, limit, 0, 0);
+  uint32_t hit;
+  /* A trace exit can race a pool worker reopening native entry in MARK.
+  ** Keep the claim across both drains and the root snapshot. An outstanding
+  ** root epoch is resumable, so a parked mutator cannot block this exit. */
+  if (!g || !limit || gc2_phase_acq(g) != LJ_GC2_MARK || !gc2_worker_claim(g))
+    return 0;
+  hit = gc2_fixpoint_round(g, L, limit, 1);
+  gc2_worker_release(g);
+  return hit;
 }
 
 static uint32_t lj_gc2_fixpoint_run(global_State *g, lua_State *L,
 				    uint32_t max_rounds, uint32_t limit,
-				    int worker_owned, int automatic)
+				    int automatic)
 {
   uint32_t i;
   uint64_t defer0;
@@ -23857,7 +23841,7 @@ static uint32_t lj_gc2_fixpoint_run(global_State *g, lua_State *L,
     return 0;
   defer0 = gc2_deferred_epoch_acq(g);
   for (i = 0; i < max_rounds; i++) {
-    if (gc2_fixpoint_round(g, L, limit, worker_owned, automatic))
+    if (gc2_fixpoint_round(g, L, limit, automatic))
       return 1;
     if (gc2_deferred_epoch_acq(g) != defer0 ||
 	gc2_fixpoint_epoch_actions_acq(g))
@@ -23919,7 +23903,7 @@ static uint32_t gc2_mark_close_help(global_State *g, lua_State *L,
       (void)gc2_fixpoint_epoch_continue(g);
     return 0;
   }
-  hit = lj_gc2_fixpoint_run(g, L, max_rounds, limit, 1,
+  hit = lj_gc2_fixpoint_run(g, L, max_rounds, limit,
     automatic || gc2_mark_close_intent_acq(g) == GC2_MARK_CLOSE_ASYNC);
   if (hit && gc2_phase_acq(g) == LJ_GC2_MARK &&
       gc2_jit_phase_gate_acq(g) == 0 && !lj_tg_any_jit_active(g)) {

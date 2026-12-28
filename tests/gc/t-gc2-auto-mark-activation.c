@@ -1,6 +1,6 @@
 /*
-** Exercise ordinary allocation and one-unit public GC steps with a managed
-** owner parked outside a declared native section at MARK and WEAK boundaries.
+** Exercise allocation, public GC steps and trace-exit assistance with a
+** managed owner parked outside a native section at MARK and WEAK boundaries.
 ** The watchdog releases the peer on failure so the embedding can shut down.
 */
 #include <assert.h>
@@ -26,6 +26,7 @@ static atomic_int timed_out;
 static atomic_int peer_resumed_mark;
 static int initial_phase;
 static int public_step;
+static int trace_exit;
 static int weak_flush_only;
 static int close_pending;
 
@@ -104,7 +105,19 @@ static int start_allocation(lua_State *L)
 {
   assert(atomic_load(&owner_parked));
   atomic_store(&allocation_started, 1);
-  if (public_step) {
+  if (trace_exit) {
+    global_State *g = G(L);
+    unsigned i;
+    /* Run the same bounded MARK assist as lj_trace_exit. The peer cannot
+    ** acknowledge a root request until this call returns and releases it. */
+    for (i = 0; i < 256 && !gc2_hs_pending_acq(g); i++) {
+      (void)lj_gc2_fixpoint_round(g, L, LJ_GC2_WORKER_DRAIN_BATCH);
+      if (atomic_load(&timed_out))
+        break;
+    }
+    assert(gc2_worker_active_acq(g) == 0);
+    assert(gc2_hs_pending_acq(g) || atomic_load(&timed_out));
+  } else if (public_step) {
     unsigned i;
     for (i = 0; i < 256 && !gc2_hs_pending_acq(G(L)); i++)
       assert(lua_gc(L, LUA_GCSTEP, 1) == 0 || atomic_load(&timed_out));
@@ -287,6 +300,12 @@ int main(void)
     if (run_case(LJ_GC2_WEAK))
       return 1;
   }
+  public_step = 0;
+  trace_exit = 1;
+  weak_flush_only = 0;
+  if (run_case(LJ_GC2_MARK))
+    return 1;
+  trace_exit = 0;
   public_step = 1;
   close_pending = 1;
   weak_flush_only = 0;

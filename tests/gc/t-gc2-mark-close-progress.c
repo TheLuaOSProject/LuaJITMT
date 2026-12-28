@@ -106,6 +106,20 @@ int main(void)
   assert(gc2_worker_active_cas(g, &expect, 1));
   closes = gc2_mark_complete_runs_acq(g);
   la_store32_rel(&audit_waits, 1);
+  /* A trace exit must not close a peer's native turn, reset its round
+  ** counters or start a competing root scan while the peer owns MARK. */
+  {
+    uint32_t gate = gc2_jit_phase_gate_acq(g);
+    uint64_t rounds = gc2_fixpoint_rounds_acq(g);
+    uint64_t marks = gc2_marks_this_round_acq(g);
+    assert(lj_gc2_fixpoint_round(g, L, LJ_GC2_WORKER_DRAIN_BATCH) == 0);
+    assert(gc2_worker_active_acq(g) == 1);
+    assert(gc2_jit_phase_gate_acq(g) == gate);
+    assert(gc2_fixpoint_rounds_acq(g) == rounds);
+    assert(gc2_marks_this_round_acq(g) == marks);
+    assert(gc2_mark_root_scanned_acq(g) == 0);
+    assert(gc2_hs_pending_acq(g) == 0);
+  }
   assert(lj_gc2_mark_complete(g, L, 1, 1) == 0);
   assert(lj_gc2_step_explicit(L, 1) == 0);
   (void)lj_gc_step(L);  /* The actual allocation-triggered driver. */
