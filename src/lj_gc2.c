@@ -317,6 +317,7 @@ static uint32_t gc2_test_weak_frontier_fault_armed;
 static uint32_t gc2_test_weak_frontier_fault_hits;
 static uint32_t gc2_test_weak_overflow_fail_alloc;
 static LJGC2WeakClearTestHook gc2_test_weak_clear_before_cas_hook;
+static void *gc2_test_worker_park;
 static uint32_t gc2_table_token_test_pause_stage;
 static uint32_t gc2_table_token_test_paused_count;
 static uint32_t gc2_table_token_test_pause_release;
@@ -325,6 +326,11 @@ static LJGC2TestProgressMetrics gc2_test_progress_metrics;
 
 #define GC2_PROGRESS_ADD(field) \
   ((void)la_add64_rlx(&gc2_test_progress_metrics.field, 1))
+
+void lj_gc2_test_worker_park_hook(void (*hook)(uint32_t))
+{
+  la_storeptr_rel(&gc2_test_worker_park, (void *)hook);
+}
 
 void lj_gc2_test_progress_metrics_reset(void)
 {
@@ -1682,7 +1688,6 @@ static int gc2_small_cdata_span_exact(GCArena *a, uint32_t start,
 static void gc2_worker_release(global_State *g)
 {
   gc2_worker_active_rel(g, 0);
-  la_futex_wake(&g->gc2.worker_active, 0x7fffffff);
 }
 
 static HugeTab *gc2_small_arena_registry_new(global_State *g)
@@ -2478,7 +2483,7 @@ static int gc2_worker_control_lock_l(global_State *g, lua_State *L,
       uint32_t actions;
       lj_native_enter(L2TG(L));
       if (expect != 0)
-	gc2_worker_control_futex_wait(g, expect, 1000000);
+	gc2_worker_token_wait(&g->gc2.worker_control, 1000000);
       else
 	gc2_peer_wait_no_l();
       actions = lj_native_leave(L);
@@ -2488,7 +2493,7 @@ static int gc2_worker_control_lock_l(global_State *g, lua_State *L,
 	return 0;
     } else {
       if (expect != 0)
-	gc2_worker_control_futex_wait(g, expect, 1000000);
+	gc2_worker_token_wait(&g->gc2.worker_control, 1000000);
       else
 	gc2_peer_wait_no_l();
     }
@@ -2502,8 +2507,7 @@ static void gc2_worker_control_lock(global_State *g)
 
 static void gc2_worker_control_unlock(global_State *g)
 {
-  gc2_worker_control_rel(g, 0);
-  gc2_worker_control_futex_wake(g, 0x7fffffff);
+  gc2_worker_control_release(g);
 }
 
 static int gc2_worker_stop_locked_l(global_State *g, lua_State *L,
@@ -2906,8 +2910,15 @@ static void *gc2_worker_main(void *arg)
 	deferred = 1;
 	break;
       }
-      if (step == 0 && freed == 0)
+      if (step == 0 && freed == 0) {
+#ifdef LJ_GC2_TEST_HELPERS
+	void (*hook)(uint32_t) =
+	  (void (*)(uint32_t))la_loadptr_acq(&gc2_test_worker_park);
+	if (hook)
+	  hook(wake);
+#endif
 	break;
+      }
       total = step > ~(uint32_t)0 - total ? ~(uint32_t)0 : total + step;
     }
     if (!deferred && gc2_worker_stop_acq(g) == 0 &&
@@ -3221,10 +3232,10 @@ int lj_gc2_collect_active(lua_State *L)
       if (gc2_deferred_epoch_acq(g) != defer0)
 	return 0;
       close_result = gc2_mark_complete_result(g, L, 64, ~(uint32_t)0, 1);
-      if (close_result == GC2_DRIVER_COMPLETE) {
-	lj_gc2_mark_to_weak(g);
+      /* Success includes the phase transition. Never apply this result to
+      ** a later MARK if another thread ran a full cycle in the meantime. */
+      if (close_result == GC2_DRIVER_COMPLETE)
 	continue;
-      }
       if (close_result == GC2_DRIVER_DEFERRED)
 	return 0;
       gc2_peer_wait_l(L);
@@ -3403,10 +3414,8 @@ static int gc2_step(lua_State *L, uint32_t budget, uint32_t sweep_limit,
 	available -= drained;
       }
       close_result = gc2_mark_complete_result(g, L, 1, available, 1);
-      if (close_result == GC2_DRIVER_COMPLETE) {
-	lj_gc2_mark_to_weak(g);
+      if (close_result == GC2_DRIVER_COMPLETE)
 	continue;
-      }
       if (close_result == GC2_DRIVER_DEFERRED)
 	break;
       if (gc2_step_retry(L, budget))
@@ -4890,10 +4899,11 @@ int lj_gc2_minor_roots_skip_bridge_mark(global_State *g)
   return lj_gc2_mark_phase_active(g) && lj_gc2_minor_roots_active(g);
 }
 
-void lj_gc2_mark_to_weak(global_State *g)
+static void gc2_mark_to_weak_owned(global_State *g)
 {
   uint32_t expect = LJ_GC2_MARK;
-  if (!g || gc2_phase_acq(g) != LJ_GC2_MARK)
+  lj_assertG(gc2_worker_active_acq(g), "MARK transition without a worker");
+  if (gc2_phase_acq(g) != LJ_GC2_MARK)
     return;
   if (gc2_jit_phase_gate_acq(g) != 0)
     gc2_jit_phase_gate_close(g);
@@ -4921,6 +4931,18 @@ void lj_gc2_mark_to_weak(global_State *g)
   gc2_mark_to_weak_add(g, 1);
   gc2_phase_gate_release(g);
   lj_gc2_worker_wake(g);  /* 05 section 5.6.3 parked worker scheduler. */
+}
+
+/* Explicit phase setup must exclude a drain reopening its MARK JIT gate.
+** The production close helper already owns the token across the fixpoint. */
+void lj_gc2_mark_to_weak(global_State *g)
+{
+  if (!g || gc2_phase_acq(g) != LJ_GC2_MARK ||
+      !gc2_worker_claim_fixpoint(g))
+    return;
+  if (!gc2_fixpoint_epoch_actions_acq(g))
+    gc2_mark_to_weak_owned(g);
+  gc2_worker_release(g);
 }
 
 static void gc2_weak_to_sweep_drain_boundary(global_State *g, lua_State *L)
@@ -5525,7 +5547,7 @@ static void gc2_peer_wait_l(lua_State *L)
     ** instead of burning millions of retry-yields while GC workers and an
     ** explicit collector compete for the zero window. */
     lj_native_enter(L2TG(L));
-    la_futex_wait(&g->gc2.worker_active, active, 1000000);
+    gc2_worker_token_wait(&g->gc2.worker_active, 1000000);
     (void)lj_native_leave(L);
     return;
   }
@@ -23923,7 +23945,7 @@ static uint32_t gc2_mark_close_help(global_State *g, lua_State *L,
     /* Hold worker_active through the MARK->WEAK CAS. Splitting successful
     ** completion from lj_gc2_mark_to_weak let a background worker repeatedly
     ** steal the zero window and starve the transition. */
-    lj_gc2_mark_to_weak(g);
+    gc2_mark_to_weak_owned(g);
   }
   /* Completion success is the combined transition LP, not merely a stale
   ** fixpoint hit observed before a recorder/JIT edge reopened MARK. */

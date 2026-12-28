@@ -401,7 +401,7 @@ return function(add)
     description = "staged GC2 parked-worker scheduler behavior and fixtures",
     run = function(t)
       local pthread = os.getenv("PTHREAD") or "-pthread"
-      build.clean_build(t)
+      build.clean_build(t, build.gc2_test_helper_opts())
 
       compile_and_run_c(t, t:tmp("lj_t-gc2-worker-scheduler"),
                         "gc/t-gc2-worker-scheduler.c", {
@@ -414,6 +414,7 @@ return function(add)
       if jit.os == "Linux" and jit.arch == "x64" then
         compile_and_run_c(t, t:tmp("lj_t-gc2-worker-control"),
                           "gc/t-gc2-worker-control.c", {
+          cflags = gc2_test_cflags,
           libs = { "-lm", "-ldl", pthread, "-Wl,--wrap=pthread_create",
                    "-Wl,--wrap=pthread_join", "-Wl,--wrap=lj_trace_flushall_hs_noevent",
                    "-Wl,--wrap=lj_jit_token_acquire_wait" },
@@ -421,6 +422,7 @@ return function(add)
         })
         compile_and_run_c(t, t:tmp("lj_t-gc2-worker-queues"),
                           "gc/t-gc2-worker-queues.c", {
+          cflags = gc2_test_cflags,
           libs = { "-lm", "-ldl", pthread,
                    "-Wl,--wrap=lj_mem_new_tg_nothrow", "-Wl,--wrap=lj_mem_free" },
           timeout = "30s"

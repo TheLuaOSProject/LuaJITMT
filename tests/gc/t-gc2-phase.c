@@ -111,7 +111,6 @@ static void *release_assist_worker_active(void *arg)
   peer_release_wait_native(rel);
   gc2_assist_active_rel(rel->g, 0);
   gc2_worker_active_rel(rel->g, 0);
-  la_futex_wake(&rel->g->gc2.worker_active, 0x7fffffff);
   return NULL;
 }
 
@@ -710,8 +709,15 @@ static void test_stale_mark_intent_does_not_block_weak(lua_State *L,
 
   gc2_worker_active_rel(g, 1);
   gc2_mark_close_intent_rel(g, 1);
-  lj_gc2_mark_to_weak(g);
+  {
+    uint32_t gate = gc2_jit_phase_gate_acq(g);
+    lj_gc2_mark_to_weak(g);
+    assert(gc2_phase_acq(g) == LJ_GC2_MARK);
+    assert(gc2_jit_phase_gate_acq(g) == gate);
+    assert(gc2_worker_active_acq(g) == 1);
+  }
   gc2_worker_active_rel(g, 0);
+  lj_gc2_mark_to_weak(g);
   assert(gc2_phase_acq(g) == LJ_GC2_WEAK);
 
   /* Model preemption after the close helper's MARK->WEAK publication and

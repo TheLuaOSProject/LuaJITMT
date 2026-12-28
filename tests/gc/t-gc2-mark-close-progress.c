@@ -170,7 +170,6 @@ int main(void)
   gc2_jit_phase_gate_rel(g, 0);
   gc2_jit_mark_yield_until_ns_rel(g, 0);
   gc2_worker_active_rel(g, 0);
-  la_futex_wake(&g->gc2.worker_active, 0x7fffffff);
   closed = wait_for_mark_close(g);
   assert(lj_gc2_workers_set(g, 0));
   (void)lj_native_leave(L);

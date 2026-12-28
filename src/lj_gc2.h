@@ -722,6 +722,7 @@ LJ_FUNC void lj_gc2_test_rescan_pending_clear_cycle(global_State *g,
 LJ_FUNC int lj_gc2_test_grey_push(global_State *g, GCobj *o);
 LJ_FUNC GCobj *lj_gc2_test_grey_steal(global_State *g);
 LJ_FUNC int lj_gc2_test_grey_empty(global_State *g);
+LJ_FUNC void lj_gc2_test_worker_park_hook(void (*hook)(uint32_t));
 #endif
 LJ_FUNC void lj_gc2_test_worker_wake(global_State *g);
 LJ_FUNC int lj_gc2_test_finalizer_try_enter(global_State *g);

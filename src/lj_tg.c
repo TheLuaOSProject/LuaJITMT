@@ -1277,12 +1277,6 @@ static int tg_dead_grace_done(global_State *g, TGState *main_tg, uint64_t epoch)
     !mt_entering_acq(g);
 }
 
-static void tg_worker_control_leave(global_State *g)
-{
-  gc2_worker_control_rel(g, 0);
-  gc2_worker_control_futex_wake(g, 0x7fffffff);
-}
-
 static uint32_t tg_finish_empty_dead(global_State *g, int terminal)
 {
   TGState *main_tg = g->main_tg, *tg = main_tg->dead_tg_head;
@@ -1329,7 +1323,7 @@ static uint32_t tg_finish_empty_dead(global_State *g, int terminal)
   if (!main_tg->dead_tg_head)
     main_tg->dead_tg_tail = NULL;
   tg_reclaim_writer_leave(g);
-  tg_worker_control_leave(g);
+  gc2_worker_control_release(g);
   /* Both discovery paths are gone. No reader from the old list or the stable
   ** slot can still acquire the body, and its allocators contain no mappings. */
   for (i = 0; i < n; i++) {
@@ -1341,7 +1335,7 @@ static uint32_t tg_finish_empty_dead(global_State *g, int terminal)
   }
   return n;
 held:
-  tg_worker_control_leave(g);
+  gc2_worker_control_release(g);
   return 0;
 }
 

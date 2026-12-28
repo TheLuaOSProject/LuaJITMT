@@ -5276,9 +5276,31 @@ static LJ_AINLINE void gc2_n_workers_rel(global_State *g, uint32_t n)
   la_store32_rel(&g->gc2.n_workers, n);
 }
 
+/* A claimant only attempts 0 -> 1. Explicit collectors and pool controllers
+** which must sleep mark the very same word before parking. An owner that
+** publishes zero first defeats this registration, otherwise its exchange
+** observes the marker and wakes all contenders, including on rollback.
+** The marker is sticky until release so a timed-out peer cannot erase
+** another peer's registration. Both nonzero states have one owner. */
+enum { LJ_GC2_WORKER_WAITERS = 2 };
+
+static LJ_AINLINE void gc2_worker_token_wait(uint32_t *word, int64_t timeout_ns)
+{
+  uint32_t held = 1;
+  if (la_cas32(word, &held, LJ_GC2_WORKER_WAITERS, LA_ACQ_REL, LA_ACQ) ||
+      held == LJ_GC2_WORKER_WAITERS)
+    la_futex_wait(word, LJ_GC2_WORKER_WAITERS, timeout_ns);
+}
+
+static LJ_AINLINE void gc2_worker_token_release(uint32_t *word)
+{
+  if (la_xchg32_acqrel(word, 0) == LJ_GC2_WORKER_WAITERS)
+    la_futex_wake(word, 0x7fffffff);
+}
+
 static LJ_AINLINE uint32_t gc2_worker_control_acq(global_State *g)
 {
-  return la_load32_acq(&g->gc2.worker_control);
+  return la_load32_acq(&g->gc2.worker_control) != 0;
 }
 
 static LJ_AINLINE void gc2_worker_control_store_rlx(global_State *g,
@@ -5287,27 +5309,15 @@ static LJ_AINLINE void gc2_worker_control_store_rlx(global_State *g,
   la_store32_rlx(&g->gc2.worker_control, owner);
 }
 
-static LJ_AINLINE void gc2_worker_control_rel(global_State *g, uint32_t owner)
+static LJ_AINLINE void gc2_worker_control_release(global_State *g)
 {
-  la_store32_rel(&g->gc2.worker_control, owner);
+  gc2_worker_token_release(&g->gc2.worker_control);
 }
 
 static LJ_AINLINE int gc2_worker_control_cas(global_State *g, uint32_t *oldp,
 					     uint32_t owner)
 {
   return la_cas32(&g->gc2.worker_control, oldp, owner, LA_ACQ_REL, LA_ACQ);
-}
-
-static LJ_AINLINE void gc2_worker_control_futex_wake(global_State *g, int n)
-{
-  la_futex_wake(&g->gc2.worker_control, n);
-}
-
-static LJ_AINLINE void gc2_worker_control_futex_wait(global_State *g,
-						     uint32_t owner,
-						     int64_t timeout_ns)
-{
-  la_futex_wait(&g->gc2.worker_control, owner, timeout_ns);
 }
 
 static LJ_AINLINE void *gc2_worker_thread_acq(global_State *g, uint32_t i)
@@ -5914,7 +5924,7 @@ static LJ_AINLINE void gc2_finalizer_drain_test_release_rel(global_State *g,
 
 static LJ_AINLINE uint32_t gc2_worker_active_acq(global_State *g)
 {
-  return la_load32_acq(&g->gc2.worker_active);
+  return la_load32_acq(&g->gc2.worker_active) != 0;
 }
 
 static LJ_AINLINE void gc2_worker_active_store_rlx(global_State *g,
@@ -5926,7 +5936,10 @@ static LJ_AINLINE void gc2_worker_active_store_rlx(global_State *g,
 static LJ_AINLINE void gc2_worker_active_rel(global_State *g,
 					     uint32_t active)
 {
-  la_store32_rel(&g->gc2.worker_active, active);
+  if (active)
+    la_store32_rel(&g->gc2.worker_active, active);
+  else
+    gc2_worker_token_release(&g->gc2.worker_active);
 }
 
 static LJ_AINLINE int gc2_worker_active_cas(global_State *g, uint32_t *oldp,

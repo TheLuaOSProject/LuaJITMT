@@ -104,8 +104,7 @@ static void *hold_control(void *arg)
   la_store32_rel(&control_ready, 1);
   wait_flag(&control_release, "unbound controller release");
   assert_cursor(tg, next);
-  gc2_worker_control_rel(g, 0);
-  gc2_worker_control_futex_wake(g, 1);
+  gc2_worker_control_release(g);
   return NULL;
 }
 

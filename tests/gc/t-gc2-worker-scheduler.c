@@ -13,11 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__linux__) && defined(__x86_64__)
-#include <signal.h>
-#include <ucontext.h>
-#endif
-
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
@@ -44,6 +39,55 @@ static uint32_t worker_start_create_paused;
 static uint32_t worker_start_create_release;
 static global_State *worker_start_expect_no_traces_g;
 static uint32_t worker_join_fail_once;
+
+typedef struct WorkerTokenWait {
+  uint32_t *word;
+  uint32_t ready;
+} WorkerTokenWait;
+
+static void *wait_token_release(void *arg)
+{
+  WorkerTokenWait *wait = (WorkerTokenWait *)arg;
+  (void)la_add32_acqrel(&wait->ready, 1);
+  while (la_load32_acq(wait->word) != 0)
+    gc2_worker_token_wait(wait->word, -1);
+  return NULL;
+}
+
+static void test_worker_token_notifications(global_State *g)
+{
+  pthread_t peer[3];
+  WorkerTokenWait wait;
+  uint32_t control, i;
+  for (control = 0; control < 2; control++) {
+    uint32_t expected = 0;
+    wait.word = control ? &g->gc2.worker_control : &g->gc2.worker_active;
+    wait.ready = 0;
+    /* Release before registration must never park, even without a timeout. */
+    gc2_worker_token_wait(wait.word, -1);
+    assert(la_cas32(wait.word, &expected, 1, LA_ACQ_REL, LA_ACQ));
+    for (i = 0; i < 3; i++)
+      assert(pthread_create(&peer[i], NULL, wait_token_release, &wait) == 0);
+    while (la_load32_acq(&wait.ready) != 3 ||
+	   la_load32_acq(wait.word) != LJ_GC2_WORKER_WAITERS)
+      lj_thr_sched_yield();
+    /* A fourth wait can expire without clearing anyone else's wake. */
+    gc2_worker_token_wait(wait.word, 0);
+    assert(la_load32_acq(wait.word) == LJ_GC2_WORKER_WAITERS);
+    if (control) {
+      assert(gc2_worker_control_acq(g) == 1);
+      assert(!gc2_worker_control_cas(g, &expected, 1));
+      gc2_worker_control_release(g);
+    } else {
+      assert(gc2_worker_active_acq(g) == 1);
+      assert(!gc2_worker_active_cas(g, &expected, 1));
+      gc2_worker_active_rel(g, 0);
+    }
+    for (i = 0; i < 3; i++)
+      assert(pthread_join(peer[i], NULL) == 0);
+    assert(la_load32_acq(wait.word) == 0);
+  }
+}
 
 static void test_publish_sweep_phase(global_State *g)
 {
@@ -83,66 +127,6 @@ static void test_reset_sweep_phase(global_State *g)
   assert(idle.state == LJ_GC2_ACT_IDLE);
   assert(!lj_gc2_activation_reclaim_veto(g));
 }
-
-#if defined(__linux__) && defined(__x86_64__)
-/*
-** The production loop deliberately has no test hook in its wake/park fast
-** path. Linux/x86-64 trap-flag stepping lets this fixture stop the real worker
-** at the exact observable instruction window instead: the forced zero-drain
-** busy counter has advanced, while the following park counter has not.
-*/
-#define WORKER_PARK_TRACE_SIGNAL SIGUSR2
-#define WORKER_PARK_TRACE_FLAG 0x100u
-
-static global_State *worker_park_trace_g;
-static uint64_t worker_park_busy_base;
-static uint64_t worker_park_parks_base;
-static uint32_t worker_park_trace_armed;
-static uint32_t worker_park_trace_seen;
-static uint32_t worker_park_trace_release;
-
-static void worker_park_trace_flag(void *vctx, int enable)
-{
-  ucontext_t *ctx = (ucontext_t *)vctx;
-  if (enable)
-    ctx->uc_mcontext.gregs[REG_EFL] |= WORKER_PARK_TRACE_FLAG;
-  else
-    ctx->uc_mcontext.gregs[REG_EFL] &= ~WORKER_PARK_TRACE_FLAG;
-}
-
-static void worker_park_trace_start(int sig, siginfo_t *info, void *vctx)
-{
-  UNUSED(sig); UNUSED(info);
-  if (la_load32_acq(&worker_park_trace_armed))
-    worker_park_trace_flag(vctx, 1);
-}
-
-static void worker_park_trace_step(int sig, siginfo_t *info, void *vctx)
-{
-  global_State *g;
-  uint64_t busy, parks, busy_base, parks_base;
-  UNUSED(sig); UNUSED(info);
-
-  if (!la_load32_acq(&worker_park_trace_armed)) {
-    worker_park_trace_flag(vctx, 0);
-    return;
-  }
-  g = (global_State *)la_loadptr_acq((void *const *)&worker_park_trace_g);
-  if (!g)
-    return;
-  busy_base = la_load64_acq(&worker_park_busy_base);
-  parks_base = la_load64_acq(&worker_park_parks_base);
-  busy = gc2_worker_busy_retries_acq(g);
-  parks = gc2_worker_parks_acq(g);
-  if (busy == busy_base + 1u && parks == parks_base) {
-    /* Resume without further single-step traps after the publisher commits. */
-    worker_park_trace_flag(vctx, 0);
-    la_store32_rel(&worker_park_trace_seen, 1);
-    while (!la_load32_acq(&worker_park_trace_release))
-      __asm__ __volatile__("pause" ::: "memory");
-  }
-}
-#endif
 
 static uint32_t scheduler_trace_count(global_State *g)
 {
@@ -224,6 +208,26 @@ static int wait_ssb_empty(global_State *g)
     sleep_ns(1000000L);
   }
   return 0;
+}
+
+/* A visible mark or slot clear can precede the worker's counter updates and
+** token release. Another worker may also start a drain before we sample it. */
+static void advance_phase(global_State *g, uint32_t from, uint32_t to,
+                          void (*attempt)(global_State *))
+{
+  int i;
+  assert(gc2_phase_acq(g) == from);
+  for (i = 0; i < 1000; i++) {
+    attempt(g);
+    if (gc2_phase_acq(g) == to)
+      return;
+    assert(gc2_phase_acq(g) == from);
+    if (gc2_worker_active_acq(g))
+      gc2_worker_token_wait(&g->gc2.worker_active, 1000000);
+    else
+      lj_thr_sched_yield();
+  }
+  assert(gc2_phase_acq(g) == to);
 }
 
 static int wait_gc2_counter_at_least(global_State *g,
@@ -492,7 +496,7 @@ static int weak_entry_is_nil(lua_State *L, GCtab *weak, GCtab *key)
 {
   TValue k;
   settabV(L, &k, key);
-  return tvisnil(lj_tab_get(L, weak, &k));
+  return lj_tv_isnil_acq(lj_tab_get(L, weak, &k));
 }
 
 static void test_two_worker_contention(global_State *g)
@@ -535,7 +539,6 @@ static void test_two_worker_contention(global_State *g)
   wake = gc2_worker_wake_acq(g);
   assert(wait_gc2_counter_at_least(g, gc2_worker_parks_acq, parks0 + 2u));
   gc2_worker_active_rel(g, 0);
-  la_futex_wake(&g->gc2.worker_active, 0x7fffffff);
   assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq,
 				   async0 + 1u));
   assert(gc2_worker_wake_acq(g) == wake);
@@ -752,147 +755,90 @@ static void test_bounded_ssb_private_remainder(global_State *g)
   assert(gc2_n_workers_acq(g) == 2);
 }
 
-static void test_worker_wake_between_snapshot_and_park(lua_State *L,
-						global_State *g)
+static uint32_t park_sequence;
+static uint32_t parked_workers;
+static uint32_t park_release;
+
+static void pause_before_park(uint32_t wake)
 {
-#if defined(__linux__) && defined(__x86_64__)
-  struct sigaction start_sa, step_sa, old_start_sa, old_step_sa;
-  sigset_t trace_set, old_mask;
-  LJThr *worker;
+  if (wake != la_load32_acq(&park_sequence))
+    return;
+  (void)la_add32_acqrel(&parked_workers, 1);
+  while (!la_load32_acq(&park_release))
+    lj_thr_sched_yield();
+  (void)la_sub32_acqrel(&parked_workers, 1);
+}
+
+/* Observe the real drain's wake snapshot. A worker completing an older
+** iteration must retry on the new sequence before we let it count. */
+static void pause_idle_workers(global_State *g)
+{
+  uint32_t n = gc2_n_workers_acq(g);
+  int i;
+  assert(n && gc2_phase_acq(g) == LJ_GC2_IDLE);
+  assert(la_load32_acq(&parked_workers) == 0);
+  la_store32_rel(&park_sequence, gc2_worker_wake_acq(g) + 1u);
+  la_store32_rel(&park_release, 0);
+  lj_gc2_test_worker_park_hook(pause_before_park);
+  lj_gc2_test_worker_wake(g);
+  for (i = 0; i < 10000 && la_load32_acq(&parked_workers) != n; i++)
+    sleep_ns(100000L);
+  assert(la_load32_acq(&parked_workers) == n);
+  assert(la_load32_acq(&park_sequence) == gc2_worker_wake_acq(g));
+}
+
+static void resume_idle_workers(void)
+{
+  int i;
+  lj_gc2_test_worker_park_hook(NULL);
+  la_store32_rel(&park_release, 1);
+  for (i = 0; i < 10000 && la_load32_acq(&parked_workers); i++)
+    sleep_ns(100000L);
+  assert(la_load32_acq(&parked_workers) == 0);
+}
+
+static void test_worker_wake_between_snapshot_and_park(lua_State *L,
+                                                       global_State *g)
+{
   GCobj *obj;
-  uint64_t parks0, busy0, drained0, published_wake = 0;
-  int i, caught = 0, drained_without_rescue = 0, queue_drained = 0;
-  int object_unlinked = 0, worker_started = 0;
+  uint64_t parks, drained;
+  uint32_t wake;
 
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_finalizer_mpsc_acq(g) == NULL);
   assert(gc2_finalizer_tail_acq(g) == NULL);
   assert(lj_gc2_workers_set(g, 0) == 1);
-  assert(gc2_n_workers_acq(g) == 0);
-
   lua_settop(L, 0);
   lua_newtable(L);
   obj = obj2gco(tabV(L->top - 1));
-  object_unlinked = unlink_root_object(g, obj);
-  assert(object_unlinked);
+  assert(unlink_root_object(g, obj));
 
-  sigemptyset(&trace_set);
-  sigaddset(&trace_set, WORKER_PARK_TRACE_SIGNAL);
-  sigaddset(&trace_set, SIGTRAP);
-  assert(pthread_sigmask(SIG_UNBLOCK, &trace_set, &old_mask) == 0);
-
-  memset(&step_sa, 0, sizeof(step_sa));
-  step_sa.sa_sigaction = worker_park_trace_step;
-  sigemptyset(&step_sa.sa_mask);
-  step_sa.sa_flags = SA_SIGINFO;
-  assert(sigaction(SIGTRAP, &step_sa, &old_step_sa) == 0);
-
-  memset(&start_sa, 0, sizeof(start_sa));
-  start_sa.sa_sigaction = worker_park_trace_start;
-  sigemptyset(&start_sa.sa_mask);
-  start_sa.sa_flags = SA_SIGINFO;
-  assert(sigaction(WORKER_PARK_TRACE_SIGNAL, &start_sa, &old_start_sa) == 0);
-
-  la_storeptr_rel((void **)&worker_park_trace_g, g);
-  la_store32_rel(&worker_park_trace_armed, 0);
-  la_store32_rel(&worker_park_trace_seen, 0);
-  la_store32_rel(&worker_park_trace_release, 0);
-
-  parks0 = gc2_worker_parks_acq(g);
+  parks = gc2_worker_parks_acq(g);
   assert(lj_gc2_workers_set(g, 1) == 1);
-  worker_started = 1;
-  assert(gc2_n_workers_acq(g) == 1);
-  assert(wait_gc2_counter_at_least(g, gc2_worker_parks_acq, parks0 + 1u));
+  assert(wait_gc2_counter_at_least(g, gc2_worker_parks_acq, parks + 1u));
 
-  /*
-  ** Leave the real worker's drain with zero progress, then single-step from
-  ** its interrupted futex return. The first busy/park counter skew is exactly
-  ** after the iteration's pre-drain wake snapshot and before its park
-  ** decision. Publishing in that skew caught the former late-snapshot bug:
-  ** the worker used to snapshot the new sequence and sleep on queued work.
-  */
-  parks0 = gc2_worker_parks_acq(g);
-  busy0 = gc2_worker_busy_retries_acq(g);
-  la_store64_rel(&worker_park_busy_base, busy0);
-  la_store64_rel(&worker_park_parks_base, parks0);
-  gc2_worker_active_rel(g, 1);
-  gc2_phase_rel(g, LJ_GC2_MARK);
-  la_store32_rel(&worker_park_trace_armed, 1);
+  pause_idle_workers(g);
+  parks = gc2_worker_parks_acq(g);
+  drained = gc2_finalizer_mpsc_drained_acq(g);
+  lj_gc2_test_finalizer_enqueue(g, obj);
+  assert(gc2_finalizer_mpsc_acq(g) != NULL);
+  wake = gc2_worker_wake_acq(g);
+  assert(gc2_worker_parks_acq(g) == parks);
 
-  worker = (LJThr *)gc2_worker_thread_acq(g, 0);
-  assert(worker != NULL);
-  assert(pthread_kill(worker->handle, WORKER_PARK_TRACE_SIGNAL) == 0);
-  for (i = 0; i < 10000; i++) {
-    if (la_load32_acq(&worker_park_trace_seen)) {
-      caught = 1;
-      break;
-    }
-    sleep_ns(100000L);
-  }
-
-  if (caught) {
-    assert(gc2_worker_busy_retries_acq(g) == busy0 + 1u);
-    assert(gc2_worker_parks_acq(g) == parks0);
-    drained0 = gc2_finalizer_mpsc_drained_acq(g);
-    lj_gc2_test_finalizer_enqueue(g, obj);
-    assert(gc2_finalizer_mpsc_acq(g) != NULL);
-    published_wake = gc2_worker_wake_acq(g);
-  }
-
-  /* Release both the synthetic drain owner and the stopped instruction. */
-  gc2_phase_rel(g, LJ_GC2_IDLE);
-  gc2_worker_active_rel(g, 0);
-  la_store32_rel(&worker_park_trace_armed, 0);
-  la_store32_rel(&worker_park_trace_release, 1);
-
-  if (caught) {
-    for (i = 0; i < 5000; i++) {
-      if (gc2_finalizer_mpsc_drained_acq(g) >= drained0 + 1u) {
-        drained_without_rescue = 1;
-        break;
-      }
-      sleep_ns(100000L);
-    }
-    /* Keep cleanup bounded even when testing a deliberately broken binary. */
-    if (!drained_without_rescue) {
-      assert(gc2_worker_wake_acq(g) == published_wake);
-      lj_gc2_test_worker_wake(g);
-      queue_drained = wait_gc2_counter_at_least(
-	 g, gc2_finalizer_mpsc_drained_acq, drained0 + 1u);
-    } else {
-      /* No later wake is allowed to mask the publication under test. */
-      assert(gc2_worker_wake_acq(g) == published_wake);
-      queue_drained = 1;
-    }
-  }
-
-  if (worker_started)
-    assert(lj_gc2_workers_set(g, 0) == 1);
-  assert(sigaction(WORKER_PARK_TRACE_SIGNAL, &old_start_sa, NULL) == 0);
-  assert(sigaction(SIGTRAP, &old_step_sa, NULL) == 0);
-  assert(pthread_sigmask(SIG_SETMASK, &old_mask, NULL) == 0);
-  la_storeptr_rel((void **)&worker_park_trace_g, NULL);
-
-  if (caught && queue_drained) {
-    assert(gc2_finalizer_mpsc_acq(g) == NULL);
-    assert(lj_gc2_test_finalizer_dequeue(g) == obj);
-    assert(lj_gc2_test_finalizer_dequeue(g) == NULL);
-  }
-  if (object_unlinked)
-    relink_root_object(g, obj);
+  /* A late wake snapshot would now cause an indefinite IDLE park. There
+  ** must be no rescue wake or active-cycle timeout to hide that bug. */
+  resume_idle_workers();
+  assert(wait_gc2_counter_at_least(g, gc2_finalizer_mpsc_drained_acq,
+                                   drained + 1u));
+  assert(gc2_worker_wake_acq(g) == wake);
+  assert(lj_gc2_workers_set(g, 0) == 1);
+  assert(gc2_finalizer_mpsc_acq(g) == NULL);
+  assert(lj_gc2_test_finalizer_dequeue(g) == obj);
+  assert(lj_gc2_test_finalizer_dequeue(g) == NULL);
+  relink_root_object(g, obj);
   lua_settop(L, 0);
   assert(lj_gc2_workers_set(g, 2) == 1);
   assert(gc2_n_workers_acq(g) == 2);
-
-  assert(caught);  /* Deterministic instruction-window interception. */
-  assert(queue_drained);
-  assert(drained_without_rescue);  /* The publication wake was not lost. */
-#else
-  /* Exact instruction-window stepping is a Linux/x86-64 test technique. */
-  UNUSED(L); UNUSED(g);
-  fprintf(stderr,
-	  "t-gc2-worker-scheduler: wake-before-park window test skipped\n");
-#endif
 }
 
 static void test_worker_finalizer_mpsc_drain(lua_State *L, global_State *g)
@@ -923,7 +869,7 @@ static void test_worker_finalizer_mpsc_drain(lua_State *L, global_State *g)
 				   drained0 + 2u));
   assert(gc2_finalizer_mpsc_acq(g) == NULL);
   assert(gc2_finalizer_tail_acq(g) != NULL);
-  assert(gc2_worker_runs_acq(g) > runs0);
+  assert(wait_gc2_counter_at_least(g, gc2_worker_runs_acq, runs0 + 1u));
   assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq, async0 + 2u));
   assert(gc2_worker_active_acq(g) == 1);
   gc2_worker_active_rel(g, 0);
@@ -969,7 +915,7 @@ static void test_worker_finalizer_sweep_mpsc_drain(lua_State *L,
 				   drained0 + 2u));
   assert(gc2_finalizer_mpsc_acq(g) == NULL);
   assert(gc2_finalizer_tail_acq(g) != NULL);
-  assert(gc2_worker_runs_acq(g) > runs0);
+  assert(wait_gc2_counter_at_least(g, gc2_worker_runs_acq, runs0 + 1u));
   assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq,
 				   async0 + 2u));
   assert(gc2_phase_acq(g) == LJ_GC2_SWEEP);
@@ -1359,8 +1305,11 @@ static void test_async_mark(lua_State *L, global_State *g, TGState *tg)
   lua_pushvalue(L, -2);
   lua_rawseti(L, -4, 1);
 
+  /* IDLE stores may have queued rescans. Establish the first mark and
+  ** capture the counters before workers can drain that graph. */
+  pause_idle_workers(g);
   wakes0 = gc2_worker_wakes_acq(g);
-  lj_gc2_mark_begin(g);
+  advance_phase(g, LJ_GC2_IDLE, LJ_GC2_MARK, lj_gc2_mark_begin);
   assert(gc2_worker_wakes_acq(g) > wakes0);
   assert(lj_gc2_ismarked(g, obj2gco(parent)) == 0);
   assert(lj_gc2_ismarked(g, obj2gco(child)) == 0);
@@ -1374,15 +1323,14 @@ static void test_async_mark(lua_State *L, global_State *g, TGState *tg)
   assert(lj_gc2_markobj(g, obj2gco(parent)) == 1);
   /* Setup/store rescans may already have published part of this graph. */
   assert(publish_owner_ssb(g, tg));
+  resume_idle_workers();
   assert(wait_until_marked(g, obj2gco(grandchild)));
   assert(wait_ssb_empty(g));
-  assert(gc2_worker_async_progress_acq(g) > async0);
-  assert(gc2_worker_runs_acq(g) > runs0);
-  assert(gc2_worker_ssb_converted_acq(g) > ssb0);
-  assert(gc2_worker_grey_drained_acq(g) >= grey0 + 3u);
-  assert(gc2_worker_active_acq(g) == 0);
-
-  lj_gc2_cycle_to_idle(g);
+  assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq, async0 + 1u));
+  assert(wait_gc2_counter_at_least(g, gc2_worker_runs_acq, runs0 + 1u));
+  assert(wait_gc2_counter_at_least(g, gc2_worker_ssb_converted_acq, ssb0 + 1u));
+  assert(wait_gc2_counter_at_least(g, gc2_worker_grey_drained_acq, grey0 + 3u));
+  advance_phase(g, LJ_GC2_MARK, LJ_GC2_IDLE, lj_gc2_cycle_to_idle);
   lua_pop(L, 3);
 }
 
@@ -1395,9 +1343,11 @@ static void test_async_weak(lua_State *L, global_State *g, TGState *tg)
   lua_settop(L, 0);
   make_weak_table(L, &weak, &key, &val);
 
-  lj_gc2_mark_begin(g);
+  pause_idle_workers(g);
+  advance_phase(g, LJ_GC2_IDLE, LJ_GC2_MARK, lj_gc2_mark_begin);
   assert(lj_gc2_markobj(g, obj2gco(weak)) == 1);
   (void)lj_gc2_flush_ssb(g, tg);
+  resume_idle_workers();
   /* Snapshot readiness is published at weak-table discovery, before the same
   ** bounded traversal reaches its strong key. Wait for both independent
   ** effects; the snapshot counter alone is not a traversal-complete fence. */
@@ -1412,7 +1362,7 @@ static void test_async_weak(lua_State *L, global_State *g, TGState *tg)
   async0 = gc2_worker_async_progress_acq(g);
   worker_weak0 = gc2_worker_weak_drained_acq(g);
   clears0 = gc2_weak_clear_tables_acq(g);
-  lj_gc2_mark_to_weak(g);
+  advance_phase(g, LJ_GC2_MARK, LJ_GC2_WEAK, lj_gc2_mark_to_weak);
   /*
   ** This fixture isolates parked worker weak-snapshot draining, not owner root
   ** closure. The value remains on the C test's Lua stack so a real weak-close
@@ -1425,12 +1375,11 @@ static void test_async_weak(lua_State *L, global_State *g, TGState *tg)
   for (i = 0; i < 1000 && !weak_entry_is_nil(L, weak, key); i++)
     sleep_ns(1000000L);
   assert(weak_entry_is_nil(L, weak, key));
-  assert(gc2_worker_async_progress_acq(g) > async0);
-  assert(gc2_worker_weak_drained_acq(g) > worker_weak0);
-  assert(gc2_weak_clear_tables_acq(g) > clears0);
-  assert(gc2_worker_active_acq(g) == 0);
-
-  lj_gc2_cycle_to_idle(g);
+  assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq, async0 + 1u));
+  assert(wait_gc2_counter_at_least(g, gc2_worker_weak_drained_acq,
+                                   worker_weak0 + 1u));
+  assert(wait_gc2_counter_at_least(g, gc2_weak_clear_tables_acq, clears0 + 1u));
+  advance_phase(g, LJ_GC2_WEAK, LJ_GC2_IDLE, lj_gc2_cycle_to_idle);
   lua_pop(L, 3);
 }
 
@@ -1516,7 +1465,23 @@ static void test_async_sweep_and_stop(lua_State *L, global_State *g,
   }
   assert(gc2_worker_wakes_acq(g) > wakes0);
   assert(gc2_sweep_owner_arenas_acq(g) > arenas0);
+  assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq, async0 + 1u));
+  /* The worker may already have completed the phase after that arena. READY
+  ** stays irreversible while asynchronous owners can drain or close SWEEP. */
+  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP || gc2_phase_acq(g) == LJ_GC2_IDLE);
+  for (i = 0; i < 1000 && gc2_phase_acq(g) == LJ_GC2_SWEEP; i++) {
+    lj_gc2_test_worker_wake(g);
+    (void)lj_safepoint_poll(L);
+    sleep_ns(1000000L);
+  }
+  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
+  /* The phase and progress counters do not transfer ownership of the
+  ** allocator lists. Inspect them only after both workers have joined. */
+  lj_gc2_worker_stop(g);
+  assert(!lj_gc2_sweep_pending(g));
+  assert(gc2_sweep_to_idle_acq(g) > closes0);
   assert(gc2_worker_async_progress_acq(g) > async0);
+
   assert(!arena_list_contains(extra_tg.alloc.needsweep[LJ_ARENAK_TRAVERSABLE],
 			      swept_a));
   /* Terminal commit keeps the arena CLOSED on the reclaimed stack. Owner
@@ -1529,20 +1494,6 @@ static void test_async_sweep_and_stop(lua_State *L, global_State *g,
   assert((extra_plain_a->hdr.flags & LJ_AF_NEEDSWEEP) == 0);
   assert((swept_a->hdr.flags & LJ_AF_NEEDSWEEP) == 0);
   assert(swept_a->hdr.sweep_epoch == sweep_cycle);
-  /* The worker may already have completed the phase after that arena. READY
-  ** stays irreversible while asynchronous owners can drain or close SWEEP. */
-  assert(gc2_phase_acq(g) == LJ_GC2_SWEEP || gc2_phase_acq(g) == LJ_GC2_IDLE);
-  assert(!lj_gc2_sweep_pending(g));
-  for (i = 0; i < 1000 && gc2_phase_acq(g) == LJ_GC2_SWEEP; i++) {
-    lj_gc2_test_worker_wake(g);
-    (void)lj_safepoint_poll(L);
-    sleep_ns(1000000L);
-  }
-  assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
-  assert(gc2_sweep_to_idle_acq(g) > closes0);
-  assert(gc2_worker_async_progress_acq(g) > async0);
-
-  lj_gc2_worker_stop(g);
   assert(gc2_worker_thread_acq(g, 0) == NULL);
   assert(gc2_worker_thread_acq(g, 1) == NULL);
   assert(gc2_n_workers_acq(g) == 0);
@@ -1570,6 +1521,7 @@ int main(void)
   g = G(L);
   tg = G2TG(g);
   assert(tg != NULL);
+  test_worker_token_notifications(g);
   test_manual_sweep_close_requires_ready(g, tg);
 
   assert(lj_gc2_workers_set(g, 2) == 1);
