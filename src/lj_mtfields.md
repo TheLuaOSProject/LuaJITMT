@@ -68,7 +68,10 @@ and the reasons for retaining them.
 | LJChan.signal | event generation and waiter count | one 64-bit acq_rel update. The upper half supplies the futex address. |
 | LJThread.results / nresults | immutable join results owned by the thread userdata | the worker initializes the count and values before releasing the pointer, then publishes DONE. GC acquires the pointer before reading the count. Joiners acquire DONE before copying. Up to two results fit inside the handle. Larger arrays use the same lifetime rules as startup roots. |
 | g->str.tabh | RCU pointer | acq / rel |
-| cts->tabh / cts->top | RCU vector + ticket | see `lj_ctype.h` |
+| cts->tab / top | permanent page directory and type ID frontier | acquire the published directory page and validate slot visibility. The allocation frontier alone does not commit a type. |
+| cts->parse_token / parse_waiters | exclusive parser transaction and registered waiters | acq_rel CAS from an even generation to odd. A release store publishes completion. A waiter registers before rechecking the generation. Unlock samples the count with an acq_rel RMW before waking. |
+| cts->layout_version / layout_top / layout_pages | committed CType prefix and saved layouts | readers acquire the version, copy the slot and any matching undo image, and validate the version again. Individually published interned types can extend the visible prefix during a parse. |
+| cts->cbblack | append-only set of exact callback addresses | acquire loads and an empty-to-key CAS. A collision with a different key advances the probe. |
 
 `GCtab.gc2_rescan_state` is not an advisory copy of `LJ_GC_NEEDSCAN`.
 `NONE` owns no aggregate credit, `INSTALLING` owns a provisional credit,

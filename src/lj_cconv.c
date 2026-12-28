@@ -66,7 +66,7 @@ static CTypeID cconv_rawid_wait(lua_State *L, CTState *cts, CTypeID id,
 {
   for (;;) {
     CTInfo info;
-    if (!lj_ctype_read(L, cts, id, out))
+    if (!lj_ctype_read(cts, id, out))
       cconv_err_initov_l(L, cts, errid);
     info = ctype_info_acq(out);
     if (!ctype_isattrib(info)) {
@@ -81,11 +81,11 @@ static CTypeID cconv_rawid_wait(lua_State *L, CTState *cts, CTypeID id,
 /* -- C type conversion checks -------------------------------------------- */
 
 /* Get raw type and qualifiers for a child type. Resolves enums, too. */
-static int cconv_childqual_l(lua_State *L, CTState *cts, CTypeID *idp,
+static int cconv_childqual(CTState *cts, CTypeID *idp,
 			     CType *ct, CType *out, CTInfo *qual)
 {
   CTypeID id = ctype_cid(ctype_info_acq(ct));
-  if (!lj_ctype_read(L, cts, id, out))
+  if (!lj_ctype_read(cts, id, out))
     return 0;
   for (;;) {
     CTInfo info = ctype_info_acq(out);
@@ -96,7 +96,7 @@ static int cconv_childqual_l(lua_State *L, CTState *cts, CTypeID *idp,
       break;
     }
     id = ctype_cid(info);
-    if (!lj_ctype_read(L, cts, id, out))
+    if (!lj_ctype_read(cts, id, out))
       return 0;
   }
   *idp = id;
@@ -114,11 +114,11 @@ int lj_cconv_compatptr_l(lua_State *L, CTState *cts, CTypeID did,
     CTInfo dqual = 0, squal = 0;
     CTInfo dinfo, sinfo;
     CTSize dsize, ssize;
-    if (!cconv_childqual_l(L, cts, &did, &d, &d, &dqual))
+    if (!cconv_childqual(cts, &did, &d, &d, &dqual))
       return 0;
     sinfo = ctype_info_acq(&s);
     if (!ctype_isstruct(sinfo) &&
-	!cconv_childqual_l(L, cts, &sid, &s, &s, &squal))
+	!cconv_childqual(cts, &sid, &s, &s, &squal))
       return 0;
     dinfo = ctype_info_acq(&d);
     sinfo = ctype_info_acq(&s);
@@ -664,7 +664,7 @@ static void cconv_array_tab_l(lua_State *L, CTState *cts, CType *d,
   CTypeID dcid;
   CTSize size, esize, ofs = 0;
   UNUSED(d);
-  if (!lj_ctype_read(L, cts, did, &dsnap))
+  if (!lj_ctype_read(cts, did, &dsnap))
     cconv_err_initov_l(L, cts, did);
   dinfo = ctype_info_acq(&dsnap);
   size = ctype_size_acq(&dsnap);
@@ -702,7 +702,7 @@ static void cconv_substruct_tab_l(lua_State *L, CTState *cts, CType *d,
   CTypeID id;
   CTInfo dinfo;
   UNUSED(d);
-  if (!lj_ctype_read(L, cts, did, &dsnap))
+  if (!lj_ctype_read(cts, did, &dsnap))
     cconv_err_initov_l(L, cts, did);
   id = ctype_sib_acq(&dsnap);
   dinfo = ctype_info_acq(&dsnap);
@@ -710,7 +710,7 @@ static void cconv_substruct_tab_l(lua_State *L, CTState *cts, CType *d,
     CType dfsnap;
     CTInfo dfinfo;
     CTSize dfsize;
-    if (!lj_ctype_read(L, cts, id, &dfsnap))
+    if (!lj_ctype_read(cts, id, &dfsnap))
       cconv_err_initov_l(L, cts, did);
     dfinfo = ctype_info_acq(&dfsnap);
     dfsize = ctype_size_acq(&dfsnap);
@@ -766,7 +766,7 @@ static void cconv_struct_tab_l(lua_State *L, CTState *cts, CType *d,
   CType dsnap;
   int32_t i = 0;
   UNUSED(d);
-  if (!lj_ctype_read(L, cts, did, &dsnap))
+  if (!lj_ctype_read(cts, did, &dsnap))
     cconv_err_initov_l(L, cts, did);
   memset(dp, 0, ctype_size_acq(&dsnap));  /* Clear the struct first. */
   cconv_substruct_tab_l(L, cts, &dsnap, did, dp, t, &i, flags);
@@ -802,7 +802,7 @@ void lj_cconv_ct_tv_l(lua_State *L, CTState *cts, CType *d,
   } else if (tviscdata(o)) {
     sp = cdataptr(cdataV(o));
     sid = cdataV(o)->ctypeid;
-    if (!lj_ctype_read(L, cts, sid, &ssnap))
+    if (!lj_ctype_read(cts, sid, &ssnap))
       goto err_conv;
     s = &ssnap;
     {
@@ -820,7 +820,7 @@ void lj_cconv_ct_tv_l(lua_State *L, CTState *cts, CType *d,
       if (ctype_isfunc(sinfo)) {
 	sid = lj_ctype_intern_l(L, cts, CTINFO(CT_PTR, CTALIGN_PTR|sid),
 				CTSIZE_PTR);
-	if (!lj_ctype_read(L, cts, did, &dsnap))
+	if (!lj_ctype_read(cts, did, &dsnap))
 	  cconv_err_initov_l(L, cts, did);
 	d = &dsnap;
 	dinfo = ctype_info_acq(d);
@@ -984,7 +984,7 @@ static void cconv_array_init_l(lua_State *L, CTState *cts, CType *d,
   CTSize ofs, esize;
   MSize i;
   UNUSED(d);
-  if (!lj_ctype_read(L, cts, did, &dsnap))
+  if (!lj_ctype_read(cts, did, &dsnap))
     cconv_err_initov_l(L, cts, did);
   dinfo = ctype_info_acq(&dsnap);
   dcid = cconv_rawid_wait(L, cts, ctype_cid(dinfo), did, &dcsnap,
@@ -1010,7 +1010,7 @@ static void cconv_substruct_init_l(lua_State *L, CTState *cts, CType *d,
   CTypeID id;
   CTInfo dinfo;
   UNUSED(d);
-  if (!lj_ctype_read(L, cts, did, &dsnap))
+  if (!lj_ctype_read(cts, did, &dsnap))
     cconv_err_initov_l(L, cts, did);
   id = ctype_sib_acq(&dsnap);
   dinfo = ctype_info_acq(&dsnap);
@@ -1018,7 +1018,7 @@ static void cconv_substruct_init_l(lua_State *L, CTState *cts, CType *d,
     CType dfsnap;
     CTInfo dfinfo;
     CTSize dfsize;
-    if (!lj_ctype_read(L, cts, id, &dfsnap))
+    if (!lj_ctype_read(cts, id, &dfsnap))
       cconv_err_initov_l(L, cts, did);
     dfinfo = ctype_info_acq(&dfsnap);
     dfsize = ctype_size_acq(&dfsnap);
@@ -1090,7 +1090,7 @@ void lj_cconv_ct_init_l(lua_State *L, CTState *cts, CType *d, CTypeID did,
   else {
     CType dsnap;
     CTInfo dinfo;
-    if (!lj_ctype_read(L, cts, did, &dsnap))
+    if (!lj_ctype_read(cts, did, &dsnap))
       cconv_err_initov_l(L, cts, did);
     dinfo = ctype_info_acq(&dsnap);
     if (len == 1 && !lj_cconv_multi_init_l(L, cts, did, &dsnap, o))

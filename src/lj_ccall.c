@@ -73,7 +73,7 @@ static LJ_AINLINE void ccall_error_publish(CCallNativeState *st,
 static CType *ccall_ctype_snapshot_wait(lua_State *L, CTState *cts,
                                         CTypeID id, CType *out)
 {
-  if (!lj_ctype_read(L, cts, id, out))
+  if (!lj_ctype_read(cts, id, out))
     lj_err_caller(L, LJ_ERR_FFI_INVTYPE);
   return out;
 }
@@ -2541,17 +2541,12 @@ uint32_t lj_ccall_native_leave(lua_State *L, CTState *cts,
   actions = lj_native_leave(L);
   cb = &tg->cb;
   callback_slot = ccallback_slot_acq(cb);
-  /* Restore every surrounding-call mirror before callback-blacklist retry
-  ** paths can yield and service a safepoint. Nested calls therefore never
-  ** expose the just-finished frame as the current one. */
+  /* Restore the surrounding-call mirrors before leaving this frame. */
   ccallback_slot_rel(cb, st->old_callback_slot);
   lj_tg_ffi_call_func_rel(tg, st->old_ffi_call_func);
   ccallback_native_had_stopreq_rel(cb, st->old_native_had_stopreq);
-  ccall_error_restore(&err);
-  /* Blacklist function that called a callback. The table's bounded CAS retry
-  ** may enter native state and poll, so bracket it with the foreign result. */
   if (callback_slot != (MSize)~0u)
-    lj_ctype_cb_blacklist(L, cts, func);
+    lj_ctype_cb_blacklist(cts, func);
   ccall_error_restore(&err);
   return actions;
 }

@@ -24,16 +24,6 @@
 #include "lj_tg.h"
 #include "lj_thr.h"
 
-static void ctype_fin_claim_wait(lua_State *L)
-{
-  /*
-  ** FINREG generation publication is a short CAS window. Wait as native time
-  ** for the current TG when possible, so safepoint handshakes can complete
-  ** while another mutator resolves a visible claim.
-  */
-  (void)lj_thr_retry_yield(L);
-}
-
 /* -- C type definitions -------------------------------------------------- */
 
 /* Predefined typedefs. */
@@ -326,53 +316,41 @@ int lj_ctype_predefined_payload_size(CTypeID id, CTSize *sizep)
 
 void lj_ctype_parse_wait(CTState *cts, lua_State *L, uint32_t seq)
 {
+  uint32_t actions = 0;
+  int had_stopreq;
   ERRNO_SAVE
   if ((seq & 1u) == 0)
     return;
+  had_stopreq = lj_safepoint_had_stopreq(L);
 #if defined(LA_HAS_FUTEX)
-  {
-    uint32_t actions;
-    int had_stopreq = lj_safepoint_had_stopreq(L);
-    /* A parser can complete a declaration in place. Wait on its exact
-    ** odd generation before consulting any layout that it can still edit. */
-    if (L) {
-      lj_state_stack_pubrange(L, L);
+  if (L) {
+    lj_state_stack_pubrange(L, L);
+    /* Register before checking the exact generation, as in
+    ** la_futex_wait_counted. Drop the registration before STOPREQ may throw. */
+    (void)la_add32_acqrel(&cts->parse_waiters, 1);
+    if (ctype_parse_token_acq(cts) == seq)
       actions = lj_thr_wait_u32(L, &cts->parse_token, seq, LJ_THR_WAIT_NS);
-    } else {
-      (void)ctype_parse_token_wait(cts, seq, LJ_THR_WAIT_NS);
-      actions = 0;
-    }
-    ERRNO_RESTORE
-    lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
+    (void)la_sub32_acqrel(&cts->parse_waiters, 1);
+  } else {
+    ctype_parse_token_wait(cts, seq, LJ_THR_WAIT_NS);
   }
 #else
-  {
-    int had_stopreq = lj_safepoint_had_stopreq(L);
-    /*
-    ** Non-futex platforms use the same short native-visible retry/yield
-    ** discipline as the other FFI publication waits instead of parking for a
-    ** fixed timer tick. The caller rechecks the parse sequence after return.
-    */
-    uint32_t actions = lj_thr_retry_yield(L);
-    ERRNO_RESTORE
-    lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
-  }
+  actions = lj_thr_retry_yield(L);
 #endif
+  ERRNO_RESTORE
+  lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
   ERRNO_RESTORE
 }
 
+/* Full cparse transactions can complete existing tags in place and undo
+** edits on error. Two such writers would overwrite each other's undo
+** images. The generation brackets both the exclusive writer and the
+** speculative readers that validate its published layouts. */
 void lj_ctype_parse_lock(CTState *cts, lua_State *L)
 {
-  for (;;) {
-    uint32_t seq = ctype_parse_token_acq(cts);
-    if ((seq & 1u) == 0) {
-      uint32_t expect = seq;
-      if (ctype_parse_token_cas(cts, &expect, seq + 1u))
-	return;  /* 11.2: acquire the cparse CTState mutation sequence. */
-      continue;
-    }
+  uint32_t seq;
+  while (!ctype_parse_token_try(cts, &seq))
     lj_ctype_parse_wait(cts, L, seq);
-  }
 }
 
 void lj_ctype_parse_unlock(CTState *cts)
@@ -380,14 +358,10 @@ void lj_ctype_parse_unlock(CTState *cts)
   ERRNO_SAVE
   uint32_t seq = ctype_parse_token_acq(cts);
   lj_assertCTS((seq & 1u) != 0, "cparse mutation sequence not held");
-  ctype_parse_token_rel(cts, seq + 1u);  /* 11.2: publish parser mutations. */
+  ctype_parse_token_rel(cts, seq + 1u);
 #if defined(LA_HAS_FUTEX)
-  /*
-  ** Both token acquirers and sequence readers park on parse_token. After the
-  ** parser publishes an even sequence, all waiters can re-check immediately;
-  ** waking one reader would leave the rest parked until their STOPREQ timeout.
-  */
-  (void)ctype_parse_token_wake(cts, 0x7fffffff);
+  /* Both token acquirers and sequence readers can now retry. */
+  ctype_parse_token_wake(cts);
 #endif
   ERRNO_RESTORE
 }
@@ -410,7 +384,7 @@ int lj_ctype_snapshot(CTState *cts, CTypeID id, CType *out)
     return 0;
   seq0 = ctype_parse_token_acq(cts);
   if (seq0 & 1u)
-    return -1;  /* Active parser rollback window: use the locked reader. */
+    return -1;  /* A recorder cannot use a provisional layout. */
   if (id >= ctype_top_acq(cts))
     return ctype_snapshot_done(cts, seq0, 0);
   tabh = &cts->tab;
@@ -913,49 +887,46 @@ int lj_ctype_fin_newgen(lua_State *L, CTState *cts, cTValue *key,
   gen->insert_hmask = lj_tab_hmask_acq(t);
 
   for (retry = 0; retry < CTYPE_FIN_RETRY_MAX; retry++) {
-    CTypeFinLease prepared = CTYPE_FIN_LEASE_INIT;
-    CTypeFinLease found = CTYPE_FIN_LEASE_INIT;
+    CTypeFinLease held = CTYPE_FIN_LEASE_INIT;
     FinRegGen *head;
     int rc;
     ctype_fin_read_enter(cts);
     head = fin_gen_head_acq(cts);
-    rc = ctype_fin_get_held(cts, head, key, &found);
+    rc = ctype_fin_get_held(cts, head, key, &held);
     if (rc == LJ_CTYPE_FIN_FOUND) {
-      lj_ctype_fin_lease_release(&found);
-      ctype_fin_read_leave(cts->g, LJ_CTYPE_FIN_READ_NATIVE);
+      /* A rival already published this key. Transfer that exact generation
+      ** to the caller while the native reader still protects it. */
       lj_mem_freet(G(L), gen);
-      L->top = restorestack(L, anchor);
-      return -1;
-    }
-    lj_ctype_fin_lease_release(&found);
-    if (rc == LJ_CTYPE_FIN_RETRY || fin_gen_head_acq(cts) != head) {
-      ctype_fin_read_leave(cts->g, LJ_CTYPE_FIN_READ_NATIVE);
-      ctype_fin_claim_wait(L);
-      continue;
-    }
-    rc = ctype_fin_gen_tab_acquire_next_smr(cts, gen, &prepared, NULL);
-    if (rc == LJ_CTYPE_FIN_FOUND) {
-      fin_gen_next_rel(gen, head);
-      (void)lj_gc2_markmem(G(L), gen);
-      lj_gc_pubobjroot(L, obj2gco(t));
+    } else if (rc == LJ_CTYPE_FIN_MISS && fin_gen_head_acq(cts) == head) {
+      rc = ctype_fin_gen_tab_acquire_next_smr(cts, gen, &held, NULL);
+      if (rc == LJ_CTYPE_FIN_FOUND) {
+	fin_gen_next_rel(gen, head);
+	(void)lj_gc2_markmem(G(L), gen);
+	lj_gc_pubobjroot(L, obj2gco(t));
 #if defined(LJ_CDATA_TEST_HELPERS)
-      lj_cdata_test_fin_pause_at(LJ_CDATA_FIN_PAUSE_FIRST_KEY);
+	lj_cdata_test_fin_pause_at(LJ_CDATA_FIN_PAUSE_FIRST_KEY);
 #endif
-      if (fin_gen_head_cas(cts, &head, gen)) {
-        /* The already validated token moves to the caller. No throwing allocation
-        ** or fresh body admission is needed past the publication CAS. */
-        (void)lj_gc2_markmem(G(L), gen);
-        lj_gc_pubobjroot(L, obj2gco(t));
-        prepared.reader = LJ_CTYPE_FIN_READ_NATIVE;
-        lj_gc2_lease_release(&prepared.table_lease);
-        *lease = prepared;
-        L->top = restorestack(L, anchor);
-        return 1;
+	if (fin_gen_head_cas(cts, &head, gen)) {
+	  (void)lj_gc2_markmem(G(L), gen);
+	  lj_gc_pubobjroot(L, obj2gco(t));
+	} else {
+	  rc = LJ_CTYPE_FIN_MISS;  /* The changed head invalidated absence. */
+	}
       }
     }
-    lj_ctype_fin_lease_release(&prepared);
+    if (rc == LJ_CTYPE_FIN_FOUND) {
+      held.reader = LJ_CTYPE_FIN_READ_NATIVE;
+      lj_gc2_lease_release(&held.table_lease);
+      *lease = held;
+      L->top = restorestack(L, anchor);
+      return LJ_CTYPE_FIN_FOUND;
+    }
+    lj_ctype_fin_lease_release(&held);
     ctype_fin_read_leave(cts->g, LJ_CTYPE_FIN_READ_NATIVE);
-    ctype_fin_claim_wait(L);
+    /* Retry concurrent publication immediately. A failed GC lease admission
+    ** can need a safepoint, so yield only after dropping the reader. */
+    if (rc == LJ_CTYPE_FIN_RETRY)
+      (void)lj_thr_retry_yield(L);
   }
   lj_mem_freet(G(L), gen);
   L->top = restorestack(L, anchor);
@@ -1140,33 +1111,20 @@ static uint64_t *ctype_cbblack_init_l(lua_State *L, CTState *cts)
   return tab;
 }
 
-static LJ_AINLINE uint64_t ctype_cbblack_key(void *func)
-{
-  return ((uintptr_t)func >> 2) | U64x(800000000, 00000000);
-}
-
 static LJ_AINLINE MSize ctype_cbblack_hash(uint64_t key, MSize mask)
 {
   return (MSize)(hashrot((uint32_t)key, (uint32_t)(key >> 32)) & mask);
 }
 
-static void ctype_cbblack_wait(lua_State *L)
+void lj_ctype_cb_blacklist(CTState *cts, void *func)
 {
-  /*
-  ** Callback-blacklist duplicate publication is a short CAS window. Runtime
-  ** FFI call/callback paths have a current Lua state; use it so their TG is
-  ** native and visible to safepoint handshakes while probing past a peer
-  ** publisher. Test and teardown-only callers may still pass NULL.
-  */
-  (void)lj_thr_retry_yield(L);
-}
-
-void lj_ctype_cb_blacklist(lua_State *L, CTState *cts, void *func)
-{
-  uint64_t key = ctype_cbblack_key(func);
+  uint64_t key = (uintptr_t)func;
   uint64_t *tab = ctype_cbblack_acq(cts);
   MSize size = ctype_cbblack_size_acq(cts);
   MSize i, mask;
+  /* Use the exact entry address. x86 does not require instruction alignment. */
+  if (LJ_UNLIKELY(key == 0 || ctype_cbblack_all_acq(cts)))
+    return;
   if (LJ_UNLIKELY(tab == NULL || size == 0)) {
     ctype_cbblack_all_rel(cts, 1);
     return;
@@ -1183,7 +1141,7 @@ void lj_ctype_cb_blacklist(lua_State *L, CTState *cts, void *func)
 	return;  /* 11.5 callback blacklist CAS publish. */
       if (expect == key)
 	return;  /* Duplicate publisher won this slot. */
-      ctype_cbblack_wait(L);  /* CAS loser: yield before probing on. */
+      /* The winner filled this slot. Insertions never change it again. */
     }
   }
   ctype_cbblack_all_rel(cts, 1);  /* Full set: blacklist all. */
@@ -1191,10 +1149,12 @@ void lj_ctype_cb_blacklist(lua_State *L, CTState *cts, void *func)
 
 int lj_ctype_cb_isblacklisted(CTState *cts, void *func)
 {
-  uint64_t key = ctype_cbblack_key(func);
+  uint64_t key = (uintptr_t)func;
   uint64_t *tab = ctype_cbblack_acq(cts);
   MSize size = ctype_cbblack_size_acq(cts);
   MSize i, mask;
+  if (LJ_UNLIKELY(key == 0))
+    return 0;
   if (ctype_cbblack_all_acq(cts))
     return 1;
   if (LJ_UNLIKELY(tab == NULL || size == 0))
@@ -1761,8 +1721,9 @@ void lj_ctype_save_layout(lua_State *L, CTState *cts, CTypeID id,
   la_store64_rel(&undo->version, ctype_layout_version(cts));
 }
 
-/* Read a committed parser layout or an independently published structural type. */
-int lj_ctype_read(lua_State *L, CTState *cts, CTypeID id, CType *out)
+/* Read a committed parser layout or an independently published structural
+** type. IDs generated by a transaction are absent until it commits. */
+int lj_ctype_read(CTState *cts, CTypeID id, CType *out)
 {
   if (id <= CTID_CTYPEID) {
     if (!id) return 0;
@@ -1773,9 +1734,7 @@ int lj_ctype_read(lua_State *L, CTState *cts, CTypeID id, CType *out)
     uint64_t version = ctype_layout_version(cts);
     CTypeID top = ctype_layout_limit(cts, version, id);
     int ok = ctype_layout_at(cts, version, &cts->tab, top, id, out);
-    if (ctype_layout_version(cts) != version) continue;
-    if (id < top || !(version & 1u)) return ok;
-    lj_ctype_parse_wait(cts, L, ctype_parse_token_acq(cts));
+    if (ctype_layout_version(cts) == version) return ok;
   }
 }
 

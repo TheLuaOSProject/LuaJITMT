@@ -10,7 +10,7 @@
 #include "lj_gc.h"
 #include "../lib/lua_fixture_helpers.h"
 
-static uint32_t stage, target;
+static uint32_t stage, target, provisional_field;
 static uint32_t callback_stage;
 
 CType *__real_lj_ctype_publish(CTState *cts, CTypeID id, CType *src);
@@ -19,6 +19,7 @@ CType *__wrap_lj_ctype_publish(CTState *cts, CTypeID id, CType *src)
   CType *ct = __real_lj_ctype_publish(cts, id, src);
   if (id == la_load32_acq(&target) && ctype_size_acq(ct) == 4 &&
       la_load32_acq(&stage) == 0) {
+    la_store32_rel(&provisional_field, ctype_sib_acq(ct));
     la_store32_rel(&stage, 1);
     while (la_load32_acq(&stage) == 1)
       sched_yield();
@@ -74,9 +75,9 @@ static int release_callback(lua_State *L)
 
 static int wait_for_parser(lua_State *L)
 {
-  UNUSED(L);
   while (!la_load32_acq(&stage)) sched_yield();
-  return 0;
+  lua_pushinteger(L, la_load32_acq(&provisional_field));
+  return 1;
 }
 
 static int release_parser(lua_State *L)
@@ -130,7 +131,9 @@ int main(void)
     "  local w = th.spawn(function(src)\n"
     "    local ok = pcall(require('ffi').cdef, src); return ok\n"
     "  end, src)\n"
-    "  wait_for_parser()\n"
+    "  local field = wait_for_parser()\n"
+    "  assert(field > tonumber(pending))\n"
+    "  assert(ffi.typeinfo(field) == nil and ffi.typeinfo(1000000000) == nil)\n"
     "  local ti = ffi.typeinfo(tonumber(pending))\n"
     "  assert(ti.size == nil and ti.sib == nil)\n"
     "  assert(ffi.typeinfo(tonumber(ready)).size == 16)\n"
@@ -195,11 +198,15 @@ int main(void)
     "  assert(pcall(ffi.typeof, alias) == committed)\n"
     "  ti = ffi.typeinfo(tonumber(pending))\n"
     "  if committed then\n"
-    "    assert(ti.size == 4 and ffi.typeinfo(ti.sib).name == 'x')\n"
+    "    assert(ti.size == 4 and ti.sib == field)\n"
+    "    assert(ffi.typeinfo(field).name == 'x')\n"
     "    assert(tonumber(ffi.typeof(alias)) == tonumber(arr))\n"
     "    assert(ffi.sizeof(pending) == 4 and ffi.offsetof(pending, 'x') == 0)\n"
     "    assert(pending_ptr.x == 37)\n"
-    "  else assert(ti.size == nil and ti.sib == nil and ffi.sizeof(pending) == nil) end\n"
+    "  else\n"
+    "    assert(ti.size == nil and ti.sib == nil and ffi.sizeof(pending) == nil)\n"
+    "    assert(ffi.typeinfo(field) == nil)\n"
+    "  end\n"
     "  collectgarbage()\n"
     "end\n"
     "local w = th.spawn(function(ct)\n"

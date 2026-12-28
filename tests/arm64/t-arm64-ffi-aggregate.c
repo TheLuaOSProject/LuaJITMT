@@ -40,7 +40,7 @@ static void *release_parser(void *arg)
     sleep_ns(1000000);
   }
   ctype_parse_token_rel(wait->cts, wait->seq + 2u);
-  (void)ctype_parse_token_wake(wait->cts, 0x7fffffff);
+  ctype_parse_token_wake(wait->cts);
   return NULL;
 }
 

@@ -440,7 +440,7 @@ static int ffi_direct_qualified_ctype(lua_State *L, CTState *cts,
   CTInfo info;
   CTSize size;
   if (depth >= FFI_DIRECT_MAX_DECL_SUFFIXES ||
-      !lj_ctype_read(L, cts, baseid, &ct))
+      !lj_ctype_read(cts, baseid, &ct))
     return 0;
   if (qual == 0) {
     *idp = baseid;
@@ -925,30 +925,6 @@ static void ffi_ctype_wait_or_record_ctbusy(lua_State *L, CTState *cts)
 static int ffi_ctype_predefined_id(CTypeID id)
 {
   return id > CTID_NONE && id <= CTID_CTYPEID;
-}
-
-static void ffi_ctype_slot_snapshot(CTypeTab *tabh, CTypeID id, CType *out)
-{
-  CType *ct = ctype_tab_slot(tabh, id);
-  GCobj *name;
-  out->info = ctype_info_acq(ct);
-  out->size = ctype_size_acq(ct);
-  out->sib = (CTypeID1)ctype_sib_acq(ct);
-  out->next = (CTypeID1)ctype_next_acq(ct);
-  name = ctype_nameobj_acq(ct);
-  setgcrefp(out->name, name);
-}
-
-static int ffi_ctype_predefined_snapshot(CTState *cts, CTypeID id, CType *out)
-{
-  CTypeTab *tabh;
-  if (!ffi_ctype_predefined_id(id))
-    return 0;
-  tabh = &cts->tab;
-  if ((MSize)CTID_CTYPEID >= ctype_tab_sizetab_acq(tabh))
-    return 0;
-  ffi_ctype_slot_snapshot(tabh, id, out);
-  return !ctype_isabandoned(ctype_info_acq(out));
 }
 
 static int ffi_ctype_info_read(lua_State *L, CTState *cts, CTypeID id,
@@ -1698,49 +1674,13 @@ static void ffi_typeinfo_storestr(lua_State *L, GCtab *tab, GCstr *key,
   }
 }
 
-static int ffi_typeinfo_snapshot_read(CTState *cts, CTypeID id, CType *out)
-{
-  int ok = ffi_ctype_predefined_snapshot(cts, id, out);
-  if (!ok)
-    ok = lj_ctype_snapshot(cts, id, out);
-  return ok;
-}
-
-static int ffi_typeinfo_snapshot_wait(lua_State *L, CTState *cts,
-				      CTypeID id, CType *out)
-{
-  for (;;) {
-    int ok = ffi_typeinfo_snapshot_read(cts, id, out);
-    if (ok >= 0)
-      return ok;
-    /* Independent structural types and function signatures stay public
-    ** across an unrelated parser's rollback. */
-    if (id < ctype_top_acq(cts) &&
-        la_load32_acq(&ctype_get(cts, id)->internstate) == CTINTERN_PUBLIC)
-      return lj_ctype_read(L, cts, id, out);
-    /* A real transaction retains the old layout for its committed prefix. */
-    if ((ctype_layout_version(cts) & 1u) &&
-        id < la_load32_acq(&cts->layout_top)) {
-#if LJ_HASJIT
-      jit_State *J = ffi_active_recorder(L);
-      if (J) lj_trace_err(J, LJ_TRERR_CTBUSY);
-#endif
-      return lj_ctype_read(L, cts, id, out);
-    }
-    ffi_ctype_wait_or_record_ctbusy(L, cts);
-  }
-}
-
 /* Internal and unsupported API. Kept for stock LuaJIT FFI compatibility. */
 LJLIB_CF(ffi_typeinfo)
 {
   CTState *cts = ctype_cts(L);
   CTypeID id = (CTypeID)ffi_checkint(L, 1);
   CType snap;
-  int ok = ffi_typeinfo_snapshot_read(cts, id, &snap);
-  if (ok < 0)
-    ok = ffi_typeinfo_snapshot_wait(L, cts, id, &snap);
-  if (ok > 0) {
+  if (lj_ctype_read(cts, id, &snap)) {
     CTInfo info = snap.info;
     CTSize size = snap.size;
     CTypeID sib = snap.sib;

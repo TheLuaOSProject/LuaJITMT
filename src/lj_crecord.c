@@ -743,9 +743,8 @@ static CTypeID argv2ctype_direct(jit_State *J, TRef tr, cTValue *o,
     cp.L = J->L;
     cp.cts = ctype_cts(J->L);
     {
-      uint32_t seq = ctype_parse_token_acq(cp.cts);
-      uint32_t expect = seq;
-      if ((seq & 1u) || !ctype_parse_token_cas(cp.cts, &expect, seq + 1u))
+      uint32_t seq;
+      if (!ctype_parse_token_try(cp.cts, &seq))
 	lj_trace_err(J, LJ_TRERR_CTBUSY);
     }
     cp.srcname = strdata(s);

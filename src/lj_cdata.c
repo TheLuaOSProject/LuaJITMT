@@ -258,16 +258,6 @@ void lj_cdata_test_fin_pause_at(uint32_t point)
 #define lj_cdata_test_fin_pause_at(point) ((void)0)
 #endif
 
-static void cdata_fin_claim_wait(lua_State *L)
-{
-  /*
-  ** FINREG claims are short publication windows. When a Lua state is available,
-  ** wait as native time for its TG so safepoint handshakes can complete while
-  ** a peer resolves the slot.
-  */
-  (void)lj_thr_retry_yield(L);
-}
-
 static uint64_t cdata_fin_newid(CTState *cts)
 {
   uint64_t old = la_load64_acq(&cts->fin_registration_id);
@@ -313,7 +303,8 @@ void lj_cdata_setfin(lua_State *L, GCcdata *cd, GCobj *obj, uint32_t it)
       rc = lj_ctype_fin_newgen(L, cts, &key, &held);
     if (rc != LJ_CTYPE_FIN_FOUND) {
       lj_ctype_fin_lease_release(&held);
-      cdata_fin_claim_wait(L);
+      /* Let safepoints proceed after a transient FINREG read failure. */
+      (void)lj_thr_retry_yield(L);
       continue;
     }
     old = finreg_load(held.generation);
@@ -411,56 +402,10 @@ int lj_cdata_fin_native_pending(global_State *g, GCobj *o)
 
 /* -- C data indexing ----------------------------------------------------- */
 
-/*
-** Cdata objects carry already-published ctype IDs. Container snapshots stay
-** shallow so numeric indexing of stable int*-style records does not serialize
-** with an unrelated cdef. Child/layout walks that can observe rollback state
-** use the ID-rooted sequence-checked helpers below.
-*/
-static int cdata_ctype_snapshot_shallow(CTState *cts, CTypeID id, CType *out)
+static int cdata_ctype_refresh(CTState *cts, CTypeID id, CType *snap,
+			       CTInfo *infop, CTSize *sizep)
 {
-  CTypeID top;
-  CTypeTab *tabh;
-  CType *ct;
-  CTInfo info;
-  GCobj *name;
-  if (id == 0)
-    return 0;
-  top = ctype_top_acq(cts);
-  if (id >= top)
-    return 0;
-  tabh = &cts->tab;
-  if ((MSize)id >= ctype_tab_sizetab_acq(tabh))
-    return -1;  /* Table/top raced a grow; retry through the wait path. */
-  ct = ctype_tab_slot(tabh, id);
-  info = ctype_info_acq(ct);
-  out->info = info;
-  out->size = ctype_size_acq(ct);
-  out->sib = (CTypeID1)ctype_sib_acq(ct);
-  out->next = (CTypeID1)ctype_next_acq(ct);
-  name = ctype_nameobj_acq(ct);
-  setgcrefp(out->name, name);
-  return !ctype_isabandoned(info);
-}
-
-static int cdata_ctype_snapshot_wait(lua_State *L, CTState *cts,
-				     CTypeID id, CType *out)
-{
-  int ok = cdata_ctype_snapshot_shallow(cts, id, out);
-  if (ok >= 0)
-    return ok;
-  for (;;) {
-    ok = lj_ctype_snapshot(cts, id, out);
-    if (ok >= 0)
-      return ok;
-    lj_ctype_parse_wait(cts, L, ctype_parse_token_acq(cts));
-  }
-}
-
-static int cdata_ctype_refresh(lua_State *L, CTState *cts, CTypeID id,
-			       CType *snap, CTInfo *infop, CTSize *sizep)
-{
-  if (!cdata_ctype_snapshot_wait(L, cts, id, snap))
+  if (!lj_ctype_read(cts, id, snap))
     return 0;
   *infop = ctype_info_acq(snap);
   *sizep = ctype_size_acq(snap);
@@ -483,7 +428,7 @@ CType *lj_cdata_index_l(lua_State *L, CTState *cts, GCcdata *cd,
   id = cd->ctypeid;
   *qual = 0;
   ct = snap;
-  if (!cdata_ctype_refresh(L, cts, id, snap, &info, &size))
+  if (!cdata_ctype_refresh(cts, id, snap, &info, &size))
     lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
 
   /* Resolve reference for cdata object. */
@@ -491,7 +436,7 @@ CType *lj_cdata_index_l(lua_State *L, CTState *cts, GCcdata *cd,
     lj_assertCTS(size == CTSIZE_PTR, "ref is not pointer-sized");
     p = *(uint8_t **)p;
     id = ctype_cid(info);
-    if (!cdata_ctype_refresh(L, cts, id, snap, &info, &size))
+    if (!cdata_ctype_refresh(cts, id, snap, &info, &size))
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   }
 
@@ -500,7 +445,7 @@ collect_attrib:
   while (ctype_isattrib(info)) {
     if (ctype_attrib(info) == CTA_QUAL) *qual |= size;
     id = ctype_cid(info);
-    if (!cdata_ctype_refresh(L, cts, id, snap, &info, &size))
+    if (!cdata_ctype_refresh(cts, id, snap, &info, &size))
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   }
   /* Interning rejects refs to refs. */
@@ -541,12 +486,12 @@ collect_attrib:
       goto cdata_key_done;
     if (ctype_isenum(ctype_info_acq(&ksnap))) {
       kid = ctype_cid(ctype_info_acq(&ksnap));
-      if (!cdata_ctype_snapshot_wait(L, cts, kid, &ksnap))
+      if (!lj_ctype_read(cts, kid, &ksnap))
 	goto cdata_key_done;
       kinfo = ctype_info_acq(&ksnap);
     }
     if (ctype_isinteger(kinfo)) {
-      if (!cdata_ctype_snapshot_wait(L, cts, CTID_INT_PSZ, &intsnap))
+      if (!lj_ctype_read(cts, CTID_INT_PSZ, &intsnap))
 	lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
       lj_cconv_ct_ct_l(L, cts, &intsnap, CTID_INT_PSZ, &ksnap, kid,
 		       (uint8_t *)&idx, cdataptr(cdk), 0);
@@ -565,7 +510,7 @@ collect_attrib:
 	*pp = p + ofs;
 	return snap;
       }
-      if (!cdata_ctype_refresh(L, cts, id, snap, &info, &size))
+      if (!cdata_ctype_refresh(cts, id, snap, &info, &size))
 	lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
     } else if (ctype_iscomplex(info)) {
       if (name->len == 2) {
@@ -616,7 +561,7 @@ ctypeid_done:
     CTSize ssize;
     int ok = lj_ctype_info_wait(L, cts, elemid, &sinfo, &ssize, &cid,
 				&ssnap);
-    if (!cdata_ctype_refresh(L, cts, id, snap, &info, &size))
+    if (!cdata_ctype_refresh(cts, id, snap, &info, &size))
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
     if (ok > 0 && ctype_isstruct(sinfo)) {
       lj_assertCTS(ctype_isptr(info) && ctype_cid(info) == elemid,
@@ -644,7 +589,7 @@ static void cdata_getconst(lua_State *L, CTState *cts, TValue *o, CType *ct)
   CTInfo info = ctype_info_acq(ct);
   CTInfo tinfo;
   CTSize size = ctype_size_acq(ct);
-  if (!cdata_ctype_snapshot_wait(L, cts, ctype_cid(info), ctt))
+  if (!lj_ctype_read(cts, ctype_cid(info), ctt))
     lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   tinfo = ctype_info_acq(ctt);
   lj_assertCTS(ctype_isinteger(tinfo) && ctype_size_acq(ctt) <= 4,
@@ -675,7 +620,7 @@ int lj_cdata_get_l(lua_State *L, CTState *cts, CType *s, TValue *o,
   lj_assertCTS(ctype_ispointer(info) || ctype_isfield(info),
 	       "pointer or field expected");
   sid = ctype_cid(info);
-  if (!cdata_ctype_refresh(L, cts, sid, s, &info, &size))
+  if (!cdata_ctype_refresh(cts, sid, s, &info, &size))
     lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
 
   /* Resolve reference for field. */
@@ -683,14 +628,14 @@ int lj_cdata_get_l(lua_State *L, CTState *cts, CType *s, TValue *o,
     lj_assertCTS(size == CTSIZE_PTR, "ref is not pointer-sized");
     sp = *(uint8_t **)sp;
     sid = ctype_cid(info);
-    if (!cdata_ctype_refresh(L, cts, sid, s, &info, &size))
+    if (!cdata_ctype_refresh(cts, sid, s, &info, &size))
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   }
 
   /* Skip attributes. */
   while (ctype_isattrib(info)) {
     sid = ctype_cid(info);
-    if (!cdata_ctype_refresh(L, cts, sid, s, &info, &size))
+    if (!cdata_ctype_refresh(cts, sid, s, &info, &size))
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   }
 
@@ -717,7 +662,7 @@ void lj_cdata_set_l(lua_State *L, CTState *cts, CType *d, CTypeID did,
   lj_assertCTS(ctype_ispointer(info) || ctype_isfield(info),
 	       "pointer or field expected");
   did = ctype_cid(info);
-  if (!cdata_ctype_refresh(L, cts, did, d, &info, &size))
+  if (!cdata_ctype_refresh(cts, did, d, &info, &size))
     lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
 
   /* Resolve reference for field. */
@@ -725,7 +670,7 @@ void lj_cdata_set_l(lua_State *L, CTState *cts, CType *d, CTypeID did,
     lj_assertCTS(size == CTSIZE_PTR, "ref is not pointer-sized");
     dp = *(uint8_t **)dp;
     did = ctype_cid(info);
-    if (!cdata_ctype_refresh(L, cts, did, d, &info, &size))
+    if (!cdata_ctype_refresh(cts, did, d, &info, &size))
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   }
 
@@ -737,7 +682,7 @@ void lj_cdata_set_l(lua_State *L, CTState *cts, CType *d, CTypeID did,
       break;
     }
     did = ctype_cid(info);
-    if (!cdata_ctype_refresh(L, cts, did, d, &info, &size))
+    if (!cdata_ctype_refresh(cts, did, d, &info, &size))
       lj_err_caller(L, LJ_ERR_FFI_INVSIZE);
   }
 

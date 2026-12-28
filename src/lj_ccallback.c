@@ -1118,16 +1118,14 @@ static void callback_conv_args(CTState *cts, lua_State *L,
   callback_frame_push(L, cb, L->base-1, native_depth, native_frame_depth,
 		      auto_detach, err);
   ccallback_auto_detach_rel(cb, 0);
-  /* The exact continuation/error association is now visible. Blacklist
-  ** collision handling may yield or throw, including before a dead callback's
-  ** CType can be validated below. */
+  /* Record the caller even if the callback fails validation below. */
   if (native_depth != 0 && ffi_call_func != NULL)
-    lj_ctype_cb_blacklist(L, cts, ffi_call_func);
+    lj_ctype_cb_blacklist(cts, ffi_call_func);
   if (!ct)
     lj_err_caller(L, LJ_ERR_FFI_BADCBACK);
   if (isluafunc(fn))
     setcframe_pc(L->cframe, proto_bc(funcproto(fn))+1);
-  if (!lj_ctype_read(L, cts, id, &ctsnap))
+  if (!lj_ctype_read(cts, id, &ctsnap))
     lj_err_caller(L, LJ_ERR_FFI_BADCBACK);
   ctinfo = ctype_info_acq(ct);
   if (!ctype_isfunc(ctinfo))
@@ -1151,7 +1149,7 @@ static void callback_conv_args(CTState *cts, lua_State *L,
     CType ctfsnap, ctasnap;
     CType *ctf = &ctfsnap;
     CTInfo finfo;
-    if (!lj_ctype_read(L, cts, fid, ctf))
+    if (!lj_ctype_read(cts, fid, ctf))
       lj_err_caller(L, LJ_ERR_FFI_BADCBACK);
     finfo = ctype_info_acq(ctf);
     if (!ctype_isattrib(finfo)) {
@@ -1573,7 +1571,7 @@ static int callback_checkfunc(lua_State *L, CTState *cts, CTypeID ptrid,
   CType *ct = &ptrsnap;
   CTInfo info;
   CTSize size;
-  if (!lj_ctype_read(L, cts, ptrid, ct))
+  if (!lj_ctype_read(cts, ptrid, ct))
     return 0;
   info = ctype_info_acq(ct);
   size = ctype_size_acq(ct);
@@ -1602,7 +1600,7 @@ static int callback_checkfunc(lua_State *L, CTState *cts, CTypeID ptrid,
       CType ctfsnap, ctasnap;
       CType *ctf = &ctfsnap;
       CTInfo finfo;
-      if (!lj_ctype_read(L, cts, fid, ctf))
+      if (!lj_ctype_read(cts, fid, ctf))
 	return 0;
       finfo = ctype_info_acq(ctf);
       if (!ctype_isattrib(finfo)) {

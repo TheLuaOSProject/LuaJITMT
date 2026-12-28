@@ -798,6 +798,7 @@ typedef struct CTState {
   uint32_t cbblack_all;	/* Conservative blacklist overflow flag. */
   CCallback cb;		/* Temporary callback state. */
   uint32_t parse_token;	/* 11.2 cparse mutation sequence: even free, odd held. */
+  uint32_t parse_waiters;	/* Readers and writers parked on parse_token. */
   CTypeID layout_top;   /* Committed ID prefix at the start of parsing. */
   uint64_t layout_version;  /* Odd during a parser transaction. */
   CTypeLayoutPage *layout_pages[CTYPE_LAYOUT_PAGES];
@@ -853,21 +854,23 @@ static LJ_AINLINE void ctype_parse_token_rel(CTState *cts, uint32_t seq)
   la_store32_rel(&cts->parse_token, seq);
 }
 
-static LJ_AINLINE int ctype_parse_token_cas(CTState *cts, uint32_t *oldp,
-					    uint32_t seq)
+/* On failure, return the generation a parking caller should recheck. */
+static LJ_AINLINE int ctype_parse_token_try(CTState *cts, uint32_t *seq)
 {
-  return la_cas32(&cts->parse_token, oldp, seq, LA_ACQ_REL, LA_ACQ);
+  *seq = ctype_parse_token_acq(cts);
+  return !(*seq & 1u) &&
+         la_cas32(&cts->parse_token, seq, *seq + 1u, LA_ACQ_REL, LA_ACQ);
 }
 
-static LJ_AINLINE int ctype_parse_token_wait(CTState *cts, uint32_t seq,
-					     int64_t ns)
+static LJ_AINLINE void ctype_parse_token_wait(CTState *cts, uint32_t seq,
+                                              int64_t ns)
 {
-  return la_futex_wait(&cts->parse_token, seq, ns);
+  la_futex_wait_counted(&cts->parse_token, &cts->parse_waiters, seq, ns);
 }
 
-static LJ_AINLINE int ctype_parse_token_wake(CTState *cts, int n)
+static LJ_AINLINE void ctype_parse_token_wake(CTState *cts)
 {
-  return la_futex_wake(&cts->parse_token, n);
+  la_futex_wake_counted(&cts->parse_token, &cts->parse_waiters, 0x7fffffff);
 }
 
 static LJ_AINLINE FinRegGen *fin_gen_head_acq(const CTState *cts)
@@ -1533,7 +1536,7 @@ static LJ_AINLINE int ctype_layout_at(CTState *cts, uint64_t version,
   return !ctype_isabandoned(out->info);
 }
 
-LJ_FUNC int lj_ctype_read(lua_State *L, CTState *cts, CTypeID id, CType *out);
+LJ_FUNC int lj_ctype_read(CTState *cts, CTypeID id, CType *out);
 LJ_FUNC CTypeID lj_ctype_new_l(lua_State *L, CTState *cts, CType **ctp);
 LJ_FUNC void lj_ctype_abandon(CTState *cts, CTypeID id);
 LJ_FUNC void lj_ctype_save_layout(lua_State *L, CTState *cts, CTypeID id,
@@ -1599,7 +1602,7 @@ LJ_FUNC int lj_ctype_fin_mark(global_State *g, void (*mark)(global_State *,
 LJ_FUNC void lj_ctype_fin_freetabs(global_State *g, CTState *cts);
 LJ_FUNC CType *lj_ctype_publish(CTState *cts, CTypeID id, CType *src);
 LJ_FUNC int lj_ctype_setmeta(CTState *cts, CTypeID id, GCtab *mt);
-LJ_FUNC void lj_ctype_cb_blacklist(lua_State *L, CTState *cts, void *func);
+LJ_FUNC void lj_ctype_cb_blacklist(CTState *cts, void *func);
 LJ_FUNC int lj_ctype_cb_isblacklisted(CTState *cts, void *func);
 LJ_FUNC void lj_ctype_addname(CTState *cts, CType *ct, CTypeID id);
 LJ_FUNC CTypeID lj_ctype_addname_unique(CTState *cts, CType *ct, CTypeID id,

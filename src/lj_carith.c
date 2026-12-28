@@ -106,7 +106,7 @@ static void carith_ctype_snapshot_wait(lua_State *L, CTState *cts, CTypeID id,
       if (J)
 	lj_trace_err(J, LJ_TRERR_CTBUSY);
 #endif
-      if (lj_ctype_read(L, cts, id, out))
+      if (lj_ctype_read(cts, id, out))
 	return;
     }
     lj_err_caller(L, LJ_ERR_FFI_INVTYPE);

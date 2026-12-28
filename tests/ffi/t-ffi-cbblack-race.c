@@ -1,5 +1,5 @@
 /*
-** Focused regression test for concurrent FFI callback/blocking blacklist insertion.
+** Focused regression test for concurrent FFI callback blacklist insertion.
 */
 
 #include <assert.h>
@@ -37,7 +37,7 @@ static void *cbblack_worker(void *arg)
   brc = ljt_barrier_wait(&start_barrier);
   assert(brc == 0 || brc == LJT_BARRIER_SERIAL_THREAD);
   for (i = 0; i < CBBLACK_ITERS; i++)
-    lj_ctype_cb_blacklist(NULL, shared_cts, (void *)cbblack_target);
+    lj_ctype_cb_blacklist(shared_cts, (void *)cbblack_target);
   return NULL;
 }
 
@@ -57,6 +57,8 @@ int main(void)
 {
   lua_State *L = ljt_lua_newstate_openlibs();
   pthread_t threads[CBBLACK_THREADS];
+  uint32_t nearby;
+  uint8_t *first = (uint8_t *)&nearby;
   MSize i;
 
   ljt_lua_dostring(L, "require('ffi')");
@@ -78,7 +80,16 @@ int main(void)
   assert(ctype_cbblack_all_acq(shared_cts) == 0);
   assert(cbblack_used_slots(shared_cts) == 1);
 
+  /* Adjacent x86 entry addresses have distinct membership. No code needs to
+  ** be executed at these addresses to test the blacklist's identity key. */
+  lj_ctype_cb_blacklist(shared_cts, first);
+  assert(lj_ctype_cb_isblacklisted(shared_cts, first));
+  assert(!lj_ctype_cb_isblacklisted(shared_cts, first + 1));
+  lj_ctype_cb_blacklist(shared_cts, first + 1);
+  assert(lj_ctype_cb_isblacklisted(shared_cts, first + 1));
+  assert(cbblack_used_slots(shared_cts) == 3);
+
   lua_close(L);
-  printf("t-ffi-cbblack-race OK: duplicate blacklist publishers share one slot\n");
+  printf("t-ffi-cbblack-race OK: concurrent duplicate and exact-address blacklist insertion\n");
   return 0;
 }
