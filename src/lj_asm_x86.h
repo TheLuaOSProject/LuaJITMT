@@ -4446,6 +4446,9 @@ static void asm_setup_target(ASMState *as)
 
 /* -- Trace patching ------------------------------------------------------ */
 
+/* Linux x64 uses immutable trace instructions and retargets only the
+** separately reserved exit slots. Machine code readers rely on that split. */
+#if !LJ_DISPATCH_TG_ONLY
 static const uint8_t map_op1[256] = {
 0x92,0x92,0x92,0x92,0x52,0x45,0x51,0x51,0x92,0x92,0x92,0x92,0x52,0x45,0x51,0x20,
 0x92,0x92,0x92,0x92,0x52,0x45,0x51,0x51,0x92,0x92,0x92,0x92,0x52,0x45,0x51,0x51,
@@ -4656,3 +4659,4 @@ void lj_asm_patchexit(jit_State *J, GCtrace *T, ExitNo exitno, MCode *target)
   lj_mcode_sync(mcode, mcode + len);
   lj_mcode_patch(J, mcarea, 1);
 }
+#endif

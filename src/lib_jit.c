@@ -689,6 +689,7 @@ static GCtrace *jit_checktrace_tr(lua_State *L, TraceNo tr)
   return NULL;
 }
 
+#if !LJ_DISPATCH_TG_ONLY
 static LJ_AINLINE int jit_trace_read_lock(lua_State *L, jit_State *J)
 {
   if (lj_jit_token_held_l(L, J) || lj_jit_token_held(J))
@@ -702,9 +703,13 @@ static LJ_AINLINE void jit_trace_read_unlock(lua_State *L, jit_State *J,
   if (token > 0)
     lj_jit_token_release_l(L, J);
 }
+#endif
 
 typedef struct JitTraceRead {
-  int token, smr;
+#if !LJ_DISPATCH_TG_ONLY
+  int token;
+#endif
+  int smr;
   LJGC2Lease body;
   GCtrace *native;
 } JitTraceRead;
@@ -726,13 +731,17 @@ static GCtrace *jit_trace_read_body(lua_State *L, TraceNo tr, JitTraceRead *read
   return T ? T : lj_trace_published_lease(J, tr, &read->body);
 }
 
-/* The recorder token excludes concurrent machine code patching. Native pins
-** cover the separate code mapping when the reader has no SMR admission. */
+/* Linux x64 publishes immutable instruction bytes. Relinking a trace writes
+** the separate exit target slots, so readers only need a lifetime proof.
+** Preserve the recorder ownership check on targets that can patch code.
+** A native pin covers the code mapping when the reader has only a body lease. */
 static GCtrace *jit_trace_read_code(lua_State *L, TraceNo tr, JitTraceRead *read)
 {
   GCtrace *T;
+#if !LJ_DISPATCH_TG_ONLY
   read->token = jit_trace_read_lock(L, L2J(L));
   if (read->token < 0) return NULL;
+#endif
   T = jit_trace_read_body(L, tr, read);
   if (T && !read->smr && T != &L2J(L)->cur) {
     if (!lj_trace_native_pin(T)) return NULL;
@@ -746,7 +755,9 @@ static void jit_trace_read_end(lua_State *L, JitTraceRead *read)
   if (read->native) lj_trace_native_unpin(G(L), read->native);
   lj_gc2_lease_release(&read->body);
   if (read->smr) lj_gc2_smr_read_leave(G(L));
+#if !LJ_DISPATCH_TG_ONLY
   jit_trace_read_unlock(L, L2J(L), read->token);
+#endif
 }
 
 /* Names of link types. ORDER LJ_TRLINK */

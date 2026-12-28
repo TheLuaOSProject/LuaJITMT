@@ -12,8 +12,10 @@ typedef struct CTState CTState;
 
 #if LJ_HASJIT
 LJ_FUNC void lj_asm_trace(jit_State *J, GCtrace *T);
+#if !(LJ_TARGET_X64 && LJ_TARGET_LINUX)
 LJ_FUNC void lj_asm_patchexit(jit_State *J, GCtrace *T, ExitNo exitno,
 			      MCode *target);
+#endif
 #if LJ_TARGET_ARM64
 /* Encode one host-order ARM64 unconditional B instruction. The source and
 ** target are raw code addresses; no C pointer subtraction is performed. */

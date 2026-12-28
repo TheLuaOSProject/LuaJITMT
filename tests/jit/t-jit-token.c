@@ -200,6 +200,7 @@ static void expect_vmevent_during_reclaim(lua_State *L)
 }
 
 static GCtrace *first_live_trace(jit_State *J);
+static void make_token_flush_trace(lua_State *L);
 
 static void expect_jit_util_smr_try_drop_one(lua_State *L, const char *name,
 					      TraceNo tr, int second,
@@ -255,6 +256,57 @@ static void expect_jit_util_smr_try_drop(lua_State *L)
   expect_jit_util_smr_try_drop_one(L, "tracemc", tr, 0, 0);
   expect_jit_util_smr_try_drop_one(L, "traceexitstub", tr, 0, 1);
 }
+
+#if LJ_DISPATCH_TG_ONLY
+static void expect_machine_code_without_token(lua_State *L)
+{
+  global_State *g = G(L);
+  jit_State *J = G2J(g);
+  GCtrace *T;
+  TraceNo tr;
+  uint32_t owner = foreign_token_owner(L);
+  uint32_t expect = LJ_GC2_SMR_OPEN;
+  make_token_flush_trace(L);
+  lua_getglobal(L, "lj_m6_token_flush_f");
+  tr = proto_trace_acq(funcproto(funcV(L->top - 1)));
+  lua_pop(L, 1);
+  T = traceref_safe(J, tr);
+  assert(T != NULL);
+
+  /* Warm the TG scratch buffer and retain the expected bytes independently of
+  ** the executable area. The probe compares every signature component. */
+  ljt_lua_dostring(L,
+    "local u = require('jit.util')\n"
+    "return function(tr)\n"
+    "  local bytes, addr, loop = u.tracemc(tr)\n"
+    "  local stub = u.traceexitstub(tr, 0)\n"
+    "  assert(type(bytes) == 'string' and #bytes > 0 and addr and loop and stub)\n"
+    "  return function()\n"
+    "    local m, a, l = u.tracemc(tr)\n"
+    "    assert(m == bytes and a == addr and l == loop)\n"
+    "    assert(u.traceexitstub(tr, 0) == stub)\n"
+    "  end\n"
+    "end\n");
+  lua_pushinteger(L, (lua_Integer)tr);
+  ljt_lua_pcall(L, 1, 1, "snapshot published machine code");
+
+  jit_owner_test_rel(g, owner, 0);
+  lua_pushvalue(L, -1);
+  ljt_lua_pcall(L, 0, 0, "inspect machine code with a stopped recorder");
+  assert(jit_owner_word_acq(g) == jit_owner_pack(owner, 0));
+  assert(gc2_smr_readers_acq(g) == 0);
+
+  /* The metadata-only writer gate forces the separate body lease and mcode
+  ** pin path. Keep the recorder blocked through both reads. */
+  assert(gc2_smr_reclaiming_cas(g, &expect, LJ_GC2_SMR_META_EXCLUSIVE));
+  ljt_lua_pcall(L, 0, 0, "inspect machine code with only a body lease");
+  assert(jit_owner_word_acq(g) == jit_owner_pack(owner, 0));
+  assert(gc2_smr_readers_acq(g) == 0);
+  assert(trace_native_pins_acq(T) == 0);
+  gc2_smr_reclaiming_rel(g, LJ_GC2_SMR_OPEN);
+  jit_owner_test_rel(g, 0, 0);
+}
+#endif
 
 static GCtrace *first_live_trace(jit_State *J)
 {
@@ -1073,6 +1125,9 @@ int main(void)
     "assert(tracecount() > 0, 'expected token-owned recording')\n");
   assert(jit_token_acq(g) == 0);
   expect_jit_util_smr_try_drop(L);
+#if LJ_DISPATCH_TG_ONLY
+  expect_machine_code_without_token(L);
+#endif
 
   assert(gc2_n_threads_acq(g) == 1);
   assert(gc2_n_workers_acq(g) == 0);
