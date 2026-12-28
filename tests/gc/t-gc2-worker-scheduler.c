@@ -94,6 +94,11 @@ static void test_publish_sweep_phase(global_State *g)
   LJGC2ActivationSnap idle, mark, weak, sweep;
   uint64_t epoch;
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
+  /* The previous cycle leaves READY latched. Clear it under worker_active
+  ** before publishing a new SWEEP, just like a real phase transition.
+  ** The finalizer-only fixture never authorizes physical reclaim. */
+  assert(gc2_worker_active_acq(g) == 1);
+  gc2_sweep_bridge_ready_rel(g, 0);
   idle = lj_gc2_activation_snapshot(&g->gc2.activation);
   assert(idle.state == LJ_GC2_ACT_IDLE);
   assert(idle.gate == LJ_GC2_ROOT_GATE_OPEN);
@@ -116,6 +121,8 @@ static void test_publish_sweep_phase(global_State *g)
 static void test_reset_sweep_phase(global_State *g)
 {
   LJGC2ActivationSnap sweep, idle;
+  assert(gc2_worker_active_acq(g) == 1);
+  assert(gc2_sweep_bridge_ready_acq(g) == 0);
   assert(gc2_phase_xchg_acqrel(g, LJ_GC2_IDLE) == LJ_GC2_SWEEP);
   gc2_sweep_root_scanned_rel(g, 0);
   sweep = lj_gc2_activation_snapshot(&g->gc2.activation);
@@ -370,9 +377,9 @@ static int scheduler_tg_registered(global_State *g, TGState *target)
   return 0;
 }
 
-/* Acquire the same worker/phase exclusion required by the synthetic bridge
-** publisher. A sampled busy token never authorizes this fixture to borrow it. */
-static void claim_synthetic_sweep_worker(global_State *g)
+/* Even a synthetic phase change must exclude a real worker. A sampled busy
+** token never authorizes this fixture to borrow it. */
+static void claim_synthetic_worker(global_State *g)
 {
   int i;
   for (i = 0; i < 1000; i++) {
@@ -387,10 +394,10 @@ static void claim_synthetic_sweep_worker(global_State *g)
     }
     sleep_ns(1000000L);
   }
-  assert(0 && "synthetic SWEEP worker claim timed out");
+  assert(0 && "synthetic worker claim timed out");
 }
 
-static void release_synthetic_sweep_worker(global_State *g)
+static void release_synthetic_worker(global_State *g)
 {
   gc2_worker_active_rel(g, 0);
   lj_gc2_test_worker_wake(g);
@@ -420,16 +427,14 @@ static void test_manual_sweep_close_requires_ready(global_State *g, TGState *tg)
   assert(gc2_n_workers_acq(g) == 0);
   assert(gc2_n_threads_acq(g) == 1);
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
-  claim_synthetic_sweep_worker(g);
+  claim_synthetic_worker(g);
   sweep_cycle = gc2_cycle_inc_acqrel(g);
-  /* Initialize this new synthetic cycle while IDLE and exclusively owned. */
-  gc2_sweep_bridge_ready_rel(g, 0);
   test_publish_sweep_phase(g);
   assert(tg->alloc.needsweep[LJ_ARENAK_TRAVERSABLE] == NULL);
   assert(tg->alloc.quarantine[LJ_ARENAK_TRAVERSABLE] == NULL);
   tg->alloc.prepare_epoch = sweep_cycle;
   tg->alloc.sweep_epoch = sweep_cycle;
-  release_synthetic_sweep_worker(g);
+  release_synthetic_worker(g);
 
   assert(gc2_worker_active_acq(g) == 0);
   assert(gc2_cycle_leader_acq(g) == 0);
@@ -442,10 +447,10 @@ static void test_manual_sweep_close_requires_ready(global_State *g, TGState *tg)
   assert(gc2_worker_active_acq(g) == 0);
   assert(gc2_cycle_leader_acq(g) == 0);
 
-  claim_synthetic_sweep_worker(g);
+  claim_synthetic_worker(g);
   lj_gc2_sweep_bridge_ready(g);
   assert(gc2_sweep_bridge_ready_acq(g) == 1);
-  release_synthetic_sweep_worker(g);
+  release_synthetic_worker(g);
   assert(lj_gc2_sweep_to_idle(g) == 1);
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   assert(gc2_sweep_to_idle_acq(g) == closes0 + 1u);
@@ -513,7 +518,7 @@ static void test_two_worker_contention(global_State *g)
 
   busy0 = gc2_worker_busy_retries_acq(g);
   wakes0 = gc2_worker_wakes_acq(g);
-  gc2_worker_active_rel(g, 1);
+  claim_synthetic_worker(g);
   gc2_phase_rel(g, LJ_GC2_MARK);
   lj_gc2_test_worker_wake(g);
   assert(gc2_worker_wakes_acq(g) > wakes0);
@@ -542,8 +547,10 @@ static void test_two_worker_contention(global_State *g)
   assert(wait_gc2_counter_at_least(g, gc2_worker_async_progress_acq,
 				   async0 + 1u));
   assert(gc2_worker_wake_acq(g) == wake);
+  claim_synthetic_worker(g);
   assert(lj_gc2_test_ssb_empty(g));
   gc2_phase_rel(g, LJ_GC2_IDLE);
+  release_synthetic_worker(g);
 }
 
 static void test_worker_retirement_uses_embedded_links(global_State *g)
@@ -862,7 +869,7 @@ static void test_worker_finalizer_mpsc_drain(lua_State *L, global_State *g)
   runs0 = gc2_worker_runs_acq(g);
   async0 = gc2_worker_async_progress_acq(g);
 
-  gc2_worker_active_rel(g, 1);
+  claim_synthetic_worker(g);
   lj_gc2_test_finalizer_enqueue(g, a);
   lj_gc2_test_finalizer_enqueue(g, b);
   assert(wait_gc2_counter_at_least(g, gc2_finalizer_mpsc_drained_acq,
@@ -908,6 +915,11 @@ static void test_worker_finalizer_sweep_mpsc_drain(lua_State *L,
   runs0 = gc2_worker_runs_acq(g);
   async0 = gc2_worker_async_progress_acq(g);
 
+  /* This fixture has no real sweep frontier or root handshake. Keep the
+  ** collector claim through reset so no worker can try to prepare or close
+  ** the synthetic cycle. The independent finalizer owner must still drain
+  ** both queued objects while the collector is unavailable. */
+  claim_synthetic_worker(g);
   test_publish_sweep_phase(g);
   lj_gc2_test_finalizer_enqueue(g, a);
   lj_gc2_test_finalizer_enqueue(g, b);
@@ -921,6 +933,7 @@ static void test_worker_finalizer_sweep_mpsc_drain(lua_State *L,
   assert(gc2_phase_acq(g) == LJ_GC2_SWEEP);
 
   test_reset_sweep_phase(g);
+  release_synthetic_worker(g);
   assert(lj_gc2_test_finalizer_dequeue(g) == a);
   assert(lj_gc2_test_finalizer_dequeue(g) == b);
   assert(lj_gc2_test_finalizer_dequeue(g) == NULL);
@@ -1412,10 +1425,9 @@ static void test_async_sweep_and_stop(lua_State *L, global_State *g,
 
   lj_gc2_test_finalizer_enter(g);
   assert(lj_gc2_test_finalizer_pending(g));
-  claim_synthetic_sweep_worker(g);
+  claim_synthetic_worker(g);
   g->gc2.cycle++;
   sweep_cycle = g->gc2.cycle;
-  gc2_sweep_bridge_ready_rel(g, 0);  /* Fresh owned IDLE -> SWEEP setup. */
   test_publish_sweep_phase(g);
   lj_arena_alloc_prepare_sweep_kind(&extra_tg.alloc, LJ_ARENAK_PLAIN);
   lj_arena_alloc_prepare_sweep_kind(&extra_tg.alloc, LJ_ARENAK_TRAVERSABLE);
@@ -1430,7 +1442,7 @@ static void test_async_sweep_and_stop(lua_State *L, global_State *g,
   mark_worker_tgs_sweep_ready(g, sweep_cycle);
   lj_gc2_sweep_bridge_ready(g);
   assert(gc2_sweep_bridge_ready_acq(g) == 1);
-  release_synthetic_sweep_worker(g);
+  release_synthetic_worker(g);
   assert(extra_tg.alloc.needsweep[LJ_ARENAK_PLAIN] == NULL);
   assert(arena_list_contains(extra_tg.alloc.owned[LJ_ARENAK_PLAIN],
 			     extra_plain_a));
