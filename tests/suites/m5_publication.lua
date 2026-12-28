@@ -572,12 +572,12 @@ return function(add)
     description = "lua_State owner claim behavior",
     run = function(t)
       t:build({ clean = true, quiet = true })
-      build_and_run_c(t, t:tmp("lj_t-state-owner"), "t-state-owner.c")
+      build_and_run_c(t, t:tmp("lj_t-state-owner"), "api/t-state-owner.c")
       if jit.os == "Linux" and jit.arch == "x64" then
-        build_and_run_c(t, t:tmp("lj_t-api-resume-error"), "t-api-resume-error.c", {
+        build_and_run_c(t, t:tmp("lj_t-api-resume-error"), "api/t-api-resume-error.c", {
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_str_new" }
         })
-        build_and_run_c(t, t:tmp("lj_t-api-traceback"), "t-api-traceback.c", {
+        build_and_run_c(t, t:tmp("lj_t-api-traceback"), "api/t-api-traceback.c", {
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_str_new" }
         })
       end
@@ -604,14 +604,14 @@ return function(add)
     name = "m5_upvalue_publish_gc",
     description = "closed-upvalue GC object publication behavior",
     run = function(t)
-      build_and_run_luajit_script(t, "t-threading-upvalue.lua", nil,
+      build_and_run_luajit_script(t, "threading/t-threading-upvalue.lua", nil,
                                   { joff = true })
       build_and_run_c(t, t:tmp("lj_t-legacy-upvalue-entering"),
-                      "t-legacy-upvalue-entering.c")
+                      "bytecode/t-legacy-upvalue-entering.c")
       build_and_run_c(t, t:tmp("lj_t-cclosure-upvalue-snapshot"),
-                      "t-cclosure-upvalue-snapshot.c")
+                      "vm/t-cclosure-upvalue-snapshot.c")
       build_and_run_c(t, t:tmp("lj_t-cclosure-upvalue-race"),
-                      "t-cclosure-upvalue-race.c", { timeout = "20s" })
+                      "vm/t-cclosure-upvalue-race.c", { timeout = "20s" })
       print("M5 closed-upvalue GC publication behavior passed")
     end
   })
@@ -621,7 +621,7 @@ return function(add)
     description = "stock LuaJIT public C API surface behavior",
     run = function(t)
       build_and_run_c(t, t:tmp("lj_t-stock-api-surface"),
-                      "t-stock-api-surface.c")
+                      "api/t-stock-api-surface.c")
       print("M5 stock LuaJIT public C API surface passed")
     end
   })
@@ -641,9 +641,9 @@ return function(add)
     run = function(t)
       build.clean_build(t, build.trace_helper_build_opts({ quiet = true }))
       run_c_fixture_specs(t, {
-        { output = "lj_t-jit-tracevec", cfile = "t-jit-tracevec.c" },
-        { output = "lj_t-jit-mcode-retire", cfile = "t-jit-mcode-retire.c" },
-        { output = "lj_t-jit-trace-retire", cfile = "t-jit-trace-retire.c" }
+        { output = "lj_t-jit-tracevec", cfile = "jit/t-jit-tracevec.c" },
+        { output = "lj_t-jit-mcode-retire", cfile = "jit/t-jit-mcode-retire.c" },
+        { output = "lj_t-jit-trace-retire", cfile = "jit/t-jit-trace-retire.c" }
       }, build.trace_helper_c_opts({ timeout = "20s" }))
       run_luajit(t, { "-e", jit_trace_publish_smoke() })
       print("M5 JIT trace publication behavior passed")
@@ -676,7 +676,7 @@ return function(add)
     run = function(t)
       t:build({ quiet = true })
       build_and_run_c(t, t:tmp("lj_t-panic-callback-atomic"),
-                      "t-panic-callback-atomic.c", { timeout = "20s" })
+                      "api/t-panic-callback-atomic.c", { timeout = "20s" })
       print("M5 panic callback atomic exchange behavior passed")
     end
   })
@@ -696,7 +696,7 @@ return function(add)
     run = function(t)
       t:build({ quiet = true })
       local host = t:tmp("lj_t-aux-ref")
-      build_and_run_c(t, host, "t-aux-ref.c", { timeout = "90s" })
+      build_and_run_c(t, host, "api/t-aux-ref.c", { timeout = "90s" })
       t:run({ host, "allocfail" }, { timeout = "90s" })
     end
   })
@@ -709,7 +709,7 @@ return function(add)
       run_luajit(t, { "-e", api_debug_claim_cleanup_smoke() })
       if jit.os == "Linux" and jit.arch == "x64" then
         build_and_run_c(t, t:tmp("lj_t-debug-getinfo-error"),
-                        "t-debug-getinfo-error.c", {
+                        "api/t-debug-getinfo-error.c", {
           libs = { "-lm", "-ldl", "-pthread",
                    "-Wl,--wrap=lj_tab_new,--wrap=lj_tab_setint" }
         })
@@ -724,7 +724,7 @@ return function(add)
     run = function(t)
       t:build({ quiet = true })
       build_and_run_c(t, t:tmp("lj_t_profile_stop_native"),
-                      "t-profile-stop-native.c", { build = false,
+                      "profile/t-profile-stop-native.c", { build = false,
                                                    timeout = "20s" })
       print("M5 jit.profile stop native-state behavior passed")
     end
@@ -735,7 +735,7 @@ return function(add)
     description = "jit.profile sample delivery with another TG blocked",
     run = function(t)
       t:build({ quiet = true })
-      build_and_run_luajit_script(t, "t-profile-blocked-tg.lua", nil,
+      build_and_run_luajit_script(t, "profile/t-profile-blocked-tg.lua", nil,
                                   { build = false, joff = true,
                                     timeout = "20s" })
       print("M5 jit.profile blocked TG sample delivery passed")
@@ -747,7 +747,7 @@ return function(add)
     description = "SIGPROF exits optimized and opt-0 unbounded JIT traces",
     run = function(t)
       t:build({ quiet = true })
-      build_and_run_luajit_script(t, "t-profile-single-trace.lua", nil,
+      build_and_run_luajit_script(t, "profile/t-profile-single-trace.lua", nil,
                                   { build = false, timeout = "20s" })
       print("M5 jit.profile single-trace qword poll passed")
     end
@@ -759,10 +759,10 @@ return function(add)
     run = function(t)
       t:build({ quiet = true })
       build_and_run_c(t, t:tmp("lj_t-profile-stackdump"),
-                      "t-profile-stackdump.c", { timeout = "60s" })
-      build_and_run_luajit_script(t, "t-profile-stackdump.lua", nil,
+                      "profile/t-profile-stackdump.c", { timeout = "60s" })
+      build_and_run_luajit_script(t, "profile/t-profile-stackdump.lua", nil,
                                   { build = false, timeout = "60s" })
-      build_and_run_luajit_script(t, "t-profile-stackdump.lua", nil,
+      build_and_run_luajit_script(t, "profile/t-profile-stackdump.lua", nil,
                                   { build = false, joff = true, timeout = "60s" })
     end
   })
@@ -771,7 +771,7 @@ return function(add)
     name = "m5_profile_collect",
     description = "full collection in a profiler callback sampling the main thread",
     run = function(t)
-      build_and_run_luajit_script(t, "t-profile-collect.lua", nil,
+      build_and_run_luajit_script(t, "profile/t-profile-collect.lua", nil,
                                   { joff = true, timeout = "20s" })
     end
   })
@@ -782,7 +782,7 @@ return function(add)
     run = function(t)
       t:build({ quiet = true })
       build_and_run_c(t, t:tmp("lj_t_gc_total_atomic"),
-                      "t-gc-total-atomic.c", { build = false })
+                      "gc/t-gc-total-atomic.c", { build = false })
       run_luajit(t, { "-e", gc_total_atomic_smoke() })
       print("M5 GC total atomic accounting behavior passed")
     end
@@ -794,7 +794,7 @@ return function(add)
     run = function(t)
       t:build({ quiet = true })
       build_and_run_c(t, t:tmp("lj_t_gc2_pacing_atomic"),
-                      "t-gc2-pacing-atomic.c", { build = false })
+                      "gc/t-gc2-pacing-atomic.c", { build = false })
       run_luajit(t, { "-e", gc2_pacing_atomic_smoke() })
       print("M5 GC/GC2 pacing control atomic helper behavior passed")
     end
@@ -836,7 +836,7 @@ return function(add)
     run = function(t)
       t:build({ clean = true, quiet = true })
       build_and_run_c(t, t:tmp("lj_t-tab-array-publish"),
-                      "t-tab-array-publish.c", { timeout = "20s" })
+                      "table/t-tab-array-publish.c", { timeout = "20s" })
       print("M5 table array publication tests passed")
     end
   })
@@ -847,7 +847,7 @@ return function(add)
     run = function(t)
       t:build(build.tab_helper_build_opts({ jobs = false, quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-tab-colocated-resize"),
-                      "t-tab-colocated-resize.c",
+                      "table/t-tab-colocated-resize.c",
                       build.tab_helper_c_opts({ timeout = "20s" }))
       print("M5 colocated array resize freeze behavior passed")
     end
@@ -859,7 +859,7 @@ return function(add)
     run = function(t)
       t:build(build.tab_helper_build_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-tab-cas-store"),
-                      "t-tab-cas-store.c",
+                      "table/t-tab-cas-store.c",
                       build.tab_helper_c_opts({ timeout = "20s" }))
       print("M5 table CAS store behavior passed")
     end
@@ -876,7 +876,7 @@ return function(add)
       })
       t:build(opts)
       build_and_run_c(t, t:tmp("lj_t-gc2-vm-array-leaf"),
-                      "t-gc2-vm-array-leaf.c", opts)
+                      "gc/t-gc2-vm-array-leaf.c", opts)
     end
   })
 
@@ -886,7 +886,7 @@ return function(add)
     run = function(t)
       t:build(build.tab_helper_build_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-tab-keyed-store-txn"),
-                      "t-tab-keyed-store-txn.c",
+                      "table/t-tab-keyed-store-txn.c",
                       build.tab_helper_c_opts({ timeout = "20s" }))
       print("M5 prepared exact keyed table-store transaction passed")
     end
@@ -898,7 +898,7 @@ return function(add)
     run = function(t)
       t:build(build.tab_helper_build_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj-t-tab-keyed-slot-resolver"),
-                      "t-tab-keyed-slot-resolver.c",
+                      "table/t-tab-keyed-slot-resolver.c",
                       build.tab_helper_c_opts({ timeout = "20s" }))
       print("M5 address-only keyed table-slot resolver passed")
     end
@@ -924,7 +924,7 @@ return function(add)
           build.clean_build(t, { quiet = true, xcflags = profile.flags })
           build_and_run_c(t,
             t:tmp("lj_t-jit-attach-clocked" .. profile.suffix),
-            "t-jit-attach-clocked.c", {
+            "jit/t-jit-attach-clocked.c", {
               build = false, clean = false, timeout = "30s",
               cflags = profile.flags
             })
@@ -954,7 +954,7 @@ return function(add)
           build.clean_build(t, { quiet = true, xcflags = profile.flags })
           build_and_run_c(t,
             t:tmp("lj_t-vmevent-prepare-clocked" .. profile.suffix),
-            "t-vmevent-prepare-clocked.c", {
+            "jit/t-vmevent-prepare-clocked.c", {
               build = false, clean = false, timeout = "30s",
               cflags = profile.flags
             })
@@ -971,7 +971,7 @@ return function(add)
       t:build(build.tab_helper_build_opts({ quiet = true }))
       run_luajit(t, { "-e", table_value_smoke() })
       build_and_run_c(t, t:tmp("lj_t-tab-cas-store-value"),
-                      "t-tab-cas-store.c",
+                      "table/t-tab-cas-store.c",
                       build.tab_helper_c_opts({ timeout = "20s" }))
       print("M5 table value publication behavior passed")
     end
@@ -984,10 +984,10 @@ return function(add)
       t:build(build.tab_helper_build_opts({ quiet = true }))
       run_luajit(t, { "-joff", "-e", tset_nil_smoke() })
       build_and_run_c(t, t:tmp("lj_t-x64-tset-forward"),
-                      "t-x64-tset-forward.c",
+                      "vm/t-x64-tset-forward.c",
                       build.tab_helper_c_opts())
       build_and_run_c(t, t:tmp("lj_t-x64-tset-nongc-barrier"),
-                      "t-x64-tset-nongc-barrier.c", {
+                      "vm/t-x64-tset-nongc-barrier.c", {
         libs = {
           "-Wl,--wrap=lj_gc_pubtabtv_vm",
           "-lm",

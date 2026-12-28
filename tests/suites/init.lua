@@ -1,30 +1,25 @@
-local function suite(name)
-  local mod = require(name)
-  return mod
-end
-
 local suites = {
-  suite("m0"),
-  suite("m2_arena"),
-  suite("m3_gc"),
-  suite("m4_threading"),
-  suite("m5_arm64"),
-  suite("m5_fixtures"),
-  suite("m5_aggregate"),
-  suite("m5_publication"),
-  suite("m5_tables"),
-  suite("m5_runtime"),
-  suite("m5_x64"),
-  suite("m6_jit"),
-  suite("m7_ffi"),
-  suite("m8_weak"),
-  suite("m9_m10_gc"),
-  suite("release"),
-  suite("m5_arm64_meta"),
-  suite("m5_arm64_isnext"),
-  suite("m5_arm64_safepoint"),
-  suite("m5_arm64_pcall_anchor"),
-  suite("m5_arm64_capi")
+  "m0",
+  "m2_arena",
+  "m3_gc",
+  "m4_threading",
+  "m5_aggregate",
+  "m5_arm64",
+  "m5_arm64_capi",
+  "m5_arm64_isnext",
+  "m5_arm64_meta",
+  "m5_arm64_pcall_anchor",
+  "m5_arm64_safepoint",
+  "m5_fixtures",
+  "m5_publication",
+  "m5_runtime",
+  "m5_tables",
+  "m5_x64",
+  "m6_jit",
+  "m7_ffi",
+  "m8_weak",
+  "m9_m10_gc",
+  "release"
 }
 
 local tests = {}
@@ -53,8 +48,8 @@ local function validate_deps(test)
   end
 end
 
-for i = 1, #suites do
-  suites[i](add)
+for _, name in ipairs(suites) do
+  require(name)(add)
 end
 
 for _, test in pairs(tests) do

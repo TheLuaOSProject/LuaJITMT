@@ -389,11 +389,14 @@ LJ_STATIC_ASSERT(GL_OFS(gc.total) >= 0 && GL_OFS(gc.total) <= 4095 &&
 LJ_STATIC_ASSERT(GL_OFS(gc.threshold) >= 0 &&
 		 GL_OFS(gc.threshold) <= 4095 &&
 		 (GL_OFS(gc.threshold) & 7) == 0);
+LJ_STATIC_ASSERT(GL_OFS(gc2.phase) <= 0xffffff && (GL_OFS(gc2.phase) & 3) == 0);
+LJ_STATIC_ASSERT(GL_OFS(gc2.cycle_leader) <= 0xffffff &&
+                 (GL_OFS(gc2.cycle_leader) & 3) == 0);
 LJ_STATIC_ASSERT(GL_OFS(gc2.alloc_since_trigger) >= 0 &&
-		 GL_OFS(gc2.alloc_since_trigger) <= 4095 &&
+		 GL_OFS(gc2.alloc_since_trigger) <= 0xffffff &&
 		 (GL_OFS(gc2.alloc_since_trigger) & 7) == 0);
 LJ_STATIC_ASSERT(GL_OFS(gc2.hard_bytes) >= 0 &&
-		 GL_OFS(gc2.hard_bytes) <= 4095 &&
+		 GL_OFS(gc2.hard_bytes) <= 0xffffff &&
 		 (GL_OFS(gc2.hard_bytes) & 7) == 0);
 LJ_STATIC_ASSERT(GL_OFS(gcroot) + 8*GCROOT_BASEMT_NUM >= 0 &&
 		 GL_OFS(gcroot) + 8*GCROOT_BASEMT_NUM <= 4095);
@@ -476,7 +479,9 @@ LJ_STATIC_ASSERT(FRAME_TYPEP == 7);
 |  ldarb tmp, [ATMP]
 |  orr dst, dst, tmp
 |.endmacro
-|.macro arm64_vm_gl_u32_acq, dst, g, field
+|// GC2 fields can exceed a single ADD immediate. Form a 24-bit offset
+|// and let the destination register select the width of the acquire load.
+|.macro arm64_vm_gl_acq, dst, g, field
 |  add ATMP, g, #(GL_OFS(field)&0xfff000)
 |  add ATMP, ATMP, #(GL_OFS(field)&0xfff)
 |  ldar dst, [ATMP]
@@ -498,9 +503,9 @@ LJ_STATIC_ASSERT(FRAME_TYPEP == 7);
 |  bhs target
 |  // A durable IDLE request may outlive the local accounting batch. Honor
 |  // the authoritative public stop/finalizer pause bits before driving it.
-|  arm64_vm_gl_u32_acq tmp1w, g, gc2.cycle_leader
+|  arm64_vm_gl_acq tmp1w, g, gc2.cycle_leader
 |  cbz tmp1w, >6
-|  arm64_vm_gl_u32_acq tmp1w, g, gc2.phase
+|  arm64_vm_gl_acq tmp1w, g, gc2.phase
 |  cmp tmp1w, #LJ_GC2_IDLE
 |  bne >6
 |  add ATMP, g, #(GL_OFS(gc.auto_flags)&0xfff000)
@@ -508,11 +513,11 @@ LJ_STATIC_ASSERT(FRAME_TYPEP == 7);
 |  ldarb tmp1w, [ATMP]
 |  cbz tmp1w, target
 |6:
-|  arm64_vm_u64_acq tmp1, g, GL_OFS(gc2.alloc_since_trigger)
-|  arm64_vm_u64_acq tmp2, g, GL_OFS(gc2.hard_bytes)
+|  arm64_vm_gl_acq tmp1, g, gc2.alloc_since_trigger
+|  arm64_vm_gl_acq tmp2, g, gc2.hard_bytes
 |  cmp tmp1, tmp2
 |  bls done
-|  arm64_vm_u64_acq tmp2, g, GL_OFS(gc2.hard_bytes)
+|  arm64_vm_gl_acq tmp2, g, gc2.hard_bytes
 |  cmp tmp2, #LJ_GC2_ACCT_FLUSH
 |  blo target
 |  add ATMP, DISPATCH, #(DISPATCH_TG(local_total)&0xfff000)
@@ -2429,7 +2434,7 @@ static void build_subroutines(BuildCtx *ctx)
   |->cont_stitch:			// Trace stitching.
   |.if JIT
 #if LJ_ARM64_JIT_STITCH_NATIVE_ENTRY_FAIL_CLOSED
-  |  // No native trace can create this continuation in the scaffolding build.
+  |  // Native trace stitching is disabled in this build.
   |  bti_jump
   |  b ->cont_nop
 #else
@@ -2767,9 +2772,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  // Shared active-MT traversal must use the generation-following C path;
   |  // the raw VM fast path below cannot validate racy GC tag snapshots.
   |  load_G NEXT_TMP0
-  |  arm64_vm_gl_u32_acq NEXT_TMP1w, NEXT_TMP0, mt_active
+  |  arm64_vm_gl_acq NEXT_TMP1w, NEXT_TMP0, mt_active
   |  cbnz NEXT_TMP1w, >8
-  |  arm64_vm_gl_u32_acq NEXT_TMP1w, NEXT_TMP0, mt_entering
+  |  arm64_vm_gl_acq NEXT_TMP1w, NEXT_TMP0, mt_entering
   |  cbnz NEXT_TMP1w, >8
   |  arm64_vm_tab_asize_acq NEXT_ASIZE, CARG1
   |  arm64_vm_tab_array_acq NEXT_TMP1, CARG1

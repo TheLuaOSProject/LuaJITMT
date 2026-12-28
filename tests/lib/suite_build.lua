@@ -17,6 +17,19 @@ M.gc2_test_helper_flag = gc2_test_helper_flag
 M.gc2_paranoia_flags = gc2_paranoia_flags
 M.gc2_paranoia_nojit_flags = gc2_paranoia_flags .. " -DLUAJIT_DISABLE_JIT"
 
+M.arm64_bootstrap_flags =
+  "-DLUAJIT_MT_ARM64_BOOTSTRAP -DLUAJIT_DISABLE_JIT -DLUA_USE_ASSERT"
+
+function M.check_arm64_bootstrap(name)
+  local ok, jitmod = pcall(require, "jit")
+  if ok and jitmod and jitmod.os == "OSX" and jitmod.arch == "arm64" and
+     jitmod.status() == false and jitmod.opt == nil then
+    return true
+  end
+  print(name .. " SKIP: requires a native macOS arm64 disabled-JIT bootstrap build")
+  return false
+end
+
 local function copy_run_opts(opts)
   local out = optutils.copy(opts)
   if opts and opts.env then out.env = optutils.copy(opts.env) end
@@ -31,37 +44,15 @@ function M.make_clean(t, opts)
 end
 
 function M.build_default(t, opts)
-  opts = opts or {}
-  local quiet = opts.quiet
-  if quiet == nil then quiet = true end
-  local jobs = opts.jobs
-  if jobs == nil then jobs = false end
-  local xcflags
-  local make_args = opts.args or {}
-  local passthrough = {}
-  for i = 1, #make_args do
-    local v = make_args[i]
-    local flags = v:match("^XCFLAGS=(.*)$")
-    if flags ~= nil then
-      xcflags = flags
-    else
-      passthrough[#passthrough + 1] = v
-    end
-  end
-  if #passthrough ~= 0 then
-    t:make(opts.args, { quiet = quiet, jobs = jobs })
-  else
-    t:build({ quiet = quiet, jobs = jobs, xcflags = xcflags })
-  end
+  t:build(optutils.defaults(opts, { quiet = true }))
 end
 
 function M.clean_build(t, opts)
+  -- Preserve the build settings without forwarding fixture-only flags.
   opts = opts or {}
-  local quiet = opts.quiet
-  if quiet == nil then quiet = true end
   t:build({
     clean = true,
-    quiet = quiet,
+    quiet = opts.quiet ~= false,
     jobs = opts.jobs,
     xcflags = opts.xcflags
   })
@@ -149,6 +140,10 @@ function M.with_default_build_restore(t, fn, opts)
     error(err, 0)
   end
   if not restore_ok then error(restore_err, 0) end
+end
+
+function M.with_arm64_bootstrap_restore(t, fn)
+  return M.with_default_build_restore(t, fn, { xcflags = M.arm64_bootstrap_flags })
 end
 
 function M.compile_and_run_c(t, out, cfile, opts)

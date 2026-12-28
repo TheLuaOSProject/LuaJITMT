@@ -2,7 +2,6 @@ local runtime = require("suite_runtime")
 
 local m5_concurrent_cases = {
   "m5_arm64_tab_pair_contract",
-  "m5_nbtab_model",
   "m5_tab_emptyhash",
   "m5_tab_nodehdr",
   "m5_tab_retire",
@@ -92,11 +91,11 @@ local m5_concurrent_cases = {
 return function(add)
   add({
     name = "m5_concurrent_objects",
-    description = "M5 concurrent-object aggregate scaffold gates",
+    description = "concurrent table, object and publication regressions",
     deps = m5_concurrent_cases,
     run = function(t)
       runtime.run_lua_test_cases(t, m5_concurrent_cases)
-      print("M5 concurrent-object scaffold tests passed")
+      print("Concurrent object tests passed")
     end
   })
 end

@@ -9,8 +9,7 @@ local compile_and_run_sources = build.compile_and_run_sources
 
 local signal_helpers =
   "-DLJ_THR_SIGNAL_TEST_HELPERS -DLJ_PROFILE_TIMER_TEST_HELPERS"
-local arm64_bootstrap_cflags =
-  "-DLUAJIT_MT_ARM64_BOOTSTRAP -DLUAJIT_DISABLE_JIT -DLUA_USE_ASSERT"
+local arm64_bootstrap_cflags = build.arm64_bootstrap_flags
 
 local function assert_signal_runner_target(t)
   if jit and t.target_arch ~= jit.arch then
@@ -59,7 +58,7 @@ end
 
 local function run_signal_safety_fixture(t, flags)
   compile_and_run_sources(t, t:tmp("lj_t-posix-signal-safety"),
-    { t:path("tests", "t-posix-signal-safety.c") }, {
+    { t:path("tests", "profile/t-posix-signal-safety.c") }, {
     cflags = flags,
     timeout = native_macos_arm64(t) and "30s" or "20s"
   })
@@ -72,7 +71,7 @@ local function run_signal_dso_modes(t)
   if native_macos_arm64(t) then
     loader_flags = loader_flags .. " " .. arm64_bootstrap_cflags
   end
-  t:cc(loader, { t:path("tests", "t-posix-signal-safety.c") }, {
+  t:cc(loader, { t:path("tests", "profile/t-posix-signal-safety.c") }, {
     cflags = loader_flags,
     include_src = true,
     link_luajit = false,
@@ -99,7 +98,7 @@ return function(add)
     description = "stable TG-slot incarnation and lease token model",
     run = function(t)
       compile_and_run_sources(t, t:tmp("lj_t-tgslot-token"),
-        { t:path("tests", "t-tgslot-token.c") }, {
+        { t:path("tests", "threading/t-tgslot-token.c") }, {
         default_cflags = false,
         include_src = true,
         link_luajit = false,
@@ -117,7 +116,7 @@ return function(add)
     description = "stable external TG registry-slot body and lease model",
     run = function(t)
       compile_and_run_sources(t, t:tmp("lj_t-tgregistry-slot"),
-        { t:path("tests", "t-tgregistry-slot.c") }, {
+        { t:path("tests", "threading/t-tgregistry-slot.c") }, {
         default_cflags = false,
         include_src = true,
         link_luajit = false,
@@ -127,28 +126,6 @@ return function(add)
         timeout = "30s"
       })
       print("M4 stable external TG registry-slot model passed")
-    end
-  })
-
-  add({
-    name = "m4_universe_token_model",
-    description = "exact universe admission, publication epoch, and close-owner model",
-    run = function(t)
-      compile_and_run_sources(t, t:tmp("lj_t-universe-token"),
-        {
-          t:path("tests", "t-universe-token.c"),
-          t:path("src", "lj_universe.c")
-        }, {
-        default_cflags = false,
-        include_src = true,
-        link_luajit = false,
-        libs = {},
-        cflags = t:with_target_arch_flags(
-          "-std=gnu11 -O2 -Wall -Wextra -Werror -pthread " ..
-          "-DLJ_UNIVERSE_TEST_HELPERS"),
-        timeout = "30s"
-      })
-      print("M4 exact universe admission token model passed")
     end
   })
 
@@ -188,37 +165,37 @@ return function(add)
     {
       name = "m4_threading_api",
       description = "Lua-visible threading API behavior test",
-      script = "t-threading-api.lua",
+      script = "threading/t-threading-api.lua",
       opts = { joff = true }
     },
     {
       name = "m4_channel_mpmc",
       description = "single-slot channel value transfer during collection",
-      script = "t-channel-mpmc.lua",
+      script = "threading/t-channel-mpmc.lua",
       opts = { timeout = "60s" }
     },
     {
       name = "m4_threading_coroutine",
       description = "coroutine yield/resume handoff across OS threads",
-      script = "t-threading-coroutine.lua",
+      script = "threading/t-threading-coroutine.lua",
       opts = { timeout = "30s" }
     },
     {
       name = "m4_threading_coroutine_joff",
       description = "coroutine yield/resume handoff across OS threads under -joff",
-      script = "t-threading-coroutine.lua",
+      script = "threading/t-threading-coroutine.lua",
       opts = { joff = true, timeout = "30s" }
     },
     {
       name = "m4_threading_hooks",
       description = "debug hook redispatch across live OS threads",
-      script = "t-threading-hooks.lua",
+      script = "threading/t-threading-hooks.lua",
       opts = { timeout = "30s" }
     },
     {
       name = "m4_threading_hooks_joff",
       description = "debug hook redispatch across live OS threads under -joff",
-      script = "t-threading-hooks.lua",
+      script = "threading/t-threading-hooks.lua",
       opts = { joff = true, timeout = "30s" }
     }
   })
@@ -230,7 +207,7 @@ return function(add)
       if jit.os ~= "Linux" or jit.arch ~= "x64" then return end
       t:build({ quiet = true })
       build.compile_and_run_c(t, t:tmp("lj_t-channel-read-root"),
-                              "t-channel-read-root.c", {
+                              "threading/t-channel-read-root.c", {
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_gc2_tv_lease_acquire",
                  "-Wl,--wrap=lj_gc_pubroot", "-Wl,--wrap=lj_gc2_publish_read_root",
                  "-Wl,--wrap=lj_trace_abort_owner_before_park" }
@@ -243,28 +220,28 @@ return function(add)
       name = "m4_state_stack_dirty_vm",
       description = "assembly-callable VM stack certification invalidation",
       output = "lj_t-state-stack-dirty-vm",
-      cfile = "t-state-stack-dirty-vm.c",
+      cfile = "api/t-state-stack-dirty-vm.c",
       message = "M4 VM stack dirty helper tests passed"
     },
     {
       name = "m4_thr_substrate",
       description = "focused M4 thread substrate C fixture",
       output = "lj_t-thr-substrate",
-      cfile = "t-thr-substrate.c",
+      cfile = "threading/t-thr-substrate.c",
       message = "M4 thread substrate tests passed"
     },
     {
       name = "m4_threading_live_root",
       description = "threading.thread live-root candidate validation fixture",
       output = "lj_t-threading-live-root",
-      cfile = "t-threading-live-root.c",
+      cfile = "threading/t-threading-live-root.c",
       message = "M4 threading live-root validation tests passed"
     },
     {
       name = "m4_chan_stress",
       description = "focused M4 channel substrate stress C fixture",
       output = "lj_t-chan-stress",
-      cfile = "t-chan-stress.c",
+      cfile = "threading/t-chan-stress.c",
       opts = { libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_gc_pubroot" } },
       message = "M4 channel stress tests passed"
     },
@@ -272,7 +249,7 @@ return function(add)
       name = "m4_threading_spawn_native",
       description = "threading.spawn pthread_create native STOPREQ fixture",
       output = "lj_t-threading-spawn-native",
-      cfile = "t-threading-spawn-native.c",
+      cfile = "threading/t-threading-spawn-native.c",
       opts = {
         timeout = "20s",
         libs = {
@@ -287,7 +264,7 @@ return function(add)
       name = "m4_threading_lifecycle",
       description = "foreign detach/reclaim and close/attach lifetime fixture",
       output = "lj_t-threading-lifecycle",
-      cfile = "t-threading-lifecycle.c",
+      cfile = "threading/t-threading-lifecycle.c",
       opts = {
         timeout = "20s",
         libs = {
@@ -306,7 +283,7 @@ return function(add)
       name = "m4_tg_registry_lease",
       description = "TG registry SMR reader/reclaimer exclusion fixture",
       output = "lj_t-tg-registry-lease",
-      cfile = "t-tg-registry-lease.c",
+      cfile = "threading/t-tg-registry-lease.c",
       opts = build.gc2_test_helper_opts({ timeout = "20s" }),
       message = "M4 TG registry lease tests passed"
     },
@@ -314,7 +291,7 @@ return function(add)
       name = "m4_thread_gcprep",
       description = "terminal coroutine preparation and open-upvalue fixture",
       output = "lj_t-thread-gcprep",
-      cfile = "t-thread-gcprep.c",
+      cfile = "threading/t-thread-gcprep.c",
       opts = build.gc2_test_helper_opts({ timeout = "20s" }),
       message = "M4 terminal coroutine preparation tests passed"
     },
@@ -322,7 +299,7 @@ return function(add)
       name = "m4_tg_tls_binding",
       description = "exact TG registry TLS handle-move and ABA fixture",
       output = "lj_t-tg-tls-binding",
-      cfile = "t-tg-tls-binding.c",
+      cfile = "threading/t-tg-tls-binding.c",
       opts = {
         clean = true,
         xcflags = "-DLJ_THR_TLS_TEST_HELPERS",
@@ -335,7 +312,7 @@ return function(add)
       name = "m4_tg_terminal_orphan",
       description = "capacity-independent terminal TG allocator drain fixture",
       output = "lj_t-tg-terminal-orphan",
-      cfile = "t-tg-terminal-orphan.c",
+      cfile = "threading/t-tg-terminal-orphan.c",
       opts = {
         timeout = "20s",
         libs = terminal_orphan_libs
@@ -354,30 +331,30 @@ return function(add)
         run_signal_safety_fixture(t, flags)
         if jit and jit.os == "Linux" and t.target_arch == "x64" then
           build.compile_and_run_c(t, t:tmp("lj_t-profile-independent-states"),
-            "t-profile-independent-states.c", {
+            "profile/t-profile-independent-states.c", {
               cflags = flags, timeout = "20s"
             })
           build.compile_and_run_c(t, t:tmp("lj_t-profile-independent-progress"),
-            "t-profile-independent-progress.c", {
+            "profile/t-profile-independent-progress.c", {
               cflags = flags, timeout = "20s",
               libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=setitimer",
                        "-Wl,--wrap=lj_profile_interpreter" }
             })
           build.compile_and_run_c(t, t:tmp("lj_t-profile-callback-roots"),
-            "t-profile-callback-roots.c", {
+            "profile/t-profile-callback-roots.c", {
               cflags = flags, timeout = "30s",
               libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_profile_stop_hs",
                        "-Wl,--wrap=lj_str_new" }
             })
           build.compile_and_run_c(t, t:tmp("lj_t-posix-signal-cell-reuse"),
-            "t-posix-signal-cell-reuse.c", {
+            "profile/t-posix-signal-cell-reuse.c", {
               cflags = flags,
               libs = { "-lm", "-ldl", os.getenv("PTHREAD") or "-pthread",
                        "-Wl,--wrap=pthread_setspecific" },
               timeout = "20s"
             })
           build.compile_and_run_c(t, t:tmp("lj_t-posix-signal-key-progress"),
-            "t-posix-signal-key-progress.c", {
+            "profile/t-posix-signal-key-progress.c", {
               cflags = flags,
               libs = { "-lm", "-ldl", os.getenv("PTHREAD") or "-pthread",
                        "-Wl,--wrap=pthread_key_create",
@@ -427,7 +404,7 @@ return function(add)
         run_signal_safety_fixture(t, flags)
         run_signal_dso_modes(t)
         compile_and_run_sources(t, t:tmp("lj_t-arm64-profile-vm-poll"),
-          { t:path("tests", "t-vm-safepoint.c") }, {
+          { t:path("tests", "vm/t-vm-safepoint.c") }, {
           cflags = flags,
           timeout = "45s"
         })
@@ -442,7 +419,7 @@ return function(add)
     run = function(t)
       with_temp_paths(t, { "m4-shutdown", "m4-shutdown-spin" },
         function(marker, spin_marker)
-          runtime.build_and_run_luajit_script(t, "t-threading-shutdown.lua", {
+          runtime.build_and_run_luajit_script(t, "threading/t-threading-shutdown.lua", {
             marker,
             spin_marker
           }, { joff = true })
@@ -461,8 +438,8 @@ return function(add)
           end
         end)
       if jit.os == "Linux" and jit.arch == "x64" then
-        build.compile_and_run_c(t, t:tmp("t-vm-return-shutdown"),
-                                "t-vm-return-shutdown.c", { timeout = "55s" })
+        build.compile_and_run_c(t, t:tmp("threading/t-vm-return-shutdown"),
+                                "threading/t-vm-return-shutdown.c", { timeout = "55s" })
       end
     end
   })
@@ -473,9 +450,9 @@ return function(add)
     run = function(t)
       local pthread = os.getenv("PTHREAD") or "-pthread"
       local so = build.build_shared_library(t, t:tmp("lj_t-loadlib-race.so"),
-                                            "t-loadlib-stopreq-lib.c")
+                                            "library/t-loadlib-stopreq-lib.c")
       compile_and_run_sources(t, t:tmp("lj_t-loadlib-cache-race"), {
-        t:path("tests", "t-loadlib-cache-race.c")
+        t:path("tests", "library/t-loadlib-cache-race.c")
       }, {
         libs = { "-lm", "-ldl", pthread, "-Wl,--wrap=dlopen" },
         env = { LJ_LOADLIB_RACE_SO = so },
@@ -488,7 +465,7 @@ return function(add)
     {
       name = "m4_threading_smoke",
       description = "pure-compute threading smoke test under the built VM",
-      script = "t-mt-smoke.lua",
+      script = "threading/t-mt-smoke.lua",
       opts = {
         joff = true,
         env = {
@@ -498,7 +475,7 @@ return function(add)
     },
     {
       name = "m4_threading_litmus",
-      script = "t-mt-litmus.lua",
+      script = "threading/t-mt-litmus.lua",
       opts = {
         joff = true,
         env = {
@@ -508,7 +485,7 @@ return function(add)
     },
     {
       name = "m4_threading_stress",
-      script = "t-threading-stress.lua",
+      script = "threading/t-threading-stress.lua",
       opts = {
         joff = true,
         env = {
@@ -519,18 +496,18 @@ return function(add)
     },
     {
       name = "m4_threading_upvalue",
-      script = "t-threading-upvalue.lua",
+      script = "threading/t-threading-upvalue.lua",
       opts = { joff = true }
     },
     {
       name = "m4_upvalue_identity",
-      script = "t-upvalue-identity.lua",
+      script = "vm/t-upvalue-identity.lua",
       opts = { joff = true }
     },
     {
       name = "m4_threading_join_gcscan",
       description = "thread join makes progress while workers force GC root scans",
-      script = "t-threading-join-gcscan.lua",
+      script = "threading/t-threading-join-gcscan.lua",
       opts = {
         joff = true,
         timeout = "45s",
@@ -543,14 +520,14 @@ return function(add)
     {
       name = "m4_threading_join_lifetime",
       description = "joined results live as long as their public handle",
-      script = "t-threading-join-lifetime.lua",
+      script = "threading/t-threading-join-lifetime.lua",
       opts = { timeout = "35s" }
     },
     {
       name = "m4_threading_require_once",
       description = "concurrent require executes one module body and " ..
         "preserves stock recursion behavior",
-      script = "t-threading-require-once.lua",
+      script = "threading/t-threading-require-once.lua",
       opts = {
         joff = true,
         env = {
@@ -586,7 +563,7 @@ return function(add)
       local chan_out = t:tmp("lj_t-chan-stress-tsan")
 
       compile_and_run_sources(t, thr_out, {
-        t:path("tests", "t-thr-substrate.c")
+        t:path("tests", "threading/t-thr-substrate.c")
       }, {
         default_cflags = false,
         cflags = cflags,
@@ -596,7 +573,7 @@ return function(add)
       })
 
       compile_and_run_sources(t, chan_out, {
-        t:path("tests", "t-chan-stress.c")
+        t:path("tests", "threading/t-chan-stress.c")
       }, {
         default_cflags = false,
         cflags = cflags,

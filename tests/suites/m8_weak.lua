@@ -9,19 +9,19 @@ local run_luajit_script_jit_modes = runtime.run_luajit_script_jit_modes
 local gc2_test_cflags = build.gc2_test_helper_flag
 
 local M8_C_FIXTURES = {
-  "t-gc2-phase",
-  "t-gc2-sidecar-publication",
-  "t-gc2-finreg-cdata-preclaim-roots",
-  "t-gc2-finreg-udata-roots",
-  "t-gc2-traverse",
-  "t-gc2-call-slots",
-  "t-m8-ffi-weak-newindex",
-  "t-m8-close-finalizers",
-  "t-m8-close-moved-state",
-  "t-m8-joined-api",
-  "t-api-allocation-gc",
-  "t-m8-close-actor-handoff",
-  "t-m8-finalizer-state"
+  "gc/t-gc2-phase",
+  "gc/t-gc2-sidecar-publication",
+  "gc/t-gc2-finreg-cdata-preclaim-roots",
+  "gc/t-gc2-finreg-udata-roots",
+  "gc/t-gc2-traverse",
+  "gc/t-gc2-call-slots",
+  "gc/t-m8-ffi-weak-newindex",
+  "gc/t-m8-close-finalizers",
+  "gc/t-m8-close-moved-state",
+  "gc/t-m8-joined-api",
+  "api/t-api-allocation-gc",
+  "gc/t-m8-close-actor-handoff",
+  "gc/t-m8-finalizer-state"
 }
 
 local function finalizer_error_native_stdio_smoke()
@@ -59,7 +59,7 @@ local function run_c_matrix(t, suffix, cflags)
     -- Traversal also collects and verifies the 4096-entry cdata finalizer cohort.
     build.compile_and_run_c(t, t:tmp("lj_" .. name .. suffix), name .. ".c", {
       cflags = cflags,
-      timeout = name == "t-gc2-traverse" and "60s" or "20s"
+      timeout = name == "gc/t-gc2-traverse" and "60s" or "20s"
     })
   end
 end
@@ -67,19 +67,19 @@ end
 local function run_default_matrix(t)
   t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
   run_finalizer_error_native_stdio(t, { build = false })
-  run_luajit_script_jit_modes(t, "t-weak-modes.lua")
-  run_luajit_script_jit_modes(t, "t-m8-finalizer-spawn-live.lua", nil,
+  run_luajit_script_jit_modes(t, "gc/t-weak-modes.lua")
+  run_luajit_script_jit_modes(t, "gc/t-m8-finalizer-spawn-live.lua", nil,
                               { timeout = "10s" })
-  run_luajit_script_jit_modes(t, "t-gc2-finalizer-peer-collect.lua", nil,
+  run_luajit_script_jit_modes(t, "gc/t-gc2-finalizer-peer-collect.lua", nil,
                               { timeout = "30s" })
-  run_luajit_script_jit_modes(t, "t-ffi-gc-finreg.lua", { "3", "72" })
+  run_luajit_script_jit_modes(t, "ffi/t-ffi-gc-finreg.lua", { "3", "72" })
   run_c_matrix(t, "_m8", gc2_test_cflags)
 end
 
 local function run_paranoia_matrix(t)
   local xcflags = gc2_test_cflags .. " " .. build.gc2_paranoia_flags
   t:build({ clean = true, quiet = true, xcflags = xcflags })
-  luajit_script(t, "t-weak-modes.lua", nil, {
+  luajit_script(t, "gc/t-weak-modes.lua", nil, {
     joff = true,
     env = {
       LJ_M8_WEAK_RACE_ITERS = "0",
@@ -96,13 +96,13 @@ return function(add)
     run = function(t)
       local paranoia = gc2_test_cflags .. " " .. build.gc2_paranoia_flags
       t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
-      build.run_c_fixtures(t, { "t-gc2-sidecar-publication" }, {
+      build.run_c_fixtures(t, { "gc/t-gc2-sidecar-publication" }, {
         output_suffix = "_m8",
         cflags = gc2_test_cflags,
         timeout = "20s"
       })
       t:build({ clean = true, quiet = true, xcflags = paranoia })
-      build.run_c_fixtures(t, { "t-gc2-sidecar-publication" }, {
+      build.run_c_fixtures(t, { "gc/t-gc2-sidecar-publication" }, {
         output_suffix = "_m8_paranoia",
         cflags = paranoia,
         timeout = "20s"
@@ -116,7 +116,7 @@ return function(add)
     description = "GC2 cdata FINREG fixed preclaim-vector lifetime",
     run = function(t)
       t:build({ clean = true, quiet = true })
-      build.run_c_fixtures(t, { "t-gc2-finreg-cdata-preclaim-roots" }, {
+      build.run_c_fixtures(t, { "gc/t-gc2-finreg-cdata-preclaim-roots" }, {
         output_suffix = "_m8",
         cflags = gc2_test_cflags,
         timeout = "20s"
@@ -130,7 +130,7 @@ return function(add)
     description = "GC2 userdata FINREG leased unlink and retirement",
     run = function(t)
       t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
-      build.run_c_fixtures(t, { "t-gc2-finreg-udata-roots" }, {
+      build.run_c_fixtures(t, { "gc/t-gc2-finreg-udata-roots" }, {
         output_suffix = "_m8",
         cflags = gc2_test_cflags,
         timeout = "20s"
@@ -144,7 +144,7 @@ return function(add)
     description = "C API constructors drive automatic collection",
     run = function(t)
       t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
-      build.run_c_fixtures(t, { "t-api-allocation-gc" }, {
+      build.run_c_fixtures(t, { "api/t-api-allocation-gc" }, {
         output_suffix = "_m8",
         cflags = gc2_test_cflags,
         timeout = "30s"
@@ -157,7 +157,7 @@ return function(add)
     description = "quiescent moved close admits exactly one physical actor",
     run = function(t)
       t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
-      build.run_c_fixtures(t, { "t-m8-close-actor-handoff" }, {
+      build.run_c_fixtures(t, { "gc/t-m8-close-actor-handoff" }, {
         output_suffix = "_m8",
         cflags = gc2_test_cflags,
         timeout = "20s"
@@ -171,7 +171,7 @@ return function(add)
     description = "public APIs and finalizer delivery after OS-thread handoff",
     run = function(t)
       t:build({ clean = true, quiet = true, xcflags = gc2_test_cflags })
-      build.run_c_fixtures(t, { "t-m8-close-moved-state", "t-m8-joined-api" }, {
+      build.run_c_fixtures(t, { "gc/t-m8-close-moved-state", "gc/t-m8-joined-api" }, {
         output_suffix = "_m8",
         cflags = gc2_test_cflags,
         timeout = "20s"
@@ -194,7 +194,7 @@ return function(add)
     description = "peer full collection defers across finalizer join",
     run = function(t)
       t:build({ quiet = true })
-      run_luajit_script_jit_modes(t, "t-gc2-finalizer-peer-collect.lua", nil,
+      run_luajit_script_jit_modes(t, "gc/t-gc2-finalizer-peer-collect.lua", nil,
                                   { timeout = "30s" })
       print("M8 finalizer peer-collection liveness passed")
     end

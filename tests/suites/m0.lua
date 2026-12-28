@@ -226,7 +226,10 @@ return function(add)
     name = "m0_build_profile_identity",
     description = "fixture profiles reject replaced archives and stale compiler settings",
     run = function(t)
-      runtime.luajit_script(t, "t-ljtest-profile.lua", nil, {
+      -- The fixture simulates Apple targets. Avoid probing the host compiler
+      -- with -arch arm64 when running this test on another platform.
+      runtime.build_and_run_luajit_script(t, "harness/t-ljtest-profile.lua", nil, {
+        env = { LJ_TEST_TARGET_ARCH = "arm64" },
         timeout = "30s"
       })
     end
@@ -237,15 +240,10 @@ return function(add)
     description = "Lua test harness rebuilds when the XCFLAGS profile changes",
     run = function(t)
       build.with_default_build_restore(t, function()
-        build.build_default(t, {
-          quiet = true,
-          jobs = false,
-          args = { "XCFLAGS=-DLUAJIT_DISABLE_JIT" }
-        })
-        t.build_signature = nil
-        build.build_default(t, { quiet = true, jobs = false })
+        build.build_default(t, { xcflags = "-DLUAJIT_DISABLE_JIT" })
+        build.build_default(t)
         runtime.luajit_code(t, "assert(jit.status())", { quiet = true })
-      end, { jobs = false })
+      end)
       print("M0 build profile switch passed")
     end
   })

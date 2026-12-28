@@ -27,7 +27,8 @@ local function build_profile_signature(self, opts, env)
   local cppflags = (env and env.CPPFLAGS) or self.cppflags
   local ldflags = (env and env.LDFLAGS) or self.ldflags
   local xcflags = (env and env.XCFLAGS) or opts.xcflags or ""
-  local signature = "profile-v3\nCC=" .. compiler ..
+  local signature = "profile-v4\nTARGET=" .. (opts.amalg and "amalg" or "all") ..
+         "\nCC=" .. compiler ..
          "\nTARGET_ARCH=" .. (self.build_profile_target_arch or self.target_arch) ..
          "\nTARGET_SYS=" .. target_sys ..
          "\nTARGET_FLAGS=" .. target_flags ..
@@ -49,7 +50,6 @@ local function build_signature_path(self)
 end
 
 local function clear_build_signature(self)
-  self.build_signature = nil
   os.remove(build_signature_path(self))
 end
 
@@ -78,30 +78,28 @@ local function build_outputs_current(self)
     not tracked_build_input_newer_than(self, self:path("src", "libluajit.a"))
 end
 
-local file_sha256
-
-local function build_signature_covers_outputs(self, stamp)
-  local luajit = self:path("src", "luajit")
-  local libluajit = self:path("src", "libluajit.a")
-  if not file_exists(stamp) then return false end
-  local contents = read_file_or_nil(stamp)
-  if not contents then return false end
-  local archive_sha = contents:match("\nOUTPUTS\nARCHIVE=([%da-fA-F]+)")
-  local runtime_sha = contents:match("\nRUNTIME=([%da-fA-F]+)")
-  if not archive_sha or not runtime_sha then return false end
-  -- Hashes catch replacements whose timestamps were preserved or reset.
-  return file_sha256(libluajit) == archive_sha:lower() and
-         file_sha256(luajit) == runtime_sha:lower()
-end
-
-file_sha256 = function(path)
-  local cmd = "(shasum -a 256 " .. shell_quote(path) ..
-    " 2>/dev/null || sha256sum " .. shell_quote(path) .. ")"
+local function file_sha256(path)
+  if not file_exists(path) then return nil end
+  local cmd = "(sha256sum " .. shell_quote(path) ..
+    " 2>/dev/null || shasum -a 256 " .. shell_quote(path) .. ")"
   local ok, output = pcall(utils.capture_command, cmd)
   if not ok then return nil end
   local digest = output:match("^([%da-fA-F]+)")
   if not digest or #digest ~= 64 then return nil end
   return digest:lower()
+end
+
+-- Read flags and hashes from one stamp. A previous builder's cached profile
+-- may have been superseded by a different, independently valid build.
+local function verified_profile(self)
+  local contents = read_file_or_nil(build_signature_path(self))
+  if not contents then return nil end
+  local profile, archive, runtime = contents:match(
+    "^(.-)\nOUTPUTS\nARCHIVE=(%x+)\nRUNTIME=(%x+)\n$")
+  if profile and file_sha256(self:path("src", "libluajit.a")) == archive:lower() and
+     file_sha256(self:path("src", "luajit")) == runtime:lower() then
+    return profile
+  end
 end
 
 local function output_stamp(self)
@@ -212,8 +210,7 @@ function M.new(root)
     target_ldflags = getenv("TARGET_LDFLAGS", ""),
     target_shldflags = getenv("TARGET_SHLDFLAGS", ""),
     jobs = getenv("JOBS", getenv("MAKE_JOBS", utils.detect_jobs())),
-    tmpdir = getenv("TMPDIR", "/tmp"),
-    build_signature = nil
+    tmpdir = getenv("TMPDIR", "/tmp")
   }
   return setmetatable(self, Test)
 end
@@ -231,7 +228,8 @@ function Test:with_target_arch_flags(flags)
 end
 
 function Test:tmp(name)
-  return self.tmpdir .. "/" .. name
+  -- Some fixtures derive the binary name from a suite-relative source.
+  return self.tmpdir .. "/" .. name:gsub("/", "-")
 end
 
 function Test:read(path)
@@ -247,7 +245,6 @@ function Test:tempname(prefix)
   local base = os.tmpname()
   os.remove(base)
   local name = base .. "-" .. prefix
-  os.remove(name)
   return name
 end
 
@@ -299,7 +296,7 @@ function Test:make(args, opts)
   opts = opts or {}
   local cmd = { "make", "-C", self:path("src") }
   if opts.jobs ~= false then
-    cmd[#cmd + 1] = "-j" .. self.jobs
+    cmd[#cmd + 1] = "-j" .. (opts.jobs or self.jobs)
   end
   if args then
     for i = 1, #args do cmd[#cmd + 1] = args[i] end
@@ -374,7 +371,6 @@ function Test:record_build_profile(opts)
   local _, signature = configure_build_profile(self, opts or {})
   assert(build_outputs_current(self), "cannot stamp stale LuaJIT outputs")
   write_file(build_signature_path(self), signature .. output_stamp(self))
-  self.build_signature = signature
 end
 
 function Test:build(opts)
@@ -382,54 +378,13 @@ function Test:build(opts)
   local args = {}
   local build_env, signature = configure_build_profile(self, opts)
   local stamp = build_signature_path(self)
-  local disk_signature = self.build_signature
-  local have_outputs = file_exists(self:path("src", "luajit")) and
-    file_exists(self:path("src", "libluajit.a"))
-  if disk_signature == nil then
-    disk_signature = read_file_or_nil(stamp)
-    if disk_signature then
-      disk_signature = disk_signature:match("^(.-)\nOUTPUTS\n")
-    end
-  end
-  if opts.clean and disk_signature == signature and have_outputs and
-     build_signature_covers_outputs(self, stamp) and
-     build_outputs_current(self) and
-     not getenv("LJ_TEST_DISABLE_BUILD_CACHE", nil) then
-    self.build_signature = signature
+  local current = verified_profile(self) == signature
+  if opts.clean and current and not getenv("LJ_TEST_DISABLE_BUILD_CACHE", nil)
+     and build_outputs_current(self) then
     return
   end
-  if opts.clean or (have_outputs and
-       (disk_signature ~= signature or
-        not build_signature_covers_outputs(self, stamp))) then
-    local clean_args = { "clean" }
-    -- Target selection happens while parsing the Makefile, even for `clean`.
-    -- Preserve the requested build profile so opt-in architectures do not hit
-    -- the default target guard before their stale artifacts are removed.
-    clean_args[#clean_args + 1] = "XCFLAGS=" .. self.build_profile_xcflags
-    if opts.target_flags ~= nil then
-      clean_args[#clean_args + 1] = "TARGET_FLAGS=" .. opts.target_flags
-    end
-    if opts.target_sys ~= nil then
-      clean_args[#clean_args + 1] = "TARGET_SYS=" .. opts.target_sys
-    elseif self.build_profile_target_sys ~= "" then
-      clean_args[#clean_args + 1] =
-        "TARGET_SYS=" .. self.build_profile_target_sys
-    end
-    clean_args[#clean_args + 1] = "CC=" .. self.build_profile_compiler
-    if build_env.CFLAGS then
-      clean_args[#clean_args + 1] = "CFLAGS=" .. build_env.CFLAGS
-    end
-    clean_args[#clean_args + 1] = "CPPFLAGS=" .. self.build_profile_cppflags
-    clean_args[#clean_args + 1] = "LDFLAGS=" .. self.build_profile_ldflags
-    for _, key in ipairs(profile_make_vars) do
-      if build_env[key] then clean_args[#clean_args + 1] = key .. "=" .. build_env[key] end
-    end
-    self:make(clean_args, {
-      quiet = opts.quiet,
-      jobs = false,
-      env = build_env
-    })
-  end
+  -- Target selection happens while parsing the Makefile, even for clean.
+  -- Pass the identical compiler and target settings to both invocations.
   args[#args + 1] = "XCFLAGS=" .. self.build_profile_xcflags
   if opts.target_flags ~= nil then
     args[#args + 1] = "TARGET_FLAGS=" .. opts.target_flags
@@ -446,6 +401,13 @@ function Test:build(opts)
   for _, key in ipairs(profile_make_vars) do
     if build_env[key] then args[#args + 1] = key .. "=" .. build_env[key] end
   end
+  -- An incomplete or unstamped build can still contain incompatible objects.
+  if opts.clean or not current then
+    self:make(utils.append_list({ "clean" }, args), {
+      quiet = opts.quiet, jobs = false, env = build_env
+    })
+  end
+  if opts.amalg then args[#args + 1] = "amalg" end
   self:make(args, {
     quiet = opts.quiet,
     jobs = opts.jobs,
@@ -453,7 +415,6 @@ function Test:build(opts)
     keep_build_signature = true
   })
   write_file(stamp, signature .. output_stamp(self))
-  self.build_signature = signature
   self.build_profile_id = signature
 end
 
@@ -467,10 +428,7 @@ function Test:profile_id()
 end
 
 local function load_build_profile(self)
-  local stamp = build_signature_path(self)
-  if not build_signature_covers_outputs(self, stamp) then return false end
-  local contents = read_file_or_nil(stamp)
-  local profile = contents and contents:match("^(.-)\nOUTPUTS\n")
+  local profile = verified_profile(self)
   if not profile or (self.build_profile_id and
                      self.build_profile_id ~= profile) then return false end
   local values = {}

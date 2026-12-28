@@ -5,13 +5,20 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 LOCK_DIR=$ROOT/src/.lj-test-run.lock
 LOCK_HELD=0
+# Different checkouts can run the same named C fixture concurrently.
+work=$(mktemp -d "${TMPDIR:-/tmp}/lj-test.XXXXXXXX")
 
-cleanup_lock() {
+cleanup() {
+  rm -rf -- "$work"
   if [ "$LOCK_HELD" = 1 ]; then
     rm -f "$LOCK_DIR/owner"
     rmdir "$LOCK_DIR" 2>/dev/null || true
   fi
 }
+
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+export TMPDIR="$work"
 
 acquire_lock() {
   if [ "${LJ_TEST_DISABLE_RUN_LOCK:-}" = 1 ] ||
@@ -41,7 +48,6 @@ acquire_lock() {
   done
 
   LOCK_HELD=1
-  trap cleanup_lock EXIT INT TERM HUP
   {
     printf 'time=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'cmd=%s\n' "$*"

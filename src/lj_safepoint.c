@@ -1,5 +1,5 @@
 /*
-** Safepoint and soft-handshake scaffold.
+** Safepoints and cooperative handshakes.
 ** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 */
 

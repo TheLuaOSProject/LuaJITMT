@@ -45,7 +45,7 @@ line_of() {
 }
 
 if grep -F 'LJ_ARM64_JIT_RECORDER_ADMISSION_FAIL_CLOSED' \
-     "$root/src/lj_trace.c" "$root/tests/t-jit-recorder-safepoint.c" \
+     "$root/src/lj_trace.c" "$root/tests/jit/t-jit-recorder-safepoint.c" \
      >/dev/null; then
   echo "recorder safepoint coverage still uses the aggregate recorder gate" >&2
   exit 1

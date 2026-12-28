@@ -4,11 +4,6 @@ local runtime = require("suite_runtime")
 local build_and_run_luajit_code = runtime.build_and_run_luajit_code
 local compile_and_run_c = build.compile_and_run_c
 
-local function run_forward_read(t, name)
-  build.build_and_run_c(t, t:tmp("lj_" .. name), name .. ".c",
-                        build.tab_helper_opts({ timeout = "25s" }))
-end
-
 local function tget_array_header_smoke()
   return [[
 local t = {}
@@ -102,7 +97,7 @@ return function(add)
     description = "x64 interpreter empty TNEW inline arena bump behavior",
     run = function(t)
       build.build_and_run_c(t, t:tmp("lj_t-x64-tnew-empty-inline"),
-                            "t-x64-tnew-empty-inline.c",
+                            "vm/t-x64-tnew-empty-inline.c",
                             build.tab_helper_opts({
                               xcflags = "-DLJ_TAB_TEST_HELPERS -DLJ_GC2_TEST_HELPERS",
                               cflags = "-DLJ_TAB_TEST_HELPERS -DLJ_GC2_TEST_HELPERS"
@@ -116,7 +111,7 @@ return function(add)
     description = "x64 TSET/TSETM stable-current FORWARD repair behavior",
     run = function(t)
       build.build_and_run_c(t, t:tmp("lj_t-x64-tset-forward"),
-			    "t-x64-tset-forward.c",
+			    "vm/t-x64-tset-forward.c",
 			    build.tab_helper_opts({ timeout = "20s" }))
       print("M5 x64 TSET/TSETM FORWARD repair behavior passed")
     end
@@ -132,45 +127,30 @@ return function(add)
     end
   })
 
-  add({
-    name = "m5_x64_tget_array_header",
-    description = "x64 TGET array bounds and FORWARD behavior",
-    run = function(t)
-      build_and_run_luajit_code(t, tget_array_header_smoke(), { joff = true })
-      run_forward_read(t, "t-x64-tget-forward")
-      print("M5 x64 TGET array bounds and FORWARD behavior passed")
-    end
-  })
+  local function forward_test(id, description, smoke, fixture)
+    add({
+      name = id,
+      description = description,
+      run = function(t)
+        build_and_run_luajit_code(t, smoke(), { joff = true })
+        build.build_and_run_c(t, t:tmp("lj_" .. fixture), fixture .. ".c",
+                              build.tab_helper_opts({ timeout = "25s" }))
+      end
+    })
+  end
 
-  add({
-    name = "m5_x64_tgets_node_order",
-    description = "x64 TGETS/TSETS FORWARD behavior",
-    run = function(t)
-      build_and_run_luajit_code(t, tgets_node_order_smoke(), { joff = true })
-      run_forward_read(t, "t-x64-tgets-forward")
-      print("M5 x64 TGETS/TSETS FORWARD behavior passed")
-    end
-  })
-
-  add({
-    name = "m5_x64_ipairs_snapshot",
-    description = "x64 ipairs_aux array/hash FORWARD behavior",
-    run = function(t)
-      build_and_run_luajit_code(t, ipairs_snapshot_smoke(), { joff = true })
-      run_forward_read(t, "t-x64-ipairs-forward")
-      print("M5 x64 ipairs_aux array/hash FORWARD behavior passed")
-    end
-  })
-
-  add({
-    name = "m5_x64_itern_snapshot",
-    description = "x64 BC_ITERN array/hash FORWARD behavior",
-    run = function(t)
-      build_and_run_luajit_code(t, itern_snapshot_smoke(), { joff = true })
-      run_forward_read(t, "t-x64-itern-forward")
-      print("M5 x64 BC_ITERN array/hash FORWARD behavior passed")
-    end
-  })
+  forward_test("m5_x64_tget_array_header",
+               "x64 TGET array bounds and FORWARD behavior",
+               tget_array_header_smoke, "vm/t-x64-tget-forward")
+  forward_test("m5_x64_tgets_node_order",
+               "x64 TGETS/TSETS FORWARD behavior",
+               tgets_node_order_smoke, "vm/t-x64-tgets-forward")
+  forward_test("m5_x64_ipairs_snapshot",
+               "x64 ipairs_aux array/hash FORWARD behavior",
+               ipairs_snapshot_smoke, "vm/t-x64-ipairs-forward")
+  forward_test("m5_x64_itern_snapshot",
+               "x64 BC_ITERN array/hash FORWARD behavior",
+               itern_snapshot_smoke, "vm/t-x64-itern-forward")
 
   add({
     name = "m5_x64_table_next_snapshot",
@@ -178,7 +158,7 @@ return function(add)
     run = function(t)
       build_and_run_luajit_code(t, table_next_snapshot_smoke())
       compile_and_run_c(t, t:tmp("lj_t-x64-vm-next-forward"),
-                        "t-x64-vm-next-forward.c")
+                        "vm/t-x64-vm-next-forward.c")
       print("M5 x64 lj_vm_next array/hash FORWARD behavior passed")
     end
   })

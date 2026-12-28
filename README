@@ -1,23 +1,72 @@
-README for LuaJIT 2.1
----------------------
+LuaJIT-MT
+=========
 
-LuaJIT is a Just-In-Time (JIT) compiler for the Lua programming language.
+LuaJIT-MT is a work-in-progress fork of LuaJIT 2.1. It runs Lua functions
+on OS threads that share one heap, including tables, closures and upvalues.
+The goal is to keep the LuaJIT language, libraries, C API and bytecode
+compatible while allowing independent workers to make progress.
 
-Project Homepage: https://luajit.org/
+Build and test
+--------------
+
+On x86-64 Linux, use GNU Make and GCC or Clang. From the repository root
+run the following commands.
+
+    make -j4
+    src/luajit -v
+    make test
+
+The default build includes the JIT and FFI. For the extended Linux checks,
+set LUAJIT_STOCK to a separate, GC64 build of upstream LuaJIT 2.1.
+
+    LUAJIT_STOCK=/path/to/stock/luajit make test-shared
+
+Use make clean before changing compiler or build flags. See doc/install.html
+for installation and target support. The tests and benchmark guides are in
+tests/README.md and bench/README.md.
+
+Sharing a table
+---------------
+
+Save this example in hello.lua and run it with src/luajit hello.lua.
+
+    local threading = require("threading")
+    local shared = {}
+    local worker = threading.spawn(function(t, n)
+      t.answer = n + 1
+      return t
+    end, shared, 41)
+    local ok, result = worker:join()
+    assert(ok, result)
+    assert(result == shared and shared.answer == 42)
+
+Workers share object identity. A read followed by a write, such as
+t.count = t.count + 1, can lose an update. Use channels, ownership or an
+explicit mutex when several operations must appear indivisible. The
+threading library and its timeout and error conventions are documented in
+doc/ext_threading.html.
+
+Compatibility and status
+------------------------
+
+The loader accepts matching-frame LuaJIT v2 dumps and this fork's v3 and
+v4 dumps. It writes v4 bytecode. Keep source or a stock dump for programs
+that also need to run on upstream LuaJIT.
+
+Cross-thread safety, progress and performance remain under development.
+Treat native libraries, FFI pointers and host allocator callbacks as the
+embedder's responsibility. The runtime cannot make arbitrary native code
+thread-safe. See src/lj_mtfields.md for ownership and publication rules.
+
+Upstream and license
+--------------------
+
+LuaJIT is a Just-In-Time (JIT) compiler for Lua. Upstream documentation
+starts at doc/luajit.html and the project homepage is https://luajit.org/.
 
 LuaJIT is Copyright (C) 2005-2026 Mike Pall.
 LuaJIT is free software, released under the MIT license.
-See full Copyright Notice in the COPYRIGHT file or in luajit.h.
+See the full Copyright Notice in COPYRIGHT or luajit.h.
 
-Documentation for LuaJIT is available in HTML format.
-Please point your favorite browser to:
-
- doc/luajit.html
-
-
-LuaJIT-MT
----------------------
-
-Adds lockless multithreading to LuaJIT.
-
-Disclaimer: AI agents (various Claude and GPT models) were used extensively in the implementation. 
+AI agents, including Claude and GPT models, were used extensively in the
+implementation of this fork.

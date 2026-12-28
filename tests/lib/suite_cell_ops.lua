@@ -108,11 +108,8 @@ assert(util.traceinfo(1), "same-trace numeric FNEW loop should trace")
 end
 
 function M.run_jit_closed_upvalue_store_behavior_checks(t)
-  -- The helper-vs-direct lowering choice is an implementation invariant and is
-  -- documented in notes/archive/pre-aarch64/x64-upvalue-store-all-tvalue.md.
-  -- This test owns only the observable contract: traced closed-upvalue stores
-  -- publish complete TValue slots and preserve Lua-visible values for primitive
-  -- and GC payloads.
+  -- Traced stores must publish a complete TValue for both primitive
+  -- and collectable values, regardless of which lowering is selected.
   luajit_code(t, [=[
 local util = require"jit.util"
 

@@ -5187,7 +5187,7 @@ static int gc_root_publish_claimed(global_State *g, GCobj *o,
       lj_obj_setgcw(o, head);
     else
       lj_obj_setgcwnull(o);
-  } while (!gcref_cas(root, &head, o));  /* M7 publish. */
+  } while (!gcref_cas(root, &head, o));
   if (LJ_UNLIKELY(!gc_root_link_commit(rootstate))) {
     /* The exact object is already visible and must never be published again.
     ** Leaving LINKING is fail-closed for arena reuse/reclaim. */

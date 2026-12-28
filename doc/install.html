@@ -37,6 +37,8 @@
 <a href="ext_ffi_semantics.html">FFI Semantics</a>
 </li></ul>
 </li><li>
+<a href="ext_threading.html">Threading</a>
+</li><li>
 <a href="ext_buffer.html">String Buffers</a>
 </li><li>
 <a href="ext_jit.html">jit.* Library</a>
@@ -55,60 +57,58 @@
 </div>
 <div id="main">
 <p>
-This lockless fork is a source build for <b>x86-64 Linux with GC64</b>.
-Other operating systems, non-x64 CPUs, 32-on-64 GC mode, MSVC/MinGW batch
-builds, and console builds are intentionally unsupported by this fork.
+LuaJIT-MT requires GC64. The default targets are x86-64 Linux, macOS and
+Windows. Linux is the primary development platform. The macOS ARM64
+interpreter and JIT are experimental.
 </p>
 
 <h2 id="req">Requirements</h2>
 <ul>
-<li>x86-64 Linux.</li>
-<li>GNU Make.</li>
-<li>GCC or Clang/LLVM with pthread, dl, and math libraries.</li>
+<li>GNU Make and GCC or Clang with the target platform's development libraries.</li>
+<li>On Linux, use an x86-64 CPU with CMPXCHG16B support.</li>
+<li>On macOS, set <tt>MACOSX_DEPLOYMENT_TARGET</tt> and select the intended
+architecture. The x64 CI build uses <tt>TARGET_FLAGS="-arch x86_64"</tt>.</li>
+<li>On Windows, use the MSYS2 UCRT64 shell, GNU Make and MinGW-w64 GCC.</li>
 </ul>
-<p>
-The platform checks in <tt>src/lj_arch.h</tt> reject unsupported targets so
-stale target builds fail at compile time instead of producing a partial runtime.
-</p>
 
 <h2>Building</h2>
 <p>
-Run a native build from the repository root:
+For a native Linux build, run the following from the repository root.
 </p>
 <pre class="code">
-make
+make -j4
+make test
 </pre>
 <p>
-For an amalgamated build:
+Run <tt>make clean</tt> before changing flags or compilers. Use
+<tt>make amalg</tt> for an amalgamated build. For a complete native
+platform example, see <tt>tools/ci/platform_build.sh</tt>.
 </p>
-<pre class="code">
-make amalg
-</pre>
 <p>
-Do not pass non-GC64 build flags. <tt>LUAJIT_DISABLE_GC64</tt> is rejected by
-the lockless runtime.
+On macOS ARM64, enable <tt>-DLUAJIT_MT_ARM64_BOOTSTRAP</tt> in
+<tt>XCFLAGS</tt> together with either <tt>-DLUAJIT_DISABLE_JIT</tt>
+for the interpreter or <tt>-DLUAJIT_MT_ARM64_JIT_EXPERIMENTAL</tt>
+for the experimental JIT. The architecture checks in <tt>src/lj_arch.h</tt>
+enforce these combinations.
 </p>
 
 <h2>Installing</h2>
 <p>
-The default prefix is <tt>/usr/local</tt>:
+The default prefix is <tt>/usr/local</tt>. Use <tt>PREFIX</tt> and
+<tt>DESTDIR</tt> to stage a package without replacing a system LuaJIT.
 </p>
 <pre class="code">
-sudo make install
-</pre>
-<p>
-Use <tt>PREFIX</tt> and <tt>DESTDIR</tt> for package builds:
-</p>
-<pre class="code">
+make clean
 make PREFIX=/usr
 make install PREFIX=/usr DESTDIR=/tmp/buildroot
 </pre>
 
 <h2 id="embed">Embedding</h2>
 <p>
-Embed this fork like a normal LuaJIT 2.1 library on x86-64 Linux. Classic
-Lua/C API modules must obey the fork's thread-safety rules when they run in a
-shared heap with multiple OS threads.
+Use the LuaJIT 2.1 headers and the library built for the same target.
+Read the <a href="ext_threading.html#native">native-code guidance</a>
+before running modules across workers. Custom allocator behavior varies
+with the platform and falls outside the fork's compatibility target.
 </p>
 <br class="flush">
 </div>

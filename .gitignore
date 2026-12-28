@@ -1,3 +1,4 @@
+# Compiler and linker output
 *.[oa]
 *.so
 *.obj
@@ -7,17 +8,36 @@
 *.dll
 *.exe
 *.manifest
+*.ilk
 *.dmp
+
+# Local tooling, tests and diagnostics
 *.swp
-*.xip
 .tags
-luajit-mt-report.zip
-src/.lj-test-build-signature
-.darling-*
-.ns-test/
-.devcontainer/osxcross/
-.devcontainer/features/darling/prefix/
-.devcontainer/features/darling/prefix.workdir/
-release-artifacts/
-.release-home/
-.release-wine/
+/.luarc.json
+/core
+/core.[0-9]*
+/vgcore.[0-9]*
+/perf*.data
+/perf*.data.old
+/*.plist
+/*.rock
+/bench/baseline_*.csv
+/src/.lj-test-build-signature
+/src/.lj-test-run.lock/
+/src/Makefile.dep.raw
+/src/Makefile.dep.tmp
+
+# Cross-compilers and release builds
+*.xip
+/luajit-mt-report.zip
+/.darling-*
+/.ns-test/
+/.devcontainer/osxcross/
+/.devcontainer/features/darling/prefix/
+/.devcontainer/features/darling/prefix.workdir/
+/dist/
+/release-artifacts/
+/.release-home/
+/.release-wine/
+/RELEASE_NOTES*.md

@@ -1,13 +1,13 @@
 # LuaJIT-MT Shared Field Classification
 
-Seeded from `plan/02_memory_model.md` §2.5 during M1. Extend this table
-whenever a shared field is introduced or migrated.
+Use the accessors in `lj_atomic.h` for shared fields. Update this table when
+introducing a shared field or changing its ownership or memory ordering.
 
 | field | class | ordering |
 |---|---|---|
 | TValue in table array/hash, upvalue cell, registry, gcroot | shared slot | rlx (store: rlx; structural publish: rel) |
 | GCtab.array / node | RCU pointer | load acq / store rel; readers pair with header snapshots |
-| GCtab.arrayhdr / nodehdr (new MRefs, 06) | side-vector header | load acq / store rel; flags CAS acq_rel |
+| GCtab.arrayhdr / nodehdr (MRefs) | side-vector header | load acq / store rel; flags CAS acq_rel |
 | GCtab.asize / hmask / acap | size/capacity mirrors | load acq / store rel; snapshot against array/node headers where needed |
 | GCtab.freetop | hash free-cursor hint | load acq / store rel on GC64; correctness revalidates nodes or scans |
 | GCtab.colo | colocated-array/advisory byte | load acq / store rel |
@@ -52,7 +52,7 @@ whenever a shared field is introduced or migrated.
 | GCtrace.exittab[i] | authenticated retarget word | ARM64 ordinary targets store rel and gates load with `LDAR`; ARM64e stores preserve an IA-function pointer signed with the owning `global_State *`, and immutable gates execute `BRAA target,x22`; PAC is stripped only for identity/lifetime range checks. Reset and side unlink publish the shared `exitstub-4` fallback before child reclamation; no ARM64 retarget mutates published MAP_JIT instructions |
 | L->thr_owner | claim word | CAS acq_rel |
 | g->str.tabh | RCU pointer | acq / rel |
-| cts->tabh / cts->top | RCU vector + ticket | see 11 §11.2 |
+| cts->tabh / cts->top | RCU vector + ticket | see `lj_ctype.h` |
 
 `GCtab.gc2_rescan_state` is not an advisory copy of `LJ_GC_NEEDSCAN`.
 `NONE` owns no aggregate credit, `INSTALLING` owns a provisional credit,

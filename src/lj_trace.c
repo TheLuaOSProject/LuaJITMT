@@ -12844,7 +12844,7 @@ void LJ_FASTCALL lj_trace_hot(jit_State *J, const BCIns *pc, lua_State *L)
 	jit_param_acq(J, JIT_P_hotloop)*HOTCOUNT_LOOP);
 #if LJ_ARM64_JIT_ROOT_RECORDER_FAIL_CLOSED
   /* Compile the complete JIT surface without permitting recorder ownership,
-  ** trace publication, or native entry during the ARM64 scaffolding phase. */
+  ** trace publication, or native entry when ARM64 recording is disabled. */
   UNUSED(L);
   ERRNO_RESTORE
   return;

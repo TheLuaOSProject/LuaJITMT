@@ -26,6 +26,6 @@ lj_ci_require_symbols lj_gc2_test_progress_metrics_reset \
   lj_tab_test_scalar_progress_metrics_reset lj_gc2_test_idle_reclaim_release
 lj_ci_run_lua 10 -e 'assert(jit.arch == "arm64" or jit.arch == "arm64e")'
 fixture=$tmpdir/t-lockless-progress-metrics-$arch
-lj_ci_compile_fixture "$fixture" "$root/tests/t-lockless-progress-metrics.c"
+lj_ci_compile_fixture "$fixture" "$root/tests/threading/t-lockless-progress-metrics.c"
 lj_ci_run_fixture 30 "$fixture"
 echo "lockless_progress_contract OK: $arch stalled-reclaimer, resize/retirement try latency/retries, and table-rescan credit measured (profile $LJ_CI_PROFILE_ID)"

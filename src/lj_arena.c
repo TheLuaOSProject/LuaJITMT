@@ -1,5 +1,5 @@
 /*
-** Arena heap bitmap scaffolding.
+** Arena allocation, bitmap tracking and reclamation.
 ** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 */
 
@@ -1874,7 +1874,7 @@ LJ_STATIC_ASSERT((LJ_AF_HOST_BACKED & (LJ_AF_HUGE_MAGIC|LJ_AF_FLAG_MASK)) == 0);
 static int arena_destruct_commit_free(GCArena *a, uint32_t cell);
 static int arena_destruct_restore_live(GCArena *a, uint32_t cell);
 
-/* Apply the 04_allocator.md sweep identities over the arena bitmaps. */
+/* Apply the sweep masks to the arena bitmaps. */
 void lj_arena_sweep_words(GCArena *a, int preserve_marks)
 {
   uint32_t w;

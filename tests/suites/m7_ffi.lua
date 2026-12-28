@@ -28,12 +28,7 @@ local function build_shared_cpp_library(t, out, cppfile, opts)
   return build_shared_library(t, out, cppfile, cppopts)
 end
 
-local function read_all(path)
-  local f = assert(io.open(path, "rb"))
-  local s = assert(f:read("*a"))
-  f:close()
-  return s
-end
+local read_all = utils.read_file
 
 local function plain_count(s, needle)
   local n, pos = 0, 1
@@ -117,7 +112,7 @@ local m7_cases = {
 local function build_clib_ldscript_fixture(t)
   local script = t:tmp("lj_t-ffi-clib-ldscript.so")
   local so = build_shared_library(t, t:tmp("lj_t-ffi-clib-ldscript-real.so"),
-                                  "t-ffi-clib-ldscript-lib.c")
+                                  "ffi/t-ffi-clib-ldscript-lib.c")
   return write_ld_script(script, so)
 end
 
@@ -126,15 +121,11 @@ local function native_darwin_arm64(t)
          t.target_arch == "arm64"
 end
 
-local arm64_bootstrap_flags = table.concat({
-  "-DLUAJIT_MT_ARM64_BOOTSTRAP",
-  "-DLUAJIT_DISABLE_JIT",
-  "-DLUA_USE_ASSERT"
-}, " ")
+local arm64_bootstrap_flags = build.arm64_bootstrap_flags
 
 local function run_errno_fixture(t, flags, sign)
   local out = t:tmp("lj_t-ffi-errno-preservation")
-  t:cc(out, { t:path("tests", "t-ffi-errno-preservation.c") }, {
+  t:cc(out, { t:path("tests", "ffi/t-ffi-errno-preservation.c") }, {
     cflags = flags,
     link_luajit = true,
     libs = utils.luajit_fixture_libs()
@@ -143,21 +134,7 @@ local function run_errno_fixture(t, flags, sign)
   t:run({ out }, { timeout = "30s" })
 end
 
-local function with_arm64_bootstrap_restore(t, fn)
-  local ok, err = xpcall(fn, debug.traceback)
-  local restore_ok, restore_err = xpcall(function()
-    t:build({ clean = true, quiet = true,
-              xcflags = arm64_bootstrap_flags })
-  end, debug.traceback)
-  if not ok then
-    if not restore_ok then
-      err = err .. "\n\n(ARM64 bootstrap restore also failed)\n" ..
-            restore_err
-    end
-    error(err, 0)
-  end
-  if not restore_ok then error(restore_err, 0) end
-end
+local with_arm64_bootstrap_restore = build.with_arm64_bootstrap_restore
 
 return function(add)
   add({
@@ -184,64 +161,33 @@ return function(add)
       }, " ")
       local callxs_flush_so = build_shared_library(t,
         t:tmp("lj_t-ffi-callxs-arm64-remote-flush.so"),
-        "t-ffi-callxs-remote-flush-lib.c")
-      local callxs_lifecycle_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-lifecycle.so"),
-        "t-arm64-jit-callxs-lifecycle-lib.c")
-      local callxs_double_lifecycle_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-double-lifecycle.so"),
-        "t-arm64-jit-callxs-double-lifecycle-lib.c")
-      local callxs_pointer_lifecycle_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-pointer-lifecycle.so"),
-        "t-arm64-jit-callxs-pointer-lifecycle-lib.c")
-      local callxs_abi_classes_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-ffi-abi-classes.dylib"),
-        "t-arm64-jit-ffi-abi-classes-lib.c")
-      local callxs_varargs_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-ffi-varargs.dylib"),
-        "t-arm64-jit-ffi-varargs-lib.c")
-      local callxs_i64_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-i64.dylib"),
-        "t-arm64-jit-callxs-i64-lib.c")
-      local callxs_i64_args_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-i64-args.dylib"),
-        "t-arm64-jit-callxs-i64-args-lib.c")
-      local callxs_u32_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-u32.dylib"),
-        "t-arm64-jit-callxs-u32-lib.c")
-      local callxs_table_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-table.dylib"),
-        "t-arm64-jit-callxs-table-lib.c")
-      local table_i64_args_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-table-i64-args.dylib"),
-        "t-arm64-jit-table-i64-args-lib.c")
-      local table_chains_callback_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-table-chains-callback.dylib"),
-        "t-arm64-jit-table-chains-callback-lib.c")
-      local table_scalar_args_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-table-scalar-args.dylib"),
-        "t-arm64-jit-table-scalar-args-lib.c")
-      local callxs_held_results_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-held-results.dylib"),
-        "t-arm64-jit-callxs-held-results-lib.c")
-      local numeric_args_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-ffi-numeric-args.dylib"),
-        "t-arm64-jit-ffi-numeric-args-lib.c")
-      local callm_numeric_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callm-numeric.dylib"),
-        "t-arm64-jit-callm-numeric-lib.c")
-      local int_args_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-ffi-int-args.dylib"),
-        "t-arm64-jit-ffi-int-args-lib.c")
-      local cdata32_args_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-ffi-cdata32-args.dylib"),
-        "t-arm64-jit-ffi-cdata32-args-lib.c")
-      local callxs_funcptr_so = build_shared_library(t,
-        t:tmp("lj_t-arm64-jit-callxs-funcptr.dylib"),
-        "t-arm64-jit-callxs-funcptr-lib.c")
+        "ffi/t-ffi-callxs-remote-flush-lib.c")
+      local function shared_library(name, extension)
+        local stem = "t-arm64-jit-" .. name
+        return build_shared_library(t, t:tmp("lj_" .. stem .. extension),
+                                    "arm64/" .. stem .. "-lib.c")
+      end
+      local callxs_lifecycle_so = shared_library("callxs-lifecycle", ".so")
+      local callxs_double_lifecycle_so = shared_library("callxs-double-lifecycle", ".so")
+      local callxs_pointer_lifecycle_so = shared_library("callxs-pointer-lifecycle", ".so")
+      local callxs_abi_classes_so = shared_library("ffi-abi-classes", ".dylib")
+      local callxs_varargs_so = shared_library("ffi-varargs", ".dylib")
+      local callxs_i64_so = shared_library("callxs-i64", ".dylib")
+      local callxs_i64_args_so = shared_library("callxs-i64-args", ".dylib")
+      local callxs_u32_so = shared_library("callxs-u32", ".dylib")
+      local callxs_table_so = shared_library("callxs-table", ".dylib")
+      local table_i64_args_so = shared_library("table-i64-args", ".dylib")
+      local table_chains_callback_so = shared_library("table-chains-callback", ".dylib")
+      local table_scalar_args_so = shared_library("table-scalar-args", ".dylib")
+      local callxs_held_results_so = shared_library("callxs-held-results", ".dylib")
+      local numeric_args_so = shared_library("ffi-numeric-args", ".dylib")
+      local callm_numeric_so = shared_library("callm-numeric", ".dylib")
+      local int_args_so = shared_library("ffi-int-args", ".dylib")
+      local cdata32_args_so = shared_library("ffi-cdata32-args", ".dylib")
+      local callxs_funcptr_so = shared_library("callxs-funcptr", ".dylib")
       local callxs_cpp_so = build_shared_cpp_library(t,
         t:tmp("lj_t-arm64-jit-cpp-callxs-unwind.dylib"),
-        "t-arm64-jit-cpp-callxs-unwind-lib.cpp", {
+        "arm64/t-arm64-jit-cpp-callxs-unwind-lib.cpp", {
           cflags = t:with_target_arch_flags(
             "-std=gnu++11 -O2 -Wall -Wextra -Werror -fexceptions " ..
             "-funwind-tables")
@@ -249,21 +195,21 @@ return function(add)
       with_arm64_bootstrap_restore(t, function()
         clean_build(t, { quiet = true, xcflags = flags })
         build_and_run_c(t, t:tmp("lj_t-arm64-jit-callxs-admission"),
-                        "t-arm64-jit-callxs-admission.c", {
+                        "arm64/t-arm64-jit-callxs-admission.c", {
           build = false,
           cflags = flags,
           timeout = "30s"
         })
         build_and_run_c(t,
                         t:tmp("lj_t-arm64-jit-callxs-pointer-admission"),
-                        "t-arm64-jit-callxs-pointer-admission.c", {
+                        "arm64/t-arm64-jit-callxs-pointer-admission.c", {
           build = false,
           cflags = flags,
           timeout = "30s"
         })
         build_and_run_c(t,
                         t:tmp("lj_t-arm64-jit-ffi-abi-classes"),
-                        "t-arm64-jit-ffi-abi-classes.c", {
+                        "arm64/t-arm64-jit-ffi-abi-classes.c", {
           build = false,
           cflags = flags,
           env = {
@@ -273,7 +219,7 @@ return function(add)
         })
         build_and_run_c(t,
                         t:tmp("lj_t-arm64-jit-ffi-varargs"),
-                        "t-arm64-jit-ffi-varargs.c", {
+                        "arm64/t-arm64-jit-ffi-varargs.c", {
           build = false,
           cflags = flags,
           env = {
@@ -281,124 +227,51 @@ return function(add)
           },
           timeout = "60s"
         })
-        for _, name in ipairs({ "callxs-i64", "callxs-i64-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_CALLXS_I64_SO = callxs_i64_so },
-            timeout = "60s"
-          })
+        local function run_group(names, env)
+          for _, name in ipairs(names) do
+            local stem = "t-arm64-jit-" .. name
+            build_and_run_c(t, t:tmp("lj_" .. stem), "arm64/" .. stem .. ".c", {
+              build = false,
+              cflags = flags,
+              env = env,
+              timeout = "60s"
+            })
+          end
         end
-        for _, name in ipairs({ "callxs-i64-args", "callxs-i64-args-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_CALLXS_I64_ARGS_SO = callxs_i64_args_so },
-            timeout = "60s"
+        run_group({ "callxs-i64", "callxs-i64-admission" },
+                  { LJ_M7_FFI_CALLXS_I64_SO = callxs_i64_so })
+        run_group({ "callxs-i64-args", "callxs-i64-args-admission" },
+                  { LJ_M7_FFI_CALLXS_I64_ARGS_SO = callxs_i64_args_so })
+        run_group({ "callxs-u32",
+                    "callxs-u32-admission", "callxs-u32-callm-admission" },
+                  { LJ_M7_FFI_CALLXS_U32_SO = callxs_u32_so })
+        run_group({ "callxs-table",
+                    "callxs-table-admission", "callxs-table-lifecycle" },
+                  { LJ_M7_FFI_CALLXS_TABLE_SO = callxs_table_so })
+        run_group({ "table-i64-args",
+                    "table-i64-args-admission", "table-i64-args-lifecycle" },
+                  { LJ_M7_FFI_TABLE_I64_ARGS_SO = table_i64_args_so })
+        run_group({ "table-chains",
+                    "table-chains-admission", "table-chains-lifecycle", "table-chains-callback" },
+                  {
+            LJ_M7_FFI_CALLXS_TABLE_SO = callxs_table_so,
+            LJ_M7_FFI_TABLE_I64_ARGS_SO = table_i64_args_so,
+            LJ_M7_FFI_TABLE_CHAINS_CALLBACK_SO = table_chains_callback_so
           })
-        end
-        for _, name in ipairs({ "callxs-u32", "callxs-u32-admission",
-                                "callxs-u32-callm-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_CALLXS_U32_SO = callxs_u32_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "callxs-table", "callxs-table-admission",
-                                "callxs-table-lifecycle" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_CALLXS_TABLE_SO = callxs_table_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "table-i64-args", "table-i64-args-admission",
-                                "table-i64-args-lifecycle" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_TABLE_I64_ARGS_SO = table_i64_args_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "table-chains", "table-chains-admission",
-                                "table-chains-lifecycle", "table-chains-callback" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = {
-              LJ_M7_FFI_CALLXS_TABLE_SO = callxs_table_so,
-              LJ_M7_FFI_TABLE_I64_ARGS_SO = table_i64_args_so,
-              LJ_M7_FFI_TABLE_CHAINS_CALLBACK_SO = table_chains_callback_so
-            },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "table-scalar-args", "table-scalar-args-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_TABLE_SCALAR_ARGS_SO = table_scalar_args_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "callxs-held-results", "callxs-held-results-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_CALLXS_HELD_RESULTS_SO = callxs_held_results_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "ffi-numeric-args", "ffi-numeric-args-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_NUMERIC_ARGS_SO = numeric_args_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "callm-numeric", "callm-numeric-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_CALLM_NUMERIC_SO = callm_numeric_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "ffi-int-args", "ffi-int-args-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_INT_ARGS_SO = int_args_so },
-            timeout = "60s"
-          })
-        end
-        for _, name in ipairs({ "ffi-cdata32-args", "ffi-cdata32-args-admission" }) do
-          build_and_run_c(t, t:tmp("lj_t-arm64-jit-" .. name),
-                          "t-arm64-jit-" .. name .. ".c", {
-            build = false,
-            cflags = flags,
-            env = { LJ_M7_FFI_CDATA32_ARGS_SO = cdata32_args_so },
-            timeout = "60s"
-          })
-        end
+        run_group({ "table-scalar-args", "table-scalar-args-admission" },
+                  { LJ_M7_FFI_TABLE_SCALAR_ARGS_SO = table_scalar_args_so })
+        run_group({ "callxs-held-results", "callxs-held-results-admission" },
+                  { LJ_M7_FFI_CALLXS_HELD_RESULTS_SO = callxs_held_results_so })
+        run_group({ "ffi-numeric-args", "ffi-numeric-args-admission" },
+                  { LJ_M7_FFI_NUMERIC_ARGS_SO = numeric_args_so })
+        run_group({ "callm-numeric", "callm-numeric-admission" },
+                  { LJ_M7_FFI_CALLM_NUMERIC_SO = callm_numeric_so })
+        run_group({ "ffi-int-args", "ffi-int-args-admission" },
+                  { LJ_M7_FFI_INT_ARGS_SO = int_args_so })
+        run_group({ "ffi-cdata32-args", "ffi-cdata32-args-admission" },
+                  { LJ_M7_FFI_CDATA32_ARGS_SO = cdata32_args_so })
         build_and_run_c(t, t:tmp("lj_t-arm64-jit-callxs-funcptr"),
-                        "t-arm64-jit-callxs-funcptr.c", {
+                        "arm64/t-arm64-jit-callxs-funcptr.c", {
           build = false,
           cflags = flags,
           env = { LJ_M7_FFI_CALLXS_FUNCPTR_SO = callxs_funcptr_so },
@@ -406,7 +279,7 @@ return function(add)
         })
         build_and_run_cpp(t,
                           t:tmp("lj_t-arm64-jit-cpp-callxs-unwind"),
-                          "t-arm64-jit-cpp-callxs-unwind.cpp", {
+                          "arm64/t-arm64-jit-cpp-callxs-unwind.cpp", {
           build = false,
           default_cflags = false,
           cflags = t:with_target_arch_flags(flags ..
@@ -417,7 +290,7 @@ return function(add)
         })
         build_and_run_cpp(t,
                           t:tmp("lj_t-arm64-jit-cpp-callxs-stack-unwind"),
-                          "t-arm64-jit-cpp-callxs-unwind.cpp", {
+                          "arm64/t-arm64-jit-cpp-callxs-unwind.cpp", {
           build = false,
           default_cflags = false,
           cflags = t:with_target_arch_flags(flags ..
@@ -429,11 +302,11 @@ return function(add)
           },
           timeout = "30s"
         })
-        run_luajit_script(t, "t-ffi-callxs-production.lua", nil, {
+        run_luajit_script(t, "ffi/t-ffi-callxs-production.lua", nil, {
           env = { LJ_M7_FFI_CALLXS_ARM64_SCALAR = "1" },
           timeout = "30s"
         })
-        run_luajit_script(t, "t-ffi-callxs-remote-flush.lua", nil, {
+        run_luajit_script(t, "ffi/t-ffi-callxs-remote-flush.lua", nil, {
           env = {
             LJ_M7_FFI_CALLXS_ARM64_SCALAR = "1",
             LJ_M7_FFI_CALLXS_FLUSH_SO = callxs_flush_so
@@ -441,7 +314,7 @@ return function(add)
           timeout = "30s"
         })
         build_and_run_c(t, t:tmp("lj_t-arm64-jit-callxs-lifecycle"),
-                        "t-arm64-jit-callxs-lifecycle.c", {
+                        "arm64/t-arm64-jit-callxs-lifecycle.c", {
           build = false,
           cflags = flags,
           env = {
@@ -451,7 +324,7 @@ return function(add)
         })
         build_and_run_c(t,
                         t:tmp("lj_t-arm64-jit-callxs-double-lifecycle"),
-                        "t-arm64-jit-callxs-double-lifecycle.c", {
+                        "arm64/t-arm64-jit-callxs-double-lifecycle.c", {
           build = false,
           cflags = flags,
           env = {
@@ -462,7 +335,7 @@ return function(add)
         })
         build_and_run_c(t,
                         t:tmp("lj_t-arm64-jit-callxs-pointer-lifecycle"),
-                        "t-arm64-jit-callxs-pointer-lifecycle.c", {
+                        "arm64/t-arm64-jit-callxs-pointer-lifecycle.c", {
           build = false,
           cflags = flags,
           env = {
@@ -483,7 +356,7 @@ return function(add)
     run = function(t)
       build.build_default(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-callxs-callback-stack"),
-                      "t-ffi-callxs-callback-stack.c", {
+                      "ffi/t-ffi-callxs-callback-stack.c", {
         build = false,
         timeout = "30s"
       })
@@ -501,29 +374,29 @@ return function(add)
       }, " ")
       local callxs_so = build_shared_library(t,
         t:tmp("lj_t-ffi-callxs-authentic.so"),
-        "t-ffi-callxs-authentic-lib.c")
+        "ffi/t-ffi-callxs-authentic-lib.c")
       local callxs_flush_so = build_shared_library(t,
         t:tmp("lj_t-ffi-callxs-remote-flush.so"),
-        "t-ffi-callxs-remote-flush-lib.c")
+        "ffi/t-ffi-callxs-remote-flush-lib.c")
       build.with_default_build_restore(t, function()
         clean_build(t, { quiet = true, xcflags = flags })
-        run_luajit_script(t, "t-ffi-callxs-authentic.lua", nil, {
+        run_luajit_script(t, "ffi/t-ffi-callxs-authentic.lua", nil, {
           env = { LJ_M7_FFI_CALLXS_SO = callxs_so },
           timeout = "30s"
         })
-        run_luajit_script(t, "t-ffi-callxs-remote-flush.lua", nil, {
+        run_luajit_script(t, "ffi/t-ffi-callxs-remote-flush.lua", nil, {
           env = { LJ_M7_FFI_CALLXS_FLUSH_SO = callxs_flush_so },
           timeout = "30s"
         })
         build_and_run_c(t, t:tmp("lj_t-ffi-callxs-postcall"),
-                        "t-ffi-callxs-postcall.c", {
+                        "ffi/t-ffi-callxs-postcall.c", {
           build = false,
           cflags = flags,
           env = { LJ_M7_FFI_CALLXS_SO = callxs_so },
           timeout = "30s"
         })
         build_and_run_c(t, t:tmp("lj_t-ffi-callxs-callback"),
-                        "t-ffi-callxs-callback.c", {
+                        "ffi/t-ffi-callxs-callback.c", {
           build = false,
           cflags = flags,
           timeout = "30s"
@@ -540,12 +413,12 @@ return function(add)
       clean_build(t)
       local aggregate_so = build_shared_library(t,
         t:tmp("lj_t-ffi-callxs-sysv-small-aggregate.so"),
-        "t-ffi-callxs-sysv-small-aggregate-lib.c")
-      run_luajit_script(t, "t-ffi-callxs-sysv-small-aggregate.lua", nil, {
+        "ffi/t-ffi-callxs-sysv-small-aggregate-lib.c")
+      run_luajit_script(t, "ffi/t-ffi-callxs-sysv-small-aggregate.lua", nil, {
         env = { LJ_M7_FFI_CALLXS_SYSV_AGG_SO = aggregate_so },
         timeout = "30s"
       })
-      run_luajit_script(t, "t-ffi-callxs-sysv-register-pairs.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-callxs-sysv-register-pairs.lua", nil, {
         env = { LJ_M7_FFI_CALLXS_SYSV_AGG_SO = aggregate_so },
         timeout = "30s"
       })
@@ -562,47 +435,47 @@ return function(add)
       clean_build(t)
       jit_so = build_shared_library(t,
         t:tmp("lj_t-ffi-ccall-jit-lib.so"),
-        "t-ffi-ccall-jit-lib.c")
+        "ffi/t-ffi-ccall-jit-lib.c")
       struct_so = build_shared_library(t,
         t:tmp("lj_t-ffi-ccall-struct-overflow.so"),
-        "t-ffi-ccall-struct-overflow-lib.c")
+        "ffi/t-ffi-ccall-struct-overflow-lib.c")
       root_so = build_shared_library(t,
         t:tmp("lj_t-ffi-ccall-temp-roots.so"),
-        "t-ffi-ccall-temp-roots-lib.c")
+        "ffi/t-ffi-ccall-temp-roots-lib.c")
       build_and_run_c(t, t:tmp("lj_t-ffi-cbblack-race"),
-                      "t-ffi-cbblack-race.c")
+                      "ffi/t-ffi-cbblack-race.c")
       build_and_run_c(t, t:tmp("lj_t-ffi-ccall-native-helpers"),
-                      "t-ffi-ccall-native-helpers.c")
+                      "ffi/t-ffi-ccall-native-helpers.c")
       build_and_run_c(t, t:tmp("lj_t-ffi-ccall-error-state"),
-                      "t-ffi-ccall-error-state.c", {
+                      "ffi/t-ffi-ccall-error-state.c", {
                         env = { LJ_FFI_ERRSTATE_ALLOC_STRESS = "1" },
                         timeout = "30s"
                       })
       -- The focused production fixture mechanically requires XSAVE/CALLXS.
       -- The larger ABI catalogue below proves the same generic recorder across
       -- the complete admitted scalar and boxed result matrix.
-      run_luajit_script(t, "t-ffi-callxs-production.lua")
-      run_luajit_script(t, "t-x64-jit-boxed-arithmetic.lua")
-      run_luajit_script(t, "t-ffi-ccall-temp-roots.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-callxs-production.lua")
+      run_luajit_script(t, "jit/t-x64-jit-boxed-arithmetic.lua")
+      run_luajit_script(t, "ffi/t-ffi-ccall-temp-roots.lua", nil, {
         env = { LJ_M7_FFI_CCALL_ROOT_SO = root_so },
         timeout = "60s"
       })
       build_and_run_c(t, t:tmp("lj_t-ffi-ccall-struct-overflow"),
-                      "t-ffi-ccall-struct-overflow.c", {
+                      "ffi/t-ffi-ccall-struct-overflow.c", {
         env = { LJ_M7_FFI_CCALL_STRUCT_SO = struct_so },
         timeout = "20s"
       })
       build_and_run_c(t, t:tmp("lj_t-ffi-lib-native-stopreq"),
-                      "t-ffi-lib-native-stopreq.c", { timeout = "20s" })
+                      "ffi/t-ffi-lib-native-stopreq.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-ccall-stopreq"),
-                      "t-ffi-ccall-stopreq.c", {
+                      "ffi/t-ffi-ccall-stopreq.c", {
         env = { LJ_M7_FFI_CCALL_JIT_SO = jit_so },
         timeout = "20s"
       })
       -- Keep every legacy ABI/result assertion live. No production wrapper or
       -- signature dispatcher backs these calls; all admitted scalar and boxed
       -- rows must execute the one generic CALLXS lifecycle.
-      run_luajit_script(t, "t-ffi-ccall-native.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-ccall-native.lua", nil, {
         env = {
           LJ_M7_FFI_CCALL_JIT_SO = jit_so,
           LJ_M7_FFI_CCALL_MIXED_RESULTS = "1"
@@ -632,7 +505,7 @@ print("bulk fill ok")
       build.with_default_build_restore(t, function()
         clean_build(t, { quiet = true, xcflags = flags })
         build_and_run_c(t, t:tmp("lj_t-ffi-native-frames"),
-                        "t-ffi-native-frames.c", {
+                        "ffi/t-ffi-native-frames.c", {
           build = false,
           cflags = flags,
           timeout = "20s"
@@ -649,15 +522,15 @@ print("bulk fill ok")
       local pthread = getenv("PTHREAD", "-pthread")
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-callback-mcode-native"),
-                      "t-ffi-callback-mcode-native.c", {
+                      "ffi/t-ffi-callback-mcode-native.c", {
         libs = { "-lm", "-ldl", pthread,
                  "-Wl,--wrap=mmap", "-Wl,--wrap=mmap64",
                  "-Wl,--wrap=mprotect" },
         timeout = "20s"
       })
       build_and_run_c(t, t:tmp("lj_t-ffi-callback-snapshot"),
-                      "t-ffi-callback-snapshot.c", { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-callback-install.lua", {
+                      "ffi/t-ffi-callback-snapshot.c", { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-callback-install.lua", {
         getenv("LJ_M7_FFI_CBACK_THREADS", "6"),
         getenv("LJ_M7_FFI_CBACK_ITERS", "64")
       }, { joff = true })
@@ -672,19 +545,19 @@ print("bulk fill ok")
       clean_build(t)
       run_c_fixture_specs(t, {
         { output = "lj_t-ffi-callback-nested-native",
-          cfile = "t-ffi-callback-nested-native.c" },
+          cfile = "ffi/t-ffi-callback-nested-native.c" },
         { output = "lj_t-ffi-callback-owner-lifetime",
-          cfile = "t-ffi-callback-owner-lifetime.c" },
+          cfile = "ffi/t-ffi-callback-owner-lifetime.c" },
         { output = "lj_t-ffi-callback-stopreq",
-          cfile = "t-ffi-callback-stopreq.c" },
+          cfile = "ffi/t-ffi-callback-stopreq.c" },
         { output = "lj_t-ffi-callback-attached-carrier",
-          cfile = "t-ffi-callback-attached-carrier.c" },
+          cfile = "ffi/t-ffi-callback-attached-carrier.c" },
         { output = "lj_t-ffi-callback-auto-attach",
-          cfile = "t-ffi-callback-auto-attach.c",
+          cfile = "ffi/t-ffi-callback-auto-attach.c",
           opts = { timeout = "20s" } }
       })
       build_and_run_cpp(t, t:tmp("lj_t-ffi-callback-auto-unwind"),
-                        "t-ffi-callback-auto-unwind.cpp", {
+                        "ffi/t-ffi-callback-auto-unwind.cpp", {
         build = false,
         default_cflags = false,
         cflags = t:with_target_arch_flags(table.concat({
@@ -693,7 +566,7 @@ print("bulk fill ok")
         }, " ")),
         timeout = "20s"
       })
-      run_luajit_script(t, "t-ffi-callback-runtime.lua", {
+      run_luajit_script(t, "ffi/t-ffi-callback-runtime.lua", {
         getenv("LJ_M7_FFI_CBACK_RT_THREADS", "6"),
         getenv("LJ_M7_FFI_CBACK_RT_ITERS", "220")
       }, { joff = true })
@@ -719,14 +592,14 @@ print("bulk fill ok")
       with_arm64_bootstrap_restore(t, function()
         clean_build(t, { quiet = true, xcflags = flags })
         run_c_fixture_specs(t, {
-          { cfile = "t-ffi-callback-nested-native.c", timeout = "30s" },
-          { cfile = "t-ffi-callback-owner-lifetime.c", timeout = "30s" },
-          { cfile = "t-ffi-callback-stopreq.c", timeout = "30s" },
-          { cfile = "t-ffi-callback-attached-carrier.c", timeout = "30s" },
-          { cfile = "t-ffi-callback-auto-attach.c", timeout = "30s" }
+          { cfile = "ffi/t-ffi-callback-nested-native.c", timeout = "30s" },
+          { cfile = "ffi/t-ffi-callback-owner-lifetime.c", timeout = "30s" },
+          { cfile = "ffi/t-ffi-callback-stopreq.c", timeout = "30s" },
+          { cfile = "ffi/t-ffi-callback-attached-carrier.c", timeout = "30s" },
+          { cfile = "ffi/t-ffi-callback-auto-attach.c", timeout = "30s" }
         }, { cflags = flags })
         build_and_run_cpp(t, t:tmp("lj_t-ffi-callback-auto-unwind-arm64"),
-                          "t-ffi-callback-auto-unwind.cpp", {
+                          "ffi/t-ffi-callback-auto-unwind.cpp", {
           build = false,
           default_cflags = false,
           cflags = t:with_target_arch_flags(table.concat({
@@ -783,12 +656,12 @@ print("bulk fill ok")
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-carith-check64-snapshot"),
-                      "t-ffi-carith-check64-snapshot.c",
+                      "ffi/t-ffi-carith-check64-snapshot.c",
                       { build = false, timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-carith-arg-snapshot"),
-                      "t-ffi-carith-arg-snapshot.c",
+                      "ffi/t-ffi-carith-arg-snapshot.c",
                       { build = false, timeout = "20s" })
-      run_luajit_script(t, "t-ffi-carith-l.lua", nil, { joff = true })
+      run_luajit_script(t, "ffi/t-ffi-carith-l.lua", nil, { joff = true })
       print("M7 FFI arithmetic/raw conversion behavior passed")
     end
   })
@@ -799,12 +672,12 @@ print("bulk fill ok")
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-cdata-pre-ctstate"),
-                      "t-ffi-cdata-pre-ctstate.c",
+                      "ffi/t-ffi-cdata-pre-ctstate.c",
                       { build = false, timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-gc2-overaligned-cdata-progress"),
-                      "t-gc2-overaligned-cdata-progress.c",
+                      "gc/t-gc2-overaligned-cdata-progress.c",
                       { build = false, timeout = "20s" })
-      run_luajit_script(t, "t-ffi-cdata-alloc.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdata-alloc.lua", {
         getenv("LJ_M7_FFI_CDATA_THREADS", "6"),
         getenv("LJ_M7_FFI_CDATA_ITERS", "400")
       }, { joff = true })
@@ -817,7 +690,7 @@ print("bulk fill ok")
     description = "FFI cdata read behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-cdata-get-l.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdata-get-l.lua", {
         getenv("LJ_M7_FFI_GET_THREADS", "6"),
         getenv("LJ_M7_FFI_GET_ITERS", "400")
       }, { joff = true })
@@ -830,7 +703,7 @@ print("bulk fill ok")
     description = "FFI write behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-cdata-set-l.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdata-set-l.lua", {
         getenv("LJ_M7_FFI_SET_THREADS", "6"),
         getenv("LJ_M7_FFI_SET_ITERS", "320")
       }, { joff = true, timeout = "20s" })
@@ -847,9 +720,9 @@ print("bulk fill ok")
         getenv("LJ_M7_FFI_SHARED_THREADS", "6"),
         getenv("LJ_M7_FFI_SHARED_ITERS", "24000")
       }
-      run_luajit_script(t, "t-ffi-cdata-shared-hammer.lua", args,
+      run_luajit_script(t, "ffi/t-ffi-cdata-shared-hammer.lua", args,
 			{ joff = true, timeout = "30s" })
-      run_luajit_script(t, "t-ffi-cdata-shared-hammer.lua", args,
+      run_luajit_script(t, "ffi/t-ffi-cdata-shared-hammer.lua", args,
 			{ timeout = "30s" })
       print("M7 shared FFI cdata field hammer behavior passed")
     end
@@ -860,7 +733,7 @@ print("bulk fill ok")
     description = "duplicate ffi.cdef/string-ctype stack-growth race behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-cdef-dup-stack.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdef-dup-stack.lua", {
         getenv("LJ_M7_FFI_DUP_STACK_ROUNDS", "30"),
         getenv("LJ_M7_FFI_DUP_STACK_ITERS", "200")
       }, { joff = true, timeout = "30s" })
@@ -874,8 +747,8 @@ print("bulk fill ok")
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-cdef-token-stopreq"),
-                      "t-ffi-cdef-token-stopreq.c", { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-cdef-token.lua", {
+                      "ffi/t-ffi-cdef-token-stopreq.c", { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-cdef-token.lua", {
         getenv("LJ_M7_FFI_CDEF_THREADS", "6"),
         getenv("LJ_M7_FFI_CDEF_ITERS", "120")
       }, { joff = true })
@@ -892,36 +765,36 @@ print("bulk fill ok")
         clean_build(t, { quiet = true, xcflags = helper_flag })
         local extern_so = build_shared_library(t,
           t:tmp("lj_t-ffi-clib-extern-snapshot.so"),
-          "t-ffi-clib-extern-snapshot-lib.c")
+          "ffi/t-ffi-clib-extern-snapshot-lib.c")
         build_and_run_c(t, t:tmp("lj_t-ffi-clib-extern-snapshot"),
-                        "t-ffi-clib-extern-snapshot.c", {
+                        "ffi/t-ffi-clib-extern-snapshot.c", {
           build = false,
           env = { LJ_M7_FFI_CLIB_EXTERN_SO = extern_so },
           timeout = "20s"
         })
         build_and_run_c(t, t:tmp("lj_t-ffi-clib-cache-retire"),
-                        "t-ffi-clib-cache-retire.c", {
+                        "ffi/t-ffi-clib-cache-retire.c", {
           build = false,
           timeout = "20s"
         })
         build_and_run_c(t, t:tmp("lj_t-ffi-clib-deferred-close"),
-                        "t-ffi-clib-deferred-close.c", {
+                        "ffi/t-ffi-clib-deferred-close.c", {
           build = false,
           cflags = helper_flag,
           env = { LJ_M7_FFI_CLIB_CLOSE_SO = extern_so },
           timeout = "20s"
         })
-        run_luajit_script(t, "t-ffi-clib-errors.lua")
-        run_luajit_script(t, "t-ffi-clib-close-race.lua", nil, {
+        run_luajit_script(t, "ffi/t-ffi-clib-errors.lua")
+        run_luajit_script(t, "ffi/t-ffi-clib-close-race.lua", nil, {
           env = { LJ_M7_FFI_CLIB_CLOSE_SO = extern_so },
           joff = true,
           timeout = "20s"
         })
-        run_luajit_script(t, "t-ffi-clib-cache.lua", {
+        run_luajit_script(t, "ffi/t-ffi-clib-cache.lua", {
           getenv("LJ_M7_FFI_CLIB_THREADS", "6"),
           getenv("LJ_M7_FFI_CLIB_ITERS", "300")
         }, { joff = true })
-        run_luajit_script(t, "t-ffi-clib-cache.lua", {
+        run_luajit_script(t, "ffi/t-ffi-clib-cache.lua", {
           getenv("LJ_M7_FFI_CLIB_JIT_THREADS", "2"),
           getenv("LJ_M7_FFI_CLIB_JIT_ITERS", "180")
         })
@@ -943,7 +816,7 @@ print("bulk fill ok")
       for _, value in ipairs({ 11, 29 }) do
         libraries[#libraries + 1] = build_shared_library(t,
           t:tmp("lj_t-ffi-clib-receiver-" .. value .. ".so"),
-          "t-ffi-clib-receiver-lib.c", {
+          "ffi/t-ffi-clib-receiver-lib.c", {
             cflags = "-O2 -Wall -Wextra -Werror -DNAMESPACE_VALUE=" .. value
           })
       end
@@ -953,10 +826,10 @@ print("bulk fill ok")
         "newindex-side-other", "newindex-side-type"
       }) do
         local args = { mode, libraries[1], libraries[2] }
-        run_luajit_script(t, "t-ffi-clib-receiver.lua", args, {
+        run_luajit_script(t, "ffi/t-ffi-clib-receiver.lua", args, {
           joff = true, timeout = "20s"
         })
-        run_luajit_script(t, "t-ffi-clib-receiver.lua", args, {
+        run_luajit_script(t, "ffi/t-ffi-clib-receiver.lua", args, {
           jon = true, timeout = "20s"
         })
       end
@@ -975,15 +848,15 @@ print("bulk fill ok")
       build.build_default(t)
       local library = build_shared_library(t,
         t:tmp("lj_t-ffi-clib-cache-authority.so"),
-        "t-ffi-clib-cache-authority-lib.c")
+        "ffi/t-ffi-clib-cache-authority-lib.c")
       local geometry = t:tmp("lj_t-ffi-clib-cache-geometry.so")
-      t:cc(geometry, { t:path("tests", "t-ffi-clib-cache-geometry.c") }, {
+      t:cc(geometry, { t:path("tests", "ffi/t-ffi-clib-cache-geometry.c") }, {
         cflags = "-shared -fPIC", link_luajit = false
       })
       local function authority(kind, mode, target, gc)
         local args = { kind, mode, target, library, "helper", gc }
         for _, enabled in ipairs({ false, true }) do
-          run_luajit_script(t, "t-ffi-clib-cache-authority.lua", args, {
+          run_luajit_script(t, "ffi/t-ffi-clib-cache-authority.lua", args, {
             joff = not enabled, jon = enabled, timeout = "30s"
           })
         end
@@ -1019,7 +892,7 @@ print("bulk fill ok")
             local args = { spec[1], spec[2], target, library,
               phase == "mt" and "helper" or "no-helper", "gc", phase, geometry }
             for _, enabled in ipairs({ false, true }) do
-              run_luajit_script(t, "t-ffi-clib-cache-supplement.lua", args, {
+              run_luajit_script(t, "ffi/t-ffi-clib-cache-supplement.lua", args, {
                 joff = not enabled, jon = enabled, timeout = "30s"
               })
             end
@@ -1027,7 +900,7 @@ print("bulk fill ok")
         end
       end
       local between = t:tmp("lj_t-ffi-clib-cache-between-close")
-      t:cc(between, { t:path("tests", "t-ffi-clib-cache-between-close.c") }, {
+      t:cc(between, { t:path("tests", "ffi/t-ffi-clib-cache-between-close.c") }, {
         link_luajit = true,
         libs = { "-lm", "-ldl", "-pthread",
                  "-Wl,--wrap=lj_tab_cmpcdata_kgc_rooted_try" }
@@ -1035,7 +908,7 @@ print("bulk fill ok")
       for _, gc in ipairs({ false, "gc" }) do
         for _, kind in ipairs({ "read", "write" }) do
           for _, target in ipairs({ "root", "side" }) do
-            local args = { between, t:path("tests", "t-ffi-clib-cache-authority.lua"),
+            local args = { between, t:path("tests", "ffi/t-ffi-clib-cache-authority.lua"),
               kind, "between-close", target, library }
             if gc then args[#args + 1] = gc end
             t:run(args, { timeout = "30s", env = { LUA_PATH = lua_path(t) } })
@@ -1043,7 +916,7 @@ print("bulk fill ok")
         end
       end
       local roots = t:tmp("lj_t-ffi-clib-recorder-roots")
-      t:cc(roots, { t:path("tests", "t-ffi-clib-recorder-roots.c") }, {
+      t:cc(roots, { t:path("tests", "ffi/t-ffi-clib-recorder-roots.c") }, {
         link_luajit = true,
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_tg_root_anchor_push",
                  "-Wl,--wrap=lj_tab_gettv_rooted_hit_try" }
@@ -1068,7 +941,7 @@ print("bulk fill ok")
       build.build_default(t)
       local library = build_shared_library(t,
         t:tmp("lj_t-ffi-clib-cdata-compare.so"),
-        "t-ffi-clib-cache-authority-lib.c")
+        "ffi/t-ffi-clib-cache-authority-lib.c")
       local flags = table.concat({
         "-DLUA_USE_APICHECK", "-DLUA_USE_ASSERT", "-DLJ_GC2_TEST_HELPERS",
         "-DLJ_FUNC_TEST_HELPERS", "-DLJ_TAB_TEST_HELPERS",
@@ -1078,7 +951,7 @@ print("bulk fill ok")
       local function run_comparisons(helpers)
         local binary = t:tmp("lj_t-ffi-clib-cdata-compare-" ..
                              (helpers and "helpers" or "default"))
-        t:cc(binary, { t:path("tests", "t-ffi-clib-cdata-compare.c") }, {
+        t:cc(binary, { t:path("tests", "ffi/t-ffi-clib-cdata-compare.c") }, {
           cflags = helpers and flags or "",
           link_luajit = true,
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--export-dynamic",
@@ -1098,7 +971,7 @@ print("bulk fill ok")
         for _, mode in ipairs(modes) do
           for _, kind in ipairs({ "function", "read", "write" }) do
             for _, target in ipairs({ "root", "side" }) do
-              local args = { binary, t:path("tests", "t-ffi-clib-cdata-probe.lua"),
+              local args = { binary, t:path("tests", "ffi/t-ffi-clib-cdata-probe.lua"),
                 kind, mode, target, library }
               if mode == "gc" or mode == "flush" then args[#args + 1] = "gc" end
               t:run(args, { timeout = "38s", env = { LUA_PATH = lua_path(t) } })
@@ -1108,7 +981,7 @@ print("bulk fill ok")
         for _, enabled in ipairs({ "on", "off" }) do
           for _, kind in ipairs({ "function", "read", "write" }) do
             for _, target in ipairs({ "root", "side" }) do
-              t:run({ binary, t:path("tests", "t-ffi-clib-cdata-retention.lua"),
+              t:run({ binary, t:path("tests", "ffi/t-ffi-clib-cdata-retention.lua"),
                 kind, "kgc", target, library, enabled }, {
                 timeout = "38s", env = { LUA_PATH = lua_path(t) }
               })
@@ -1152,7 +1025,7 @@ assert(cl.lj_clib_ldscript_value() == 42)
     description = "FFI Lua/C API nested lua_State lifecycle behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-nested-state.lua")
+      run_luajit_script(t, "ffi/t-ffi-nested-state.lua")
       print("M7 FFI nested lua_State lifecycle behavior passed")
     end
   })
@@ -1163,18 +1036,18 @@ assert(cl.lj_clib_ldscript_value() == 42)
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-cparse-rollback"),
-                      "t-ffi-cparse-rollback.c", { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-cparse-handler.lua", nil, { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua", nil, { joff = true })
-      run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua")
-      run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua", nil, {
+                      "ffi/t-ffi-cparse-rollback.c", { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-cparse-handler.lua", nil, { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-cparse-rollback-reader.lua", nil, { joff = true })
+      run_luajit_script(t, "ffi/t-ffi-cparse-rollback-reader.lua")
+      run_luajit_script(t, "ffi/t-ffi-cparse-rollback-reader.lua", nil, {
         joff = true,
         env = { LJ_M7_FORCE_CTYPE_GROW = "1" }
       })
-      run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-cparse-rollback-reader.lua", nil, {
         env = { LJ_M7_FORCE_CTYPE_GROW = "1" }
       })
-      run_luajit_script(t, "t-ffi-cdef-token.lua", { "2", "20" }, { joff = true })
+      run_luajit_script(t, "ffi/t-ffi-cdef-token.lua", { "2", "20" }, { joff = true })
       print("M7 FFI cparser rollback behavior passed")
     end
   })
@@ -1184,44 +1057,44 @@ assert(cl.lj_clib_ldscript_value() == 42)
     description = "FFI ctype metadata snapshot behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-derived-layout.lua")
+      run_luajit_script(t, "ffi/t-ffi-derived-layout.lua")
       build_and_run_c(t, t:tmp("lj_t-ffi-typeinfo-snapshot"),
-                      "t-ffi-typeinfo-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-typeinfo-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-tonumber-snapshot"),
-                      "t-ffi-tonumber-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-tonumber-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-layout-snapshot"),
-                      "t-ffi-layout-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-layout-snapshot.c", { timeout = "20s" })
       if jit.os == "Linux" then  -- Exercise a live parser using GNU ld wrapping.
         build_and_run_c(t, t:tmp("lj_t-ffi-layout-parser-progress"),
-                        "t-ffi-layout-parser-progress.c", {
+                        "ffi/t-ffi-layout-parser-progress.c", {
           timeout = "20s", libs = { "-lm", "-ldl", "-pthread",
                                     "-Wl,--wrap=lj_ctype_publish",
                                     "-Wl,--wrap=lj_gc_pubroot" }
         })
       end
       build_and_run_c(t, t:tmp("lj_t-ffi-field-snapshot"),
-                      "t-ffi-field-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-field-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-element-size-snapshot"),
-                      "t-ffi-element-size-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-element-size-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-cconv-init-snapshot"),
-                      "t-ffi-cconv-init-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-cconv-init-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-cdata-conv-snapshot"),
-                      "t-ffi-cdata-conv-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-cdata-conv-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-enum-snapshot"),
-                      "t-ffi-enum-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-enum-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-namespace-snapshot"),
-                      "t-ffi-namespace-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-namespace-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-istype-snapshot"),
-                      "t-ffi-istype-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-istype-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-tostring-snapshot"),
-                      "t-ffi-tostring-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-tostring-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-recorder-string-ctype-busy"),
-                      "t-ffi-recorder-string-ctype-busy.c", { timeout = "20s" })
+                      "ffi/t-ffi-recorder-string-ctype-busy.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-recorder-libmeta-busy"),
-                      "t-ffi-recorder-libmeta-busy.c", { timeout = "20s" })
+                      "ffi/t-ffi-recorder-libmeta-busy.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-recorder-cdata-const-busy"),
-                      "t-ffi-recorder-cdata-const-busy.c", { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-cparse-rollback-reader.lua", nil, { joff = true })
+                      "ffi/t-ffi-recorder-cdata-const-busy.c", { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-cparse-rollback-reader.lua", nil, { joff = true })
       print("M7 FFI ctype metadata snapshot behavior passed")
     end
   })
@@ -1231,15 +1104,15 @@ assert(cl.lj_clib_ldscript_value() == 42)
     description = "FFI ctype hash-head behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-cdef-token.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdef-token.lua", {
         getenv("LJ_M7_FFI_CDEF_THREADS", "6"),
         getenv("LJ_M7_FFI_CDEF_ITERS", "120")
       }, { joff = true })
-      run_luajit_script(t, "t-ffi-cdata-set-l.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdata-set-l.lua", {
         getenv("LJ_M7_FFI_SET_THREADS", "6"),
         getenv("LJ_M7_FFI_SET_ITERS", "320")
       }, { joff = true, timeout = "20s" })
-      run_luajit_script(t, "t-ffi-metatype-miscmap.lua", {
+      run_luajit_script(t, "ffi/t-ffi-metatype-miscmap.lua", {
         getenv("LJ_M7_FFI_META_THREADS", "6"),
         getenv("LJ_M7_FFI_META_ITERS", "60")
       }, { joff = true })
@@ -1252,15 +1125,15 @@ assert(cl.lj_clib_ldscript_value() == 42)
     description = "FFI ctype allocation/interning behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-cdef-token.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdef-token.lua", {
         getenv("LJ_M7_FFI_CDEF_THREADS", "6"),
         getenv("LJ_M7_FFI_CDEF_ITERS", "120")
       }, { joff = true })
-      run_luajit_script(t, "t-ffi-cdata-set-l.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdata-set-l.lua", {
         getenv("LJ_M7_FFI_SET_THREADS", "6"),
         getenv("LJ_M7_FFI_SET_ITERS", "320")
       }, { joff = true, timeout = "20s" })
-      run_luajit_script(t, "t-ffi-carith-l.lua", nil, { joff = true })
+      run_luajit_script(t, "ffi/t-ffi-carith-l.lua", nil, { joff = true })
       print("M7 FFI ctype allocation/interning behavior passed")
     end
   })
@@ -1271,8 +1144,8 @@ assert(cl.lj_clib_ldscript_value() == 42)
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-ctype-name-claim"),
-                      "t-ffi-ctype-name-claim.c", { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-cdef-dup-stack.lua", {
+                      "ffi/t-ffi-ctype-name-claim.c", { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-cdef-dup-stack.lua", {
         getenv("LJ_M7_FFI_CDEF_DUP_ROUNDS", "30"),
         getenv("LJ_M7_FFI_CDEF_DUP_ITERS", "200")
       }, { joff = true })
@@ -1285,12 +1158,12 @@ assert(cl.lj_clib_ldscript_value() == 42)
     description = "FFI ctype pointer-stability boundary behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-ctype-pointer-ids.lua", nil, { joff = true })
-      run_luajit_script(t, "t-ffi-ctype-pointer-ids.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-ctype-pointer-ids.lua", nil, { joff = true })
+      run_luajit_script(t, "ffi/t-ffi-ctype-pointer-ids.lua", nil, {
         joff = true,
         env = { LJ_M7_FORCE_CTYPE_GROW = "1" }
       })
-      run_luajit_script(t, "t-ffi-cdata-set-l.lua", {
+      run_luajit_script(t, "ffi/t-ffi-cdata-set-l.lua", {
         "1",
         getenv("LJ_M7_FFI_SET_ITERS", "80")
       }, { joff = true, timeout = "20s" })
@@ -1304,12 +1177,12 @@ assert(cl.lj_clib_ldscript_value() == 42)
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-ctype-storage"),
-                      "t-ffi-ctype-storage.c", {
+                      "ffi/t-ffi-ctype-storage.c", {
         timeout = "20s",
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_mem_new_deferred_nothrow" }
       })
       local grow = t:tmp("lj_t-ffi-ctype-grow-commit")
-      build_and_run_c(t, grow, "t-ffi-ctype-grow-commit.c", {
+      build_and_run_c(t, grow, "ffi/t-ffi-ctype-grow-commit.c", {
         timeout = "20s", libs = { "-lm", "-ldl", "-pthread",
                                   "-Wl,--wrap=lj_gc2_markmem",
                                   "-Wl,--wrap=lj_ctype_publish" }
@@ -1325,8 +1198,8 @@ assert(cl.lj_clib_ldscript_value() == 42)
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-ctype-ticket-intern"),
-                      "t-ffi-ctype-ticket-intern.c", { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-ctype-intern-race.lua", {
+                      "ffi/t-ffi-ctype-ticket-intern.c", { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-ctype-intern-race.lua", {
         getenv("LJ_M7_FFI_INTERN_THREADS", "6"),
         getenv("LJ_M7_FFI_INTERN_SHAPES", "48"),
         getenv("LJ_M7_FFI_INTERN_ROUNDS", "4")
@@ -1341,27 +1214,27 @@ assert(cl.lj_clib_ldscript_value() == 42)
     run = function(t)
       clean_build(t, { xcflags = "-DLJ_CDATA_TEST_HELPERS" })
       build_and_run_c(t, t:tmp("lj_t-ffi-finreg-clear-races"),
-                      "t-ffi-finreg-clear-races.c", {
+                      "ffi/t-ffi-finreg-clear-races.c", {
         build = false,
         cflags = "-DLJ_CDATA_TEST_HELPERS",
         timeout = "30s"
       })
-      run_luajit_script(t, "t-ffi-gc-finreg.lua", {
+      run_luajit_script(t, "ffi/t-ffi-gc-finreg.lua", {
         getenv("LJ_M7_FFI_FIN_THREADS", "6"),
         getenv("LJ_M7_FFI_FIN_ITERS", "240")
       }, { joff = true })
-      run_luajit_script(t, "t-ffi-gc-finreg.lua", {
+      run_luajit_script(t, "ffi/t-ffi-gc-finreg.lua", {
         getenv("LJ_M7_FFI_FIN_THREADS", "6"),
         getenv("LJ_M7_FFI_FIN_ITERS", "240")
       })
-      run_luajit_script(t, "t-ffi-gc-trace.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-gc-trace.lua", nil, {
         timeout = "20s",
         env = { LUA_PATH = lua_path(t) }
       })
       build_and_run_c(t, t:tmp("lj_t-ffi-finreg-free-path"),
-                      "t-ffi-finreg-free-path.c", { timeout = "20s" })
+                      "ffi/t-ffi-finreg-free-path.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-finreg-slot-lease"),
-                      "t-ffi-finreg-slot-lease.c",
+                      "ffi/t-ffi-finreg-slot-lease.c",
                       { build = false, timeout = "20s" })
       print("M7 FFI finalizer registry behavior passed")
     end
@@ -1372,7 +1245,7 @@ assert(cl.lj_clib_ldscript_value() == 42)
     description = "x64 JIT CNEW/CNEWI cdata publication behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-jit-cnew-alloc.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-jit-cnew-alloc.lua", nil, {
         timeout = "20s",
         env = { LUA_PATH = lua_path(t) }
       })
@@ -1451,17 +1324,17 @@ print("jit big cnew ok")
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-ffi-metatype-snapshot"),
-                      "t-ffi-metatype-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-metatype-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-metatv-snapshot"),
-                      "t-ffi-metatv-snapshot.c", { timeout = "20s" })
+                      "ffi/t-ffi-metatv-snapshot.c", { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-ffi-new-idle-reclaim"),
-                      "t-ffi-new-idle-reclaim.c", {
+                      "ffi/t-ffi-new-idle-reclaim.c", {
         timeout = "20s",
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_str_reclaim_retired" }
       })
       build_and_run_c(t, t:tmp("lj_t-ffi-recorder-metatv-busy"),
-                      "t-ffi-recorder-metatv-busy.c", { timeout = "20s" })
-      run_luajit_script(t, "t-ffi-metatype-miscmap.lua", {
+                      "ffi/t-ffi-recorder-metatv-busy.c", { timeout = "20s" })
+      run_luajit_script(t, "ffi/t-ffi-metatype-miscmap.lua", {
         getenv("LJ_M7_FFI_META_THREADS", "6"),
         getenv("LJ_M7_FFI_META_ITERS", "60")
       }, { joff = true })
@@ -1474,13 +1347,13 @@ print("jit big cnew ok")
     description = "FFI snapshot restore cdata allocation behavior",
     run = function(t)
       clean_build(t)
-      run_luajit_script(t, "t-ffi-snap-restore-l.lua", nil, {
+      run_luajit_script(t, "ffi/t-ffi-snap-restore-l.lua", nil, {
         timeout = "20s",
         env = { LUA_PATH = lua_path(t) }
       })
       if jit.os == "Linux" and t.target_arch == "x64" then
         build_and_run_c(t, t:tmp("lj_t-ffi-snap-restore-snapshot"),
-                        "t-ffi-snap-restore-snapshot.c", {
+                        "ffi/t-ffi-snap-restore-snapshot.c", {
           build = false,
           timeout = "20s",
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_ctype_publish",

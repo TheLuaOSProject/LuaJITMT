@@ -772,7 +772,7 @@ return function(add)
       build.with_default_build_restore(t, function()
         clean_build(t, { quiet = true, xcflags = flags })
         build_and_run_c(t, t:tmp("lj_t-jit-root-abort-retire"),
-                        "t-jit-root-abort-retire.c", {
+                        "jit/t-jit-root-abort-retire.c", {
           build = false, cflags = flags, timeout = "90s"
         })
       end)
@@ -792,14 +792,14 @@ return function(add)
       build.with_default_build_restore(t, function()
         clean_build(t, { quiet = true, xcflags = flags })
         build_and_run_c(t, t:tmp("lj_t-jit-stop-admission"),
-                        "t-jit-stop-admission.c", {
+                        "jit/t-jit-stop-admission.c", {
           build = false, cflags = flags, timeout = "30s"
         })
         local optional = flags ..
           " -DLUAJIT_USE_GDBJIT -DLUAJIT_USE_PERFTOOLS"
         clean_build(t, { quiet = true, xcflags = optional })
         build_and_run_c(t, t:tmp("lj_t-jit-stop-admission-optional"),
-                        "t-jit-stop-admission.c", {
+                        "jit/t-jit-stop-admission.c", {
           build = false, cflags = optional, timeout = "30s",
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_mem_new_nothrow" }
         })
@@ -815,7 +815,7 @@ return function(add)
       if t.target_arch ~= "x64" then return end
       t:build({ quiet = true })
       build_and_run_c(t, t:tmp("lj_t-trace-error-handler"),
-                      "t-x64-trace-error-handler.c", { timeout = "30s" })
+                      "vm/t-x64-trace-error-handler.c", { timeout = "30s" })
     end
   })
 
@@ -826,7 +826,7 @@ return function(add)
       local flags = gc2_test_cflags .. " -DLJ_DISPATCH_TEST_HELPERS"
       t:build({ clean = true, quiet = true, xcflags = flags })
       build_and_run_c(t, t:tmp("lj_t_safepoint_handshake"),
-                      "t-safepoint-handshake.c",
+                      "threading/t-safepoint-handshake.c",
                       {
         build = false,
         cflags = flags
@@ -847,7 +847,7 @@ return function(add)
       end
       clean_build(t, { quiet = true, xcflags = flags })
       build_and_run_c(t, t:tmp("lj_t-jit-hotcount-generation"),
-                      "t-jit-hotcount-generation.c", {
+                      "jit/t-jit-hotcount-generation.c", {
                         build = false, clean = false, timeout = "30s",
                         cflags = flags
                       })
@@ -861,7 +861,7 @@ return function(add)
     run = function(t)
       build_default(t)
       local out = t:tmp("lj_t-jit-first-attach")
-      build_and_run_c(t, out, "t-jit-first-attach.c",
+      build_and_run_c(t, out, "jit/t-jit-first-attach.c",
                       { build = false, timeout = "15s" })
       t:run({ out, "noloop" }, { timeout = "15s" })
       print("M6 first-attachment native polling passed")
@@ -875,21 +875,21 @@ return function(add)
       t:run({ "sh", t:path("tools", "ci", "nonblocking_jit_smr_gate.sh") },
             { timeout = "15s" })
       clean_build(t, build.gc2_test_helper_opts({ quiet = true }))
-      build_and_run_c(t, t:tmp("lj_t-jit-token"), "t-jit-token.c",
+      build_and_run_c(t, t:tmp("lj_t-jit-token"), "jit/t-jit-token.c",
                       build.gc2_test_helper_opts({
                         build = false, clean = false, timeout = "20s"
                       }))
       build_and_run_c(t, t:tmp("lj_t-jit-startins-sidecar"),
-                      "t-jit-startins-sidecar.c",
+                      "jit/t-jit-startins-sidecar.c",
                       build.gc2_test_helper_opts({
                         build = false, clean = false, timeout = "20s"
                       }))
-      luajit_file(t, t:path("tests", "t-jit-secondary.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-secondary.lua"),
                   { lua_path = true, timeout = "20s" })
-      luajit_file(t, t:path("tests", "t-jit-explicit-exit.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-explicit-exit.lua"),
                   { lua_path = true, timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-jit-snapshot-roots"),
-                      "t-jit-snapshot-roots.c", build.gc2_test_helper_opts({
+                      "jit/t-jit-snapshot-roots.c", build.gc2_test_helper_opts({
         build = false, clean = false, timeout = "20s"
       }))
 
@@ -945,7 +945,7 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
             { timeout = "15s" })
       clean_build(t, build.trace_helper_build_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-recorder-safepoint"),
-                      "t-jit-recorder-safepoint.c",
+                      "jit/t-jit-recorder-safepoint.c",
                       build.trace_helper_c_opts({
         build = false,
         timeout = "30s"
@@ -960,7 +960,7 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
     run = function(t)
       clean_build(t, build.gc2_test_helper_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-event-session"),
-                      "t-jit-event-session.c",
+                      "jit/t-jit-event-session.c",
                       build.gc2_test_helper_opts({
                         build = false, clean = false, timeout = "20s"
                       }))
@@ -974,7 +974,7 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
     run = function(t)
       clean_build(t, build.gc2_test_helper_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-event-callback-owner"),
-                      "t-jit-event-callback-owner.c",
+                      "jit/t-jit-event-callback-owner.c",
                       build.gc2_test_helper_opts({
                         build = false, clean = false, timeout = "30s"
                       }))
@@ -988,7 +988,7 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
     run = function(t)
       clean_build(t, build.gc2_test_helper_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-flush-stream-gate"),
-                      "t-jit-flush-stream-gate.c",
+                      "jit/t-jit-flush-stream-gate.c",
                       build.gc2_test_helper_opts({
                         build = false, clean = false, timeout = "30s"
                       }))
@@ -1002,7 +1002,7 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
     run = function(t)
       clean_build(t, build.gc2_test_helper_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-attachment-clock"),
-                      "t-jit-attachment-clock.c",
+                      "jit/t-jit-attachment-clock.c",
                       build.gc2_test_helper_opts({
                         build = false, clean = false, timeout = "20s"
                       }))
@@ -1010,7 +1010,7 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
         local nojit = gc2_test_cflags .. " -DLUAJIT_DISABLE_JIT"
         clean_build(t, { quiet = true, xcflags = nojit })
         build_and_run_c(t, t:tmp("lj_t-jit-attachment-clock-nojit"),
-                        "t-jit-attachment-clock.c", {
+                        "jit/t-jit-attachment-clock.c", {
                           build = false, clean = false, timeout = "20s",
                           cflags = nojit
                         })
@@ -1025,7 +1025,7 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
     run = function(t)
       build.with_default_build_restore(t, function()
         clean_build(t, build.gc2_paranoia_opts({ quiet = true }))
-        luajit_file(t, t:path("tests", "t-jit-hotcall-missing-args.lua"), {
+        luajit_file(t, t:path("tests", "jit/t-jit-hotcall-missing-args.lua"), {
           lua_path = true,
           timeout = "20s"
         })
@@ -1054,24 +1054,24 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
     description = "source captures preserve shared identity and debug writes under JIT",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-upvalue-identity.lua"), {
+      luajit_file(t, t:path("tests", "vm/t-upvalue-identity.lua"), {
         lua_path = true,
         timeout = "30s"
       })
-      luajit_file(t, t:path("tests", "t-jit-cell-frame.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-cell-frame.lua"), {
         lua_path = true,
         timeout = "30s"
       })
-      luajit_file(t, t:path("tests", "t-jit-cell-retf.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-cell-retf.lua"), {
         lua_path = true,
         timeout = "30s"
       })
-      luajit_file(t, t:path("tests", "t-jit-cell-loops.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-cell-loops.lua"), {
         lua_path = true,
         timeout = "30s"
       })
       build_and_run_c(t, t:tmp("lj_t-debug-setlocal"),
-                      "t-debug-setlocal.c", {
+                      "api/t-debug-setlocal.c", {
         build = false,
         timeout = "30s"
       })
@@ -1084,12 +1084,12 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
     run = function(t)
       clean_build(t, build.trace_helper_build_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-cell-cnew-epoch"),
-                      "t-jit-cell-cnew-epoch.c", build.trace_helper_c_opts({
+                      "jit/t-jit-cell-cnew-epoch.c", build.trace_helper_c_opts({
         build = false,
         timeout = "30s"
       }))
       build_and_run_c(t, t:tmp("lj_t-jit-cell-pending"),
-                      "t-jit-cell-pending.c", build.trace_helper_c_opts({
+                      "jit/t-jit-cell-pending.c", build.trace_helper_c_opts({
         build = false,
         timeout = "30s"
       }))
@@ -1105,21 +1105,21 @@ assert(util.traceinfo(1), "Lua tailcall loop did not trace")
         xcflags = "-DLJ_FUNC_TEST_HELPERS -DLJ_TAB_TEST_HELPERS"
       }))
       build_and_run_c(t, t:tmp("lj_t-gc2-ssb-preserve-reopen"),
-                      "t-gc2-ssb-preserve-reopen.c", build.func_helper_c_opts({
+                      "gc/t-gc2-ssb-preserve-reopen.c", build.func_helper_c_opts({
         build = false,
         timeout = "20s"
       }))
       build_and_run_c(t, t:tmp("lj_t-jit-fnew-bump"),
-                      "t-jit-fnew-bump.c", build.func_helper_c_opts({
+                      "jit/t-jit-fnew-bump.c", build.func_helper_c_opts({
         build = false,
         cflags = "-DLJ_FUNC_TEST_HELPERS -DLJ_TAB_TEST_HELPERS",
         timeout = "20s"
       }))
       build_and_run_c(t, t:tmp("lj_t-fnew-inherited-roots"),
-                      "t-fnew-inherited-roots.c", build.func_helper_c_opts({
+                      "vm/t-fnew-inherited-roots.c", build.func_helper_c_opts({
         build = false, timeout = "35s"
       }))
-      runtime.luajit_script(t, "t-jit-fnew-inherited.lua", {}, {timeout = "30s"})
+      runtime.luajit_script(t, "jit/t-jit-fnew-inherited.lua", {}, {timeout = "30s"})
       print("M6 local-cell CNEW/FNEW allocation behavior passed")
     end
   })
@@ -1184,7 +1184,7 @@ print("jit-recursive-call-unroll OK")
     run = function(t)
       clean_build(t, build.trace_helper_build_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-recursive-retention"),
-                      "t-jit-recursive-retention.c", build.trace_helper_c_opts({
+                      "jit/t-jit-recursive-retention.c", build.trace_helper_c_opts({
         build = false,
         timeout = "20s"
       }))
@@ -1292,7 +1292,7 @@ assert(threading.gcworkers(0) == 1)
                     "-DLJ_GC2_TEST_HELPERS"
       build.with_default_build_restore(t, function()
         clean_build(t, { quiet = true, xcflags = flags })
-        build_and_run_c(t, t:tmp("lj_t-jit-xsave"), "t-jit-xsave.c", {
+        build_and_run_c(t, t:tmp("lj_t-jit-xsave"), "jit/t-jit-xsave.c", {
           build = false,
           cflags = flags,
           timeout = "20s"
@@ -1315,22 +1315,22 @@ assert(threading.gcworkers(0) == 1)
         "index", "newindex", "missing", "nonfunction", "resize",
         "methodlife", "replace"
       }) do
-        runtime.luajit_script(t, "t-jit-cdata-pure.lua", { mode }, {
+        runtime.luajit_script(t, "jit/t-jit-cdata-pure.lua", { mode }, {
           jon = true, timeout = "20s"
         })
       end
-      runtime.luajit_script(t, "t-jit-cdata-pure-side.lua", nil, {
+      runtime.luajit_script(t, "jit/t-jit-cdata-pure-side.lua", nil, {
         jon = true, timeout = "20s"
       })
       for _, mode in ipairs({
         "allocate", "luastore", "newref", "clear", "foreign", "indirect",
         "fpmath"
       }) do
-        runtime.luajit_script(t, "t-jit-cdata-pure-exclusions.lua", { mode }, {
+        runtime.luajit_script(t, "jit/t-jit-cdata-pure-exclusions.lua", { mode }, {
           jon = true, timeout = "20s"
         })
       end
-      runtime.luajit_script(t, "t-jit-cdata-pure-profile.lua", nil, {
+      runtime.luajit_script(t, "jit/t-jit-cdata-pure-profile.lua", nil, {
         jon = true, timeout = "20s"
       })
       print("M6 pure cdata guard and exclusion behavior passed")
@@ -1347,7 +1347,7 @@ assert(threading.gcworkers(0) == 1)
       end
       build_default(t)
       local phase = t:tmp("lj_t-jit-cdata-pure-phase")
-      t:cc(phase, { t:path("tests", "t-jit-cdata-pure-phase.c") }, {
+      t:cc(phase, { t:path("tests", "jit/t-jit-cdata-pure-phase.c") }, {
         link_luajit = true, libs = { "-lm", "-ldl", "-pthread" }
       })
       for _, mode in ipairs({ "gate", "worker" }) do
@@ -1356,7 +1356,7 @@ assert(threading.gcworkers(0) == 1)
         })
       end
       build_and_run_c(t, t:tmp("lj_t-jit-cdata-pure-error"),
-                      "t-jit-cdata-pure-error.c", {
+                      "jit/t-jit-cdata-pure-error.c", {
         build = false, timeout = "20s",
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_mem_realloc" }
       })
@@ -1378,10 +1378,10 @@ assert(threading.gcworkers(0) == 1)
           "function", "table", "missing", "nonfunction", "replace",
           "replace_missing", "resize", "methodlife", "table_entry"
         }) do
-          runtime.luajit_script(t, "t-jit-udata-pure.lua", { kind, mode }, {
+          runtime.luajit_script(t, "jit/t-jit-udata-pure.lua", { kind, mode }, {
             joff = true, timeout = "20s"
           })
-          runtime.luajit_script(t, "t-jit-udata-pure.lua", { kind, mode }, {
+          runtime.luajit_script(t, "jit/t-jit-udata-pure.lua", { kind, mode }, {
             jon = true, timeout = "20s"
           })
         end
@@ -1390,7 +1390,7 @@ assert(threading.gcworkers(0) == 1)
         "allocate", "luastore", "newref", "clear", "foreign", "indirect",
         "fpmath", "directstore"
       }) do
-        runtime.luajit_script(t, "t-jit-udata-pure-exclusions.lua", { mode }, {
+        runtime.luajit_script(t, "jit/t-jit-udata-pure-exclusions.lua", { mode }, {
           jon = true, timeout = "20s"
         })
       end
@@ -1413,10 +1413,10 @@ assert(threading.gcworkers(0) == 1)
           "replace_missing", "resize", "methodlife", "table_entry",
           "newindex", "newindex_table"
         }) do
-          runtime.luajit_script(t, "t-jit-special-udata-guards.lua", { kind, mode }, {
+          runtime.luajit_script(t, "jit/t-jit-special-udata-guards.lua", { kind, mode }, {
             joff = true, timeout = "20s"
           })
-          runtime.luajit_script(t, "t-jit-special-udata-guards.lua", { kind, mode }, {
+          runtime.luajit_script(t, "jit/t-jit-special-udata-guards.lua", { kind, mode }, {
             jon = true, timeout = "20s"
           })
         end
@@ -1430,10 +1430,10 @@ assert(threading.gcworkers(0) == 1)
     description = "native cdata dispatch guards mutable base-table methods",
     run = function(t)
       build_default(t)
-      runtime.luajit_script(t, "t-jit-cdata-basemt-guards.lua", nil, {
+      runtime.luajit_script(t, "jit/t-jit-cdata-basemt-guards.lua", nil, {
         joff = true, timeout = "20s"
       })
-      runtime.luajit_script(t, "t-jit-cdata-basemt-guards.lua", nil, {
+      runtime.luajit_script(t, "jit/t-jit-cdata-basemt-guards.lua", nil, {
         jon = true, timeout = "20s"
       })
       print("M6 cdata base-table native method guards passed")
@@ -1530,7 +1530,7 @@ assert(threading.gcworkers(0) == 1)
     run = function(t)
       t:build(build.tab_helper_build_opts({ quiet = true }))
       build_and_run_c(t, t:tmp("lj_t-jit-forward-store"),
-                      "t-jit-forward-store.c", build.tab_helper_c_opts({
+                      "jit/t-jit-forward-store.c", build.tab_helper_c_opts({
                         build = false,
                         timeout = "20s"
                       }))
@@ -2180,12 +2180,12 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
       if jit.os == "OSX" and jit.arch == "arm64" and
          t.target_arch == "arm64" then
         with_arm64_jit_profile(t, function()
-          luajit_file(t, t:path("tests", "t-arm64-jit-string-len.lua"), {
+          luajit_file(t, t:path("tests", "arm64/t-arm64-jit-string-len.lua"), {
             lua_path = true,
             timeout = "60s"
           })
           build_and_run_c(t, t:tmp("lj_t-arm64-jit-string-len-admission"),
-                          "t-arm64-jit-string-len-admission.c", {
+                          "arm64/t-arm64-jit-string-len-admission.c", {
             build = false,
             cflags = "-DLUAJIT_MT_ARM64_BOOTSTRAP " ..
                      "-DLUAJIT_MT_ARM64_JIT_EXPERIMENTAL " ..
@@ -2207,12 +2207,12 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
       if jit.os == "OSX" and jit.arch == "arm64" and
          t.target_arch == "arm64" then
         with_arm64_jit_profile(t, function()
-          luajit_file(t, t:path("tests", "t-arm64-jit-string-byte.lua"), {
+          luajit_file(t, t:path("tests", "arm64/t-arm64-jit-string-byte.lua"), {
             lua_path = true,
             timeout = "60s"
           })
           build_and_run_c(t, t:tmp("lj_t-arm64-jit-string-byte-admission"),
-                          "t-arm64-jit-string-byte-admission.c", {
+                          "arm64/t-arm64-jit-string-byte-admission.c", {
             build = false,
             cflags = "-DLUAJIT_MT_ARM64_BOOTSTRAP " ..
                      "-DLUAJIT_MT_ARM64_JIT_EXPERIMENTAL " ..
@@ -2233,7 +2233,7 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
     run = function(t)
       if jit.os == "Linux" and jit.arch == "x64" and t.target_arch == "x64" then
         build_default(t)
-        luajit_file(t, t:path("tests", "t-x64-jit-next-scalar.lua"), {
+        luajit_file(t, t:path("tests", "jit/t-x64-jit-next-scalar.lua"), {
           lua_path = true,
           timeout = "30s"
         })
@@ -2247,14 +2247,14 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
     run = function(t)
       build_default(t)
       build_and_run_c(t, t:tmp("lj_t-jit-sweep-upvalue-read"),
-                      "t-jit-sweep-upvalue-read.c", { timeout = "20s" })
-      luajit_file(t, t:path("tests", "t-x64-jit-rooted-upvalue.lua"), {
+                      "jit/t-jit-sweep-upvalue-read.c", { timeout = "20s" })
+      luajit_file(t, t:path("tests", "jit/t-x64-jit-rooted-upvalue.lua"), {
         lua_path = true,
         timeout = "30s"
       })
       build.with_default_build_restore(t, function()
         build_and_run_c(t, t:tmp("lj_t-vm-upvalue-store"),
-                        "t-vm-upvalue-store.c",
+                        "vm/t-vm-upvalue-store.c",
                         build.tab_helper_opts({ timeout = "20s" }))
       end)
     end
@@ -2267,7 +2267,7 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
       if jit.os == "OSX" and jit.arch == "arm64" and
          t.target_arch == "arm64" then
         local run_case = function()
-          luajit_file(t, t:path("tests", "t-arm64-jit-rooted-read-loop.lua"), {
+          luajit_file(t, t:path("tests", "arm64/t-arm64-jit-rooted-read-loop.lua"), {
             lua_path = true,
             timeout = "120s"
           })
@@ -2286,7 +2286,7 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
       if jit.os == "OSX" and jit.arch == "arm64" and
          t.target_arch == "arm64" then
         with_arm64_jit_profile(t, function()
-          luajit_file(t, t:path("tests", "t-arm64-jit-rooted-stores.lua"), {
+          luajit_file(t, t:path("tests", "arm64/t-arm64-jit-rooted-stores.lua"), {
             lua_path = true,
             timeout = "120s"
           })
@@ -2303,7 +2303,7 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
     run = function(t)
       local function run_case()
         build_and_run_c(t, t:tmp("lj_t-jit-raw-nil-store"),
-                        "t-jit-raw-nil-store.c", {
+                        "jit/t-jit-raw-nil-store.c", {
           build = false,
           timeout = "30s"
         })
@@ -2325,7 +2325,7 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
       if jit.os == "OSX" and jit.arch == "arm64" and
          t.target_arch == "arm64" then
         with_arm64_jit_profile(t, function()
-          luajit_file(t, t:path("tests", "t-arm64-jit-tnew.lua"), {
+          luajit_file(t, t:path("tests", "arm64/t-arm64-jit-tnew.lua"), {
             lua_path = true,
             timeout = "120s"
           })
@@ -2341,7 +2341,7 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
     description = "JIT table stores use shared route during mt_entering",
     run = function(t)
       build_and_run_c(t, t:tmp("lj_t-jit-entering-table-store"),
-                      "t-jit-entering-table-store.c", {
+                      "jit/t-jit-entering-table-store.c", {
         clean = true,
         timeout = "20s"
       })
@@ -2605,9 +2605,7 @@ assert(t.k1 == 0 and t.k81 == 80)
 assert(util.traceinfo(1), "existing hash-store TBAR probe did not trace")
 ]=], { timeout = "20s" })
       build.with_default_build_restore(t, function()
-        build_default(t, {
-          args = { "XCFLAGS=" .. build.gc2_paranoia_flags }
-        })
+        build_default(t, { xcflags = build.gc2_paranoia_flags })
         luajit_code(t, [=[
 jit.flush()
 jit.opt.start("hotloop=1", "hotexit=1")
@@ -2675,7 +2673,7 @@ assert(util.traceinfo(1), "source-local FORL string key loop did not trace")
       luajit_code(t, jit_tmpbuf_concat_append_smoke())
       luajit_code(t, jit_tmpbuf_thread_format_smoke(), { timeout = "30s" })
       build_and_run_c(t, t:tmp("lj_t-jit-tg-tmpbuf-reset"),
-                      "t-jit-tg-tmpbuf-reset.c", { build = false })
+                      "jit/t-jit-tg-tmpbuf-reset.c", { build = false })
       print("M6 JIT threaded string.format tmpbuf smoke passed")
     end
   })
@@ -2763,42 +2761,42 @@ assert(util.traceinfo(1), "empty-hash miss loop did not trace")
     run = function(t)
       clean_build(t, { xcflags = gc2_test_cflags })
       build_and_run_c(t, t:tmp("lj_t-gc2-alloc-account"),
-                      "t-gc2-alloc-account.c",
+                      "gc/t-gc2-alloc-account.c",
                       {
                         build = false,
                         timeout = "20s",
                         cflags = gc2_test_cflags
                       })
       build_and_run_c(t, t:tmp("lj_t-gc2-interp-hard-check"),
-                      "t-gc2-interp-hard-check.c",
+                      "gc/t-gc2-interp-hard-check.c",
                       {
                         build = false,
                         timeout = "20s",
                         cflags = gc2_test_cflags
                       })
       build_and_run_c(t, t:tmp("lj_t-jit-idle-reclaim-entry"),
-                      "t-jit-idle-reclaim-entry.c",
+                      "jit/t-jit-idle-reclaim-entry.c",
                       {
                         build = false,
                         timeout = "20s",
                         cflags = gc2_test_cflags
                       })
       build_and_run_c(t, t:tmp("lj_t-gc2-jit-sweep-lease"),
-                      "t-gc2-jit-sweep-lease.c",
+                      "gc/t-gc2-jit-sweep-lease.c",
                       {
                         build = false,
                         timeout = "20s",
                         cflags = gc2_test_cflags
                       })
       build_and_run_c(t, t:tmp("lj_t-gc2-jit-sweep-coop-helper"),
-                      "t-gc2-jit-sweep-coop.c",
+                      "gc/t-gc2-jit-sweep-coop.c",
                       {
                         build = false,
                         timeout = "30s",
                         cflags = gc2_test_cflags
                       })
       build_and_run_c(t, t:tmp("lj_t-gc2-jit-mark-coop-helper"),
-                      "t-gc2-jit-mark-coop.c",
+                      "gc/t-gc2-jit-mark-coop.c",
                       {
                         build = false,
                         timeout = "40s",
@@ -2814,11 +2812,11 @@ assert(util.traceinfo(1), "empty-hash miss loop did not trace")
     run = function(t)
       build_default(t)
       build_and_run_c(t, t:tmp("lj_t-gc2-jit-hard-check"),
-                      "t-gc2-jit-hard-check.c", { build = false, timeout = "20s" })
+                      "gc/t-gc2-jit-hard-check.c", { build = false, timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-gc2-jit-sweep-coop"),
-                      "t-gc2-jit-sweep-coop.c", { build = false, timeout = "30s" })
+                      "gc/t-gc2-jit-sweep-coop.c", { build = false, timeout = "30s" })
       build_and_run_c(t, t:tmp("lj_t-gc2-jit-mark-coop"),
-                      "t-gc2-jit-mark-coop.c", { build = false, timeout = "40s" })
+                      "gc/t-gc2-jit-mark-coop.c", { build = false, timeout = "40s" })
 
       luajit_code(t, [=[
 local util = require("jit.util")
@@ -2984,7 +2982,7 @@ assert(live >= 8, live)
     run = function(t)
       clean_build(t)
       build_and_run_c(t, t:tmp("lj_t-jit-mcode-prot"),
-                      "t-jit-mcode-prot.c",
+                      "jit/t-jit-mcode-prot.c",
                       { build = false, timeout = "20s" })
       local timeout = os.getenv("M6_MCODE_TIMEOUT") or "60s"
       luajit_code(t, [=[
@@ -3016,7 +3014,7 @@ for tr = 1, 40 do
 end
 assert(live >= 4, live)
 ]=], { timeout = timeout })
-      luajit_file(t, t:path("tests", "t-jit-mcode-fresh.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-mcode-fresh.lua"),
                   { lua_path = true, timeout = timeout })
       print("M6 JIT mcode publication behavior passed")
     end
@@ -3050,7 +3048,7 @@ assert(live >= 4, live)
     description = "peer JIT flush during GC2 finalizer hook ownership",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-flush-peer-finalizer.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-flush-peer-finalizer.lua"), {
         lua_path = true,
         timeout = "45s"
       })
@@ -3064,10 +3062,10 @@ assert(live >= 4, live)
     run = function(t)
       build_default(t)
       build_and_run_c(t, t:tmp("lj_t-jit-util-tracesnap-getpos"),
-                      "t-jit-util-tracesnap-getpos.c",
+                      "jit/t-jit-util-tracesnap-getpos.c",
                       { build = false, timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-jit-util-recorder"),
-                      "t-jit-util-recorder.c", {
+                      "jit/t-jit-util-recorder.c", {
         build = false, timeout = "40s",
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_record_ins" }
       })
@@ -3080,7 +3078,7 @@ assert(live >= 4, live)
     description = "jit.util trace readers tolerate concurrent trace flushes",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-util-flush-race.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-util-flush-race.lua"),
                   { lua_path = true,
                     timeout = os.getenv("LJ_M6_JIT_UTIL_FLUSH_RACE_TIMEOUT") or
                       "120s" })
@@ -3093,7 +3091,7 @@ assert(live >= 4, live)
     description = "threaded JIT flush preserves stale bytecode and trace slots",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-flush-thread-stress.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-flush-thread-stress.lua"),
                   { lua_path = true, timeout = "60s" })
       print("M6 JIT threaded flush stress passed")
     end
@@ -3105,17 +3103,17 @@ assert(live >= 4, live)
     run = function(t)
       if jit.os == "Linux" and t.target_arch == "x64" then
         build_and_run_c(t, t:tmp("lj_t-jit-sweep-hotloop"),
-                        "t-jit-sweep-hotloop.c", {
+                        "jit/t-jit-sweep-hotloop.c", {
           timeout = "30s",
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_trace_hot" }
         })
       end
       build_and_run_c(t, t:tmp("lj_t-jit-stale-loop-backedge"),
-                      "t-jit-stale-loop-backedge.c", {
+                      "jit/t-jit-stale-loop-backedge.c", {
         timeout = "20s",
         libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_trace_hot" }
       })
-      luajit_file(t, t:path("tests", "t-jit-flush-atomic-redispatch.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-flush-atomic-redispatch.lua"),
                   { lua_path = true,
                     timeout =
                       os.getenv("LJ_M6_JIT_ATOMIC_REDISPATCH_TIMEOUT") or
@@ -3132,7 +3130,7 @@ assert(live >= 4, live)
       -- This is the deterministic reducer for the heavy stress failure: the
       -- top-level churn FORL owns the recorder token at round 40 while its
       -- short-lived peer enters jit.flush() and must finish before join.
-      luajit_file(t, t:path("tests", "t-jit-flush-thread-stress.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-flush-thread-stress.lua"), {
         lua_path = true,
         timeout = "20s",
         env = {
@@ -3151,7 +3149,7 @@ assert(live >= 4, live)
     description = "blocking VM-event callbacks and peer flush progress",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-park-vmevent-reentrant.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-park-vmevent-reentrant.lua"),
                   { lua_path = true, timeout = "20s" })
       print("M6 JIT VM-event park reentrancy passed")
     end
@@ -3162,7 +3160,7 @@ assert(live >= 4, live)
     description = "heavier threaded JIT flush stress with progress diagnostics",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-flush-thread-stress.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-flush-thread-stress.lua"), {
         lua_path = true,
         timeout = os.getenv("LJ_M6_JIT_FLUSH_THREAD_HEAVY_TIMEOUT") or "90s",
         env = {
@@ -3185,7 +3183,7 @@ assert(live >= 4, live)
     description = "JIT record/execute/flush stress during background GC2 cycles",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-flush-thread-stress.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-flush-thread-stress.lua"), {
         lua_path = true,
         timeout =
           os.getenv("LJ_M6_JIT_GC2_FLUSH_HEAVY_TIMEOUT") or "120s",
@@ -3277,7 +3275,7 @@ assert(threading.gcworkers(0) == 1)
     description = "JIT trace event hooks run with a valid TG dispatch",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-vmevent-flush.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-vmevent-flush.lua"),
                   { lua_path = true, timeout = "20s" })
       print("M6 JIT VM event flush hook behavior passed")
     end
@@ -3288,7 +3286,7 @@ assert(threading.gcworkers(0) == 1)
     description = "native coverage reports generated traces, exits and observer conflicts",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-native-coverage.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-native-coverage.lua"), {
         lua_path = true,
         timeout = "90s"
       })
@@ -3300,7 +3298,7 @@ assert(threading.gcworkers(0) == 1)
     description = "JIT trace diagnostic formatters tolerate missing NYI bytecode info",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-traceerr-format.lua"),
+      luajit_file(t, t:path("tests", "jit/t-jit-traceerr-format.lua"),
                   { lua_path = true, timeout = "20s" })
       print("M6 JIT trace diagnostic formatter behavior passed")
     end
@@ -3317,7 +3315,7 @@ assert(threading.gcworkers(0) == 1)
           xcflags = "-DLUAJIT_USE_PERFTOOLS"
         })
         build_and_run_c(t, t:tmp("lj_t-jit-perftools-native"),
-                        "t-jit-perftools-native.c", {
+                        "jit/t-jit-perftools-native.c", {
           build = false,
           timeout = "30s"
         })
@@ -3404,7 +3402,7 @@ end
     description = "JIT IO write/flush native-state behavior",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-io-native-stopreq.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-io-native-stopreq.lua"), {
         env = { LJ_JIT_IO_STOPREQ_OUT = t:tmp("lj_jit_io_stopreq.out") },
         timeout = "20s"
       })
@@ -3417,7 +3415,7 @@ end
     description = "public assignment to a traced Lua upvalue with a paused recorder",
     run = function(t)
       build_and_run_c(t, t:tmp("lj_t-jit-upvalue-mutation-progress"),
-                      "t-jit-upvalue-mutation-progress.c",
+                      "jit/t-jit-upvalue-mutation-progress.c",
                       build.trace_helper_opts({ timeout = "30s" }))
     end
   })
@@ -3429,7 +3427,7 @@ end
       build_default(t)
       luajit_code(t, cclosure_upvalue_flush_smoke(), { timeout = "20s" })
       build_and_run_c(t, t:tmp("lj_t-lua-upvaluejoin-trace"),
-                      "t-lua-upvaluejoin-trace.c", {
+                      "vm/t-lua-upvaluejoin-trace.c", {
         build = false,
         env = { LUA_PATH = runtime.lua_path(t) },
         timeout = "20s"
@@ -3443,7 +3441,7 @@ end
     description = "stock trace/prototype GC lifetime and record callback reachability",
     run = function(t)
       build_default(t)
-      luajit_file(t, t:path("tests", "t-jit-trace-gc-pressure.lua"), {
+      luajit_file(t, t:path("tests", "jit/t-jit-trace-gc-pressure.lua"), {
         timeout = "20s"
       })
       runtime.run_stock(t, { "misc/gc_trace.lua" }, { timeout = "20s" })

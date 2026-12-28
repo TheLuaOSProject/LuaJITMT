@@ -1,5 +1,5 @@
 /*
-** Per-OS-thread state block scaffolding for LuaJIT-MT.
+** Per-OS-thread state and registration for LuaJIT-MT.
 ** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 */
 

@@ -39,7 +39,6 @@ is_windows_host() {
 
 make_clean() {
   make -C "$root" clean
-  rm -f "$root/src/.lj-test-build-signature"
 }
 
 build_make() {

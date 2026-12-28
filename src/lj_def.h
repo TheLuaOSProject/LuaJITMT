@@ -347,7 +347,14 @@ static LJ_AINLINE uint32_t lj_getu32(const void *v)
 #define LJ_ASMF		LJ_NOAPI
 #define LJ_FUNCA	LJ_NOAPI
 #if defined(ljamalg_c)
+/* Internal interfaces become local in the amalgamation. Some are called
+** only by other target configurations or separately linked C tests. Keep
+** unused-function diagnostics enabled for file-local implementations. */
+#if defined(__GNUC__) || defined(__clang__)
+#define LJ_FUNC		static __attribute__((unused))
+#else
 #define LJ_FUNC		static
+#endif
 #else
 #define LJ_FUNC		LJ_NOAPI
 #endif

@@ -164,14 +164,14 @@ return function(add)
     description = "string.buffer publication thread smoke",
     run = function(t)
       t:build({ quiet = true })
-      luajit_script(t, "t-buffer-serial-errors.lua", nil, { jon = true })
-      luajit_script(t, "t-buffer-serial-errors.lua", nil, { joff = true })
-      luajit_script(t, "t-buffer-thread-safety.lua", nil, { joff = true })
-      luajit_script(t, "t-buffer-thread-safety.lua", nil, { jon = true })
-      luajit_script(t, "t-buffer-concurrent-public.lua", nil, { joff = true })
-      luajit_script(t, "t-buffer-concurrent-public.lua", nil, { jon = true })
+      luajit_script(t, "library/t-buffer-serial-errors.lua", nil, { jon = true })
+      luajit_script(t, "library/t-buffer-serial-errors.lua", nil, { joff = true })
+      luajit_script(t, "library/t-buffer-thread-safety.lua", nil, { joff = true })
+      luajit_script(t, "library/t-buffer-thread-safety.lua", nil, { jon = true })
+      luajit_script(t, "library/t-buffer-concurrent-public.lua", nil, { joff = true })
+      luajit_script(t, "library/t-buffer-concurrent-public.lua", nil, { jon = true })
       if jit.os == "Linux" then
-        build_and_run_c(t, t:tmp("lj_t-buffer-consume"), "t-buffer-consume.c", {
+        build_and_run_c(t, t:tmp("lj_t-buffer-consume"), "library/t-buffer-consume.c", {
           build = false, timeout = "35s",
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_str_new" }
         })
@@ -189,7 +189,7 @@ return function(add)
                     " -DLJ_BUF_TEST_HELPERS -DLJ_GC2_TEST_HELPERS"
       build.with_default_build_restore(t, function()
         t:build({ clean = true, quiet = true, xcflags = flags })
-        build_and_run_c(t, t:tmp("lj_t-buffer-progress"), "t-buffer-progress.c", {
+        build_and_run_c(t, t:tmp("lj_t-buffer-progress"), "library/t-buffer-progress.c", {
           build = false, cflags = flags, timeout = "65s"
         })
       end)
@@ -260,7 +260,7 @@ return function(add)
     name = "m5_threading_alloc",
     description = "per-TG allocator routing under spawned Lua threads",
     run = function(t)
-      build_and_run_luajit_script(t, "t-threading-alloc.lua",
+      build_and_run_luajit_script(t, "threading/t-threading-alloc.lua",
         { "4", "6000" }, { joff = true, timeout = "20s" })
       print("M5 threading allocator routing tests passed")
     end
@@ -270,7 +270,7 @@ return function(add)
     name = "m5_math_random_tg",
     description = "per-TG math.random regression test",
     run = function(t)
-      build_and_run_luajit_script(t, "t-math-random-tg.lua", nil,
+      build_and_run_luajit_script(t, "library/t-math-random-tg.lua", nil,
         { joff = true })
     end
   })
@@ -280,8 +280,8 @@ return function(add)
     description = "no-argument math.randomseed native entropy behavior",
     run = function(t)
       build_and_run_c(t, t:tmp("lj_t-prng-seed-native"),
-                      "t-prng-seed-native.c")
-      luajit_script(t, "t-prng-seed-native.lua", nil, { joff = true })
+                      "library/t-prng-seed-native.c")
+      luajit_script(t, "library/t-prng-seed-native.lua", nil, { joff = true })
     end
   })
 
@@ -290,22 +290,22 @@ return function(add)
     description = "os.date/tmpname reentrancy and setlocale behavior",
     run = function(t)
       build_and_run_c(t, t:tmp("lj_t-os-setlocale-entering"),
-                      "t-os-setlocale-entering.c")
+                      "library/t-os-setlocale-entering.c")
       if jit.os == "Linux" then
         build.compile_and_run_c(t, t:tmp("lj_t-os-setlocale-result"),
-                                "t-os-setlocale-result.c", {
+                                "library/t-os-setlocale-result.c", {
           timeout = "20s",
           libs = { "-lm", "-ldl", "-pthread",
                    "-Wl,--wrap=setlocale", "-Wl,--wrap=lua_pushstring" }
         })
         build.compile_and_run_c(t, t:tmp("lj_t-os-setlocale-attach"),
-                                "t-os-setlocale-attach.c", {
+                                "library/t-os-setlocale-attach.c", {
           timeout = "20s",
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=setlocale",
                    "-Wl,--wrap=lj_locale_wait_attach" }
         })
       end
-      build_and_run_luajit_script(t, "t-os-reentrant.lua", nil, {
+      build_and_run_luajit_script(t, "library/t-os-reentrant.lua", nil, {
         joff = true,
         env = {
           LJ_M5_OS_THREADS = os.getenv("LJ_M5_OS_THREADS") or "8",
@@ -319,7 +319,7 @@ return function(add)
     name = "m5_libc_error_reentrant",
     description = "reentrant libc error-string formatting behavior",
     run = function(t)
-      build_and_run_luajit_script(t, "t-libc-error-reentrant.lua", nil, {
+      build_and_run_luajit_script(t, "library/t-libc-error-reentrant.lua", nil, {
         joff = true,
         env = {
           LJ_M5_ERRNO_THREADS = os.getenv("LJ_M5_ERRNO_THREADS") or "6",
@@ -333,7 +333,7 @@ return function(add)
     name = "m5_parser_capture_meta",
     description = "parser captured-local metadata behavior",
     run = function(t)
-      build_and_run_luajit_script(t, "t-parser-capture-meta.lua", nil,
+      build_and_run_luajit_script(t, "bytecode/t-parser-capture-meta.lua", nil,
         { xcflags = build.assert_flag })
     end
   })
@@ -343,8 +343,8 @@ return function(add)
     description = "parser raw-root, proto handoff, and protected unwind behavior",
     run = function(t)
       build_and_run_c(t, t:tmp("lj_t-parser-gc2-roots"),
-                      "t-parser-gc2-roots.c", { xcflags = build.assert_flag })
-      build_and_run_luajit_script(t, "t-parser-gc2-roots.lua", nil,
+                      "bytecode/t-parser-gc2-roots.c", { xcflags = build.assert_flag })
+      build_and_run_luajit_script(t, "bytecode/t-parser-gc2-roots.lua", nil,
         { xcflags = build.assert_flag, joff = true })
     end
   })
@@ -355,7 +355,7 @@ return function(add)
     run = function(t)
       local flags = build.assert_flag .. " -DLJ_FUNC_TEST_HELPERS"
       build_and_run_c(t, t:tmp("lj_t-func-construction-anchor"),
-                      "t-func-construction-anchor.c", {
+                      "vm/t-func-construction-anchor.c", {
         clean = true,
         xcflags = flags,
         cflags = flags,
@@ -372,7 +372,7 @@ return function(add)
       build.with_default_build_restore(t, function()
         t:build({ clean = true, quiet = true, xcflags = flags })
         build_and_run_c(t, t:tmp("lj_t-udata-construction-roots"),
-                        "t-udata-construction-roots.c", {
+                        "vm/t-udata-construction-roots.c", {
           build = false,
           cflags = flags,
           timeout = "60s"
@@ -390,7 +390,7 @@ return function(add)
       build.with_default_build_restore(t, function()
         t:build({ clean = true, quiet = true, xcflags = flags })
         build_and_run_c(t, t:tmp("lj_t-api-gc-handoffs"),
-                        "t-api-gc-handoffs.c", {
+                        "api/t-api-gc-handoffs.c", {
           build = false,
           cflags = flags,
           timeout = "30s"
@@ -417,11 +417,11 @@ return function(add)
       build.with_default_build_restore(t, function()
         t:build({ clean = true, quiet = true, xcflags = flags })
         local fixture = t:tmp("lj_t-lightud-segment-map-race")
-        t:cc(fixture, { t:path("tests", "t-lightud-segment-map-race.c") }, {
+        t:cc(fixture, { t:path("tests", "api/t-lightud-segment-map-race.c") }, {
           cflags = flags, link_luajit = true,
           libs = require("suite_utils").luajit_fixture_libs({})
         })
-        t:run({ fixture, t:path("tests", "t-lightud-segment-map-race.lua") }, {
+        t:run({ fixture, t:path("tests", "api/t-lightud-segment-map-race.lua") }, {
           timeout = "60s", env = { LUA_PATH = runtime.lua_path(t) }
         })
       end, { xcflags = baseflags })

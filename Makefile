@@ -180,9 +180,15 @@ amalg:
 	$(MAKE) -C src amalg
 	@echo "==== Successfully built LuaJIT $(MMVERSION) (amalgamation) ===="
 
+test: all
+	tools/ci/smoke.sh
+
+test-shared: all
+	tools/ci/linux_x64_shared.sh
+
 clean:
 	$(MAKE) -C src clean
 
-.PHONY: all install amalg clean
+.PHONY: default all install uninstall amalg test test-shared clean
 
 ##############################################################################

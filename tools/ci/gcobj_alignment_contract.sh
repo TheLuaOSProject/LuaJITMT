@@ -8,5 +8,5 @@ trap 'rm -rf "$tmpdir"' EXIT HUP INT TERM
 ${CC:-clang} -std=gnu11 -O1 -g -Wall -Wextra -Werror \
   -fsanitize=undefined -fno-sanitize-recover=all \
   -DLUAJIT_MT_ARM64_BOOTSTRAP -DLUAJIT_DISABLE_JIT -I"$root/src" \
-  "$root/tests/t-gcobj-alignment.c" -o "$tmpdir/alignment"
+  "$root/tests/gc/t-gcobj-alignment.c" -o "$tmpdir/alignment"
 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=0 "$tmpdir/alignment"

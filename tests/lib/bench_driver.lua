@@ -149,9 +149,10 @@ function M.compare_bins(old_bin, new_bin, bench_lua, opts)
   M.assert_executable(old_bin, "old benchmark LuaJIT binary")
   M.assert_executable(new_bin, "new benchmark LuaJIT binary")
   M.assert_file(bench_lua, "benchmark harness")
+  local mode = opts.column == "interp_ns_per_op" and "-joff" or "-jon"
   return bench_csv.compare_bench_text(
-    M.best_bench_text(old_bin, bench_lua, nil, opts),
-    M.best_bench_text(new_bin, bench_lua, nil, opts),
+    M.best_bench_text(old_bin, bench_lua, mode, opts),
+    M.best_bench_text(new_bin, bench_lua, mode, opts),
     opts)
 end
 

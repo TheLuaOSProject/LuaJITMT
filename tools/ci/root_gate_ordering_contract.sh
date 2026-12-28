@@ -23,7 +23,7 @@ flags="-std=gnu11 -O2 -Wall -Wextra -Werror -Watomic-alignment -pthread -arch ar
 
 # shellcheck disable=SC2086 # flags intentionally expands to arguments.
 "$cc" $flags -I"$root/src" -c \
-  "$root/tests/t-gc2-root-gate-ordering.c" -o "$object"
+  "$root/tests/gc/t-gc2-root-gate-ordering.c" -o "$object"
 "$cc" -arch arm64 -mmacosx-version-min="$minver" -pthread \
   "$object" -o "$fixture"
 

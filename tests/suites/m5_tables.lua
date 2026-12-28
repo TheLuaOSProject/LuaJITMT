@@ -9,7 +9,7 @@ return function(add)
     description = "bounded authoritative-root table length reads",
     run = function(t)
       if jit.os == "OSX" and t.target_arch == "arm64" then
-        t:run({ "sh", t:path("tools", "ci", "arm64_jit_rooted_tablen_contract.sh") }, {
+        t:run({ "sh", t:path("tools", "ci", "arm64/arm64_jit_rooted_tablen_contract.sh") }, {
           timeout = "180s",
           env = {
             LJ_TEST_ROOT = t.root,
@@ -20,7 +20,7 @@ return function(add)
         })
       else
         build.build_and_run_c(t, t:tmp("lj_t-tab-rooted-len-try"),
-          "t-tab-rooted-len-try.c", build.gc2_test_helper_opts({
+          "table/t-tab-rooted-len-try.c", build.gc2_test_helper_opts({
             timeout = "20s",
             xcflags = build.gc2_test_helper_flag .. " -DLJ_TAB_TEST_HELPERS",
             cflags = build.gc2_test_helper_flag .. " -DLJ_TAB_TEST_HELPERS"
@@ -61,22 +61,22 @@ return function(add)
             progress[#progress + 1] = { mode, shape }
           end
         end
-        run("t-tab-scalar-next-progress", progress)
+        run("table/t-tab-scalar-next-progress", progress)
         local authority = {}
         for _, mode in ipairs({ "basic-colo", "basic-separate", "keys", "aliases",
           "opaque", "protected", "bounds", "hooks-found", "hooks-end", "resize", "plain" }) do
           authority[#authority + 1] = { mode }
         end
-        run("t-tab-scalar-next-authority", authority)
+        run("table/t-tab-scalar-next-authority", authority)
         local retry = {}
         for _, mode in ipairs({ "found", "end" }) do
           for _, slots in ipairs({ { "2", "3" }, { "1", "3" }, { "0", "1" } }) do
             retry[#retry + 1] = { mode, slots[1], slots[2] }
           end
         end
-        run("t-tab-scalar-next-stack-retry", retry)
-        run("t-tab-scalar-next-lifetime", { { "preflight" }, { "retired" } })
-        run("t-jit-idle-reclaim-entry", { {} })
+        run("table/t-tab-scalar-next-stack-retry", retry)
+        run("table/t-tab-scalar-next-lifetime", { { "preflight" }, { "retired" } })
+        run("jit/t-jit-idle-reclaim-entry", { {} })
       end)
       print("M5 scalar array-next tests passed")
     end
@@ -94,7 +94,7 @@ return function(add)
       build.with_default_build_restore(t, function()
         build.clean_build(t, { quiet = true, xcflags = flags })
         build.build_and_run_c(t, t:tmp("lj_t-tab-scalar-hit"),
-          "t-tab-scalar-hit.c", { build = false, cflags = flags, timeout = "45s" })
+          "table/t-tab-scalar-hit.c", { build = false, cflags = flags, timeout = "45s" })
       end)
       print("M5 scalar table-hit tests passed")
     end
@@ -104,13 +104,13 @@ return function(add)
       name = "m5_tab_emptyhash",
       description = "empty-hash table insertion C fixture",
       output = "lj_t-tab-emptyhash",
-      cfile = "t-tab-emptyhash.c"
+      cfile = "table/t-tab-emptyhash.c"
     },
     {
       name = "m5_tab_slot_snapshot",
       description = "table hash-node TValue snapshot C fixture",
       output = "lj_t-tab-slot-snapshot",
-      cfile = "t-tab-slot-snapshot.c",
+      cfile = "table/t-tab-slot-snapshot.c",
       opts = { timeout = "20s" },
       message = "M5 table hash-node TValue snapshot tests passed"
     },
@@ -118,7 +118,7 @@ return function(add)
       name = "m5_tab_rooted_reader",
       description = "authoritative-root table reader parent/key/result lifetime fixture",
       output = "lj_t-tab-rooted-reader",
-      cfile = "t-tab-rooted-reader.c",
+      cfile = "table/t-tab-rooted-reader.c",
       opts = build.gc2_test_helper_opts({
         timeout = "20s",
         xcflags = build.gc2_test_helper_flag .. " -DLJ_TAB_TEST_HELPERS",
@@ -130,7 +130,7 @@ return function(add)
       name = "m5_tab_rooted_get_try",
       description = "bounded tri-state authoritative-root table point reads",
       output = "lj_t-tab-rooted-get-try",
-      cfile = "t-tab-rooted-get-try.c",
+      cfile = "table/t-tab-rooted-get-try.c",
       opts = build.gc2_test_helper_opts({
         timeout = "20s",
         xcflags = build.gc2_test_helper_flag .. " -DLJ_TAB_TEST_HELPERS",
@@ -142,7 +142,7 @@ return function(add)
       name = "m5_meta_rooted_chain",
       description = "rooted __index/__newindex chains and explicit C result ABI",
       output = "lj_t-meta-rooted-chain",
-      cfile = "t-meta-rooted-chain.c",
+      cfile = "vm/t-meta-rooted-chain.c",
       opts = build.gc2_test_helper_opts({
         timeout = "20s",
         xcflags = build.gc2_test_helper_flag ..
@@ -156,7 +156,7 @@ return function(add)
       name = "m5_x64_rooted_reads",
       description = "x64 rawget/TGETR rooted VM reads and STOPREQ unwind fixture",
       output = "lj_t-x64-rooted-reads",
-      cfile = "t-x64-rooted-reads.c",
+      cfile = "vm/t-x64-rooted-reads.c",
       opts = build.gc2_test_helper_opts({
         timeout = "20s",
         xcflags = "-Werror " .. build.gc2_test_helper_flag ..
@@ -170,7 +170,7 @@ return function(add)
       name = "m5_tab_keylock_lookup",
       description = "table KEYLOCK lookup filtering C fixture",
       output = "lj_t-tab-keylock-lookup",
-      cfile = "t-tab-keylock-lookup.c",
+      cfile = "table/t-tab-keylock-lookup.c",
       opts = build.tab_helper_opts({ timeout = "20s" }),
       message = "M5 table KEYLOCK lookup filtering tests passed"
     },
@@ -178,7 +178,7 @@ return function(add)
       name = "m5_tab_newkey_monotonic",
       description = "owner-only monotonic shared table new-key publication",
       output = "lj_t-tab-newkey-monotonic",
-      cfile = "t-tab-newkey-monotonic.c",
+      cfile = "table/t-tab-newkey-monotonic.c",
       opts = build.tab_helper_opts({ timeout = "20s" }),
       message = "M5 monotonic shared table new-key tests passed"
     },
@@ -186,7 +186,7 @@ return function(add)
       name = "m5_tab_newkey_public",
       description = "public C API reads and writes during paused hash insertion",
       output = "lj_t-tab-newkey-public",
-      cfile = "t-tab-newkey-public.c",
+      cfile = "table/t-tab-newkey-public.c",
       opts = build.tab_helper_opts({ timeout = "20s" }),
       message = "M5 public shared table new-key tests passed"
     },
@@ -194,7 +194,7 @@ return function(add)
       name = "m5_tab_chain_order",
       description = "stable table-node/hash-chain ordering C fixture",
       output = "lj_t-tab-chain-order",
-      cfile = "t-tab-chain-order.c",
+      cfile = "table/t-tab-chain-order.c",
       opts = { timeout = "20s" },
       message = "M5 stable table-node/hash-chain ordering tests passed"
     },
@@ -202,7 +202,7 @@ return function(add)
       name = "m5_tab_node_publish",
       description = "table hash-vector publication C fixture",
       output = "lj_t-tab-node-publish",
-      cfile = "t-tab-node-publish.c",
+      cfile = "table/t-tab-node-publish.c",
       opts = build.gc2_test_helper_opts({ timeout = "20s" }),
       message = "M5 table hash-vector publication tests passed"
     },
@@ -210,7 +210,7 @@ return function(add)
       name = "m5_tab_nodehdr",
       description = "table hash-vector header C fixture",
       output = "lj_t-tab-nodehdr",
-      cfile = "t-tab-nodehdr.c",
+      cfile = "table/t-tab-nodehdr.c",
       opts = { timeout = "20s" },
       message = "M5 table hash-vector header tests passed"
     },
@@ -218,7 +218,7 @@ return function(add)
       name = "m5_tab_forward_filter",
       description = "table FORWARD value filtering C fixture",
       output = "lj_t-tab-forward-filter",
-      cfile = "t-tab-forward-filter.c",
+      cfile = "table/t-tab-forward-filter.c",
       opts = { timeout = "20s" },
       message = "M5 table FORWARD filtering tests passed"
     },
@@ -226,7 +226,7 @@ return function(add)
       name = "m5_tab_retire",
       description = "table hash-vector retirement C fixture",
       output = "lj_t-tab-retire",
-      cfile = "t-tab-retire.c",
+      cfile = "table/t-tab-retire.c",
       opts = build.tab_helper_opts({ timeout = "20s" }),
       message = "M5 table hash-vector retirement tests passed"
     },
@@ -234,7 +234,7 @@ return function(add)
       name = "m5_tab_resize_copy_helper",
       description = "table resize copy helper idempotence C fixture",
       output = "lj_t-tab-resize-copy-helper",
-      cfile = "t-tab-resize-copy-helper.c",
+      cfile = "table/t-tab-resize-copy-helper.c",
       opts = build.tab_helper_opts({ timeout = "20s" }),
       message = "M5 table resize copy helper tests passed"
     },
@@ -242,7 +242,7 @@ return function(add)
       name = "m5_tab_resize_descriptor",
       description = "persistent table resize descriptor identity fixture",
       output = "lj_t-tab-resize-descriptor",
-      cfile = "t-tab-resize-descriptor.c",
+      cfile = "table/t-tab-resize-descriptor.c",
       opts = build.tab_helper_opts({
         timeout = "20s",
         xcflags = resize_desc_flags,
@@ -254,7 +254,7 @@ return function(add)
       name = "m5_tab_capi_resize_stress",
       description = "public C API table setter stress across concurrent resize",
       output = "lj_t-tab-capi-resize-stress",
-      cfile = "t-tab-capi-resize-stress.c",
+      cfile = "table/t-tab-capi-resize-stress.c",
       opts = { timeout = "20s" },
       message = "M5 public C API table resize stress passed"
     }
@@ -265,10 +265,10 @@ return function(add)
     description = "table structural ownership is per-table",
     run = function(t)
       build.build_and_run_c(t, t:tmp("lj_t-tab-struct-owner"),
-                            "t-tab-struct-owner.c",
+                            "table/t-tab-struct-owner.c",
                             build.tab_helper_opts({ timeout = "20s" }))
       build.compile_and_run_c(t, t:tmp("lj_t-tab-resize-oom"),
-                              "t-tab-resize-oom.c", build.tab_helper_c_opts({
+                              "table/t-tab-resize-oom.c", build.tab_helper_c_opts({
         timeout = "20s", libs = { "-lm", "-ldl", "-pthread",
                                   "-Wl,--wrap=lj_arena_allocf" }
       }))
@@ -281,7 +281,7 @@ return function(add)
     description = "table.clear uses shared path during mt_entering",
     run = function(t)
       build.build_and_run_c(t, t:tmp("lj_t-tab-clear-entering"),
-                            "t-tab-clear-entering.c",
+                            "table/t-tab-clear-entering.c",
                             build.tab_helper_opts({ timeout = "20s" }))
       print("M5 table.clear mt_entering route passed")
     end
@@ -292,7 +292,7 @@ return function(add)
     description = "table.insert on a live array progresses past a paused structural owner",
     run = function(t)
       build.build_and_run_c(t, t:tmp("lj_t-table-insert-entering"),
-                            "t-table-insert-entering.c",
+                            "table/t-table-insert-entering.c",
                             build.tab_helper_opts({ timeout = "20s" }))
       print("M5 table.insert mt_entering route passed")
     end
@@ -304,7 +304,7 @@ return function(add)
     run = function(t)
       t:build(build.tab_helper_build_opts({ jobs = false, quiet = true }))
       build.compile_and_run_c(t, t:tmp("lj_t-tab-finreg-newkey-stale"),
-                              "t-tab-finreg-newkey-stale.c",
+                              "table/t-tab-finreg-newkey-stale.c",
                               build.tab_helper_c_opts({ timeout = "20s" }))
       print("M5 FINREG new-key stale-generation behavior passed")
     end
@@ -316,7 +316,7 @@ return function(add)
     run = function(t)
       t:build(build.tab_helper_build_opts({ jobs = false, quiet = true }))
       build.compile_and_run_c(t, t:tmp("lj_t-tab-next-snapshot"),
-                              "t-tab-next-snapshot.c",
+                              "table/t-tab-next-snapshot.c",
                               build.tab_helper_c_opts({ timeout = "20s" }))
       print("M5 table next snapshot behavior passed")
     end
@@ -341,7 +341,7 @@ return function(add)
       build.with_default_build_restore(t, function()
         build.clean_build(t, { quiet = true, xcflags = flags })
         local out = t:tmp("lj_t-meta-cdata-capture")
-        t:cc(out, { t:path("tests", "t-meta-cdata-capture.c") }, {
+        t:cc(out, { t:path("tests", "vm/t-meta-cdata-capture.c") }, {
           default_cflags = false,
           cflags = "-D_GNU_SOURCE -std=gnu11 -O2 -g -Wall -Wextra -Werror" ..
                    " -mcx16 " .. flags,
@@ -369,19 +369,19 @@ return function(add)
     {
       name = "m5_meta_cdata_capture_joff",
       description = "cdata method lifetime across collection, replacement and callbacks",
-      script = "t-meta-cdata-capture.lua",
+      script = "vm/t-meta-cdata-capture.lua",
       opts = { joff = true, timeout = "30s" }
     },
     {
       name = "m5_meta_cdata_capture",
       description = "cdata method lifetime with JIT enabled",
-      script = "t-meta-cdata-capture.lua",
+      script = "vm/t-meta-cdata-capture.lua",
       opts = { timeout = "30s" }
     },
     {
       name = "m5_tab_rooted_readers",
       description = "unpack and table.concat retain protected results across resize and GC",
-      script = "t-tab-rooted-readers.lua",
+      script = "table/t-tab-rooted-readers.lua",
       opts = {
 	timeout = os.getenv("LJ_M5_TAB_ROOTED_READER_TIMEOUT") or "40s",
 	env = {
@@ -394,14 +394,14 @@ return function(add)
     {
       name = "m5_gc2_weakmeta_bridge",
       description = "GC2-discovered weak metatable chains survive bridge sweep",
-      script = "t-gc2-weakmeta-bridge.lua",
+      script = "gc/t-gc2-weakmeta-bridge.lua",
       opts = { timeout = "20s" },
       message = "M5 GC2 weak metatable bridge passed"
     },
     {
       name = "m5_tab_resize_stress",
       description = "table resize forwarding stress across GC, traversal, length, weak clear, metatables, metamethod dispatch, and table-library shifts",
-      script = "t-tab-resize-stress.lua",
+      script = "table/t-tab-resize-stress.lua",
       opts = {
 	timeout = os.getenv("LJ_M5_TAB_RESIZE_STRESS_TIMEOUT") or "30s",
 	env = {
@@ -435,7 +435,7 @@ return function(add)
     {
       name = "m5_tab_resize_jit_stress",
       description = "traced table resize reads, stores, and iterator observers publish real JIT traces",
-      script = "t-tab-resize-stress.lua",
+      script = "table/t-tab-resize-stress.lua",
       opts = {
 	timeout = os.getenv("LJ_M5_TAB_RESIZE_JIT_TIMEOUT") or "30s",
 	env = {
@@ -468,7 +468,7 @@ return function(add)
     {
       name = "m5_tab_resize_weakfinjit_stress",
       description = "weak-key finalizer values survive resize-reader stress under GC2 workers",
-      script = "t-tab-resize-stress.lua",
+      script = "table/t-tab-resize-stress.lua",
       opts = {
 	timeout = os.getenv("LJ_M5_TAB_RESIZE_WEAKFINJIT_TIMEOUT") or "20s",
 	env = {
@@ -498,7 +498,7 @@ return function(add)
     {
       name = "m5_tab_resize_remote_stack_gc",
       description = "GC root scans preserve remote worker stack roots during traced table resize",
-      script = "t-tab-resize-stress.lua",
+      script = "table/t-tab-resize-stress.lua",
       opts = {
 	timeout = os.getenv("LJ_M5_TAB_RESIZE_REMOTE_STACK_TIMEOUT") or "20s",
 	env = {

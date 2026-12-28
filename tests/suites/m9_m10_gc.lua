@@ -43,10 +43,11 @@ local function assert_compare_error(label, result, needle)
         bench_csv.format_compare(result), 2)
 end
 
-local function write_mini_benchmark(t, path)
+local function write_mini_benchmark(path)
   write_file(path, table.concat({
     'print(string.format("%-18s %12s %10s", "benchmark", "total_s", "ns/op"))',
-    'print(string.format("%-18s %12.4f %10.2f", "mini_loop", 0.0001, 10.00))',
+    'local ns = jit.status() and 10 or 20',
+    'print(string.format("%-18s %12.4f %10.2f", "mini_loop", 0.0001, ns))',
     ""
   }, "\n"))
 end
@@ -105,219 +106,34 @@ end
 
 local function build_and_run_alloc_account(t)
   compile_and_run_c(t, t:tmp("lj_t-gc2-alloc-account-m10"),
-                    "t-gc2-alloc-account.c", { timeout = "20s" })
+                    "gc/t-gc2-alloc-account.c", { timeout = "20s" })
 end
 
 local function run_gc_stats(t)
   clean_build(t)
 
-  run_luajit_script_jit_modes(t, "t-gc-stats.lua")
+  run_luajit_script_jit_modes(t, "gc/t-gc-stats.lua")
   print("M9 GC stats behavior passed")
 end
 
-local function run_trace_hard_assist_cadence(t)
-  clean_build(t)
-
-  with_temp_paths(t, { "lj-gc2-hard-cadence.lua" }, function(script)
-    local luajit = shell_quote(t:path("src", "luajit"))
-    local lua_path = "LUA_PATH=" .. shell_quote(runtime.lua_path(t))
-    write_file(script, table.concat({
-      'local th = require"threading"',
-      'assert(jit and jit.status())',
-      'jit.opt.start("hotloop=1", "hotexit=1", "-sink")',
-      'local function run(n)',
-      '  local s = 0',
-      '  local i = 1',
-      '  while i <= n do',
-      '    local x = i',
-      '    local f = function() x = x + 1; return x end',
-      '    s = s + f()',
-      '    i = i + 1',
-      '  end',
-      '  return s',
-      'end',
-      'run(1000)',
-      'collectgarbage("collect")',
-      'local before = th.gcstats()',
-      'local result = run(100000)',
-      'local after = th.gcstats()',
-      'assert(result == 5000150000)',
-      'local allocated = after.alloc_total_bytes - before.alloc_total_bytes',
-      'local assists = after.assist_runs - before.assist_runs',
-      'assert(allocated > 4 * 1024 * 1024, allocated)',
-      'assert(assists <= 64, assists)',
-      'print("assist_delta=" .. assists .. " allocated=" .. allocated)',
-      'local unique_seed = 0',
-      'local function unique_keys(n)',
-      '  unique_seed = unique_seed + 1',
-      '  local prefix = "trace_unique_" .. unique_seed .. "_"',
-      '  local t = {}',
-      '  local i = 1',
-      '  while i <= n do',
-      '    t[prefix .. i] = i',
-      '    i = i + 1',
-      '  end',
-      '  return t, prefix',
-      'end',
-      'unique_keys(1000)',
-      'collectgarbage("collect")',
-      'local before_unique = th.gcstats()',
-      'local keep, prefix = unique_keys(40000)',
-      'local after_unique = th.gcstats()',
-      'assert(keep[prefix .. 40000] == 40000)',
-      'local worker_delta = after_unique.worker_runs - before_unique.worker_runs',
-      'local major_root_delta = after_unique.major_root_scans - before_unique.major_root_scans',
-      'assert(worker_delta <= 160, worker_delta)',
-      'assert(major_root_delta <= 32, major_root_delta)',
-      'print("unique_worker_delta=" .. worker_delta ..',
-      '      " unique_major_root_delta=" .. major_root_delta)',
-      'collectgarbage("collect")',
-      'collectgarbage("stop")',
-      'assert(collectgarbage("isrunning") == false)',
-      'local before_stopped = th.gcstats()',
-      'local stopped_keep, stopped_prefix = unique_keys(40000)',
-      'local after_stopped = th.gcstats()',
-      'assert(stopped_keep[stopped_prefix .. 40000] == 40000)',
-      'local stopped_cycles = after_stopped.cycle_requests - before_stopped.cycle_requests',
-      'local stopped_roots = after_stopped.major_root_scans - before_stopped.major_root_scans',
-      'assert(stopped_cycles == 0, stopped_cycles)',
-      'assert(stopped_roots == 0, stopped_roots)',
-      'collectgarbage("restart")',
-      'print("stopped_cycle_delta=" .. stopped_cycles ..',
-      '      " stopped_major_root_delta=" .. stopped_roots)',
-      ""
-    }, "\n"))
-    assert_command_output_contains(
-      lua_path .. " " .. luajit .. " " .. shell_quote(script),
-      "assist_delta=",
-      { timeout = "20s", stderr = true })
-  end)
-  print("M9 trace hard-assist cadence behavior passed")
-end
-
-local function run_fullgc_smr_reclaim(t)
-  clean_build(t)
-
-  with_temp_paths(t, { "lj-fullgc-smr-reclaim.lua" }, function(script)
-    local luajit = shell_quote(t:path("src", "luajit"))
-    local lua_path = "LUA_PATH=" .. shell_quote(runtime.lua_path(t))
-    write_file(script, table.concat({
-      'local th = require"threading"',
-      'assert(jit and jit.status())',
-      'local function churn(n)',
-      '  local t = {}',
-      '  for i = 1, n do t["fullgc_smr_" .. i] = i end',
-      'end',
-      'collectgarbage("collect")',
-      'local before = th.gcstats()',
-      'churn(20000)',
-      'for _ = 1, 5 do collectgarbage("collect") end',
-      'local after = th.gcstats()',
-      'local reclaim_runs = after.smr_reclaim_runs - before.smr_reclaim_runs',
-      'local reclaimed = after.smr_reclaimed - before.smr_reclaimed',
-      'local major_cycles = after.major_cycle_starts - before.major_cycle_starts',
-      'assert(major_cycles >= 5, "full GC did not run GC2 major cycles")',
-      'if reclaimed > 0 then',
-      '  assert(reclaim_runs > 0, "full GC reclaimed without a reclaim drain")',
-      '  local before_flush_kb = collectgarbage("count")',
-      '  jit.flush()',
-      '  local after_flush_kb = collectgarbage("count")',
-      '  assert(before_flush_kb - after_flush_kb < 512,',
-      '         "SMR-retired tables were left for a later safepoint")',
-      'end',
-      'print("smr_reclaimed_delta=" .. reclaimed .. " reclaim_runs_delta=" .. reclaim_runs)',
-      ""
-    }, "\n"))
-    assert_command_output_contains(
-      lua_path .. " " .. luajit .. " " .. shell_quote(script),
-      "smr_reclaimed_delta=",
-      { timeout = "20s", stderr = true })
-  end)
-  print("M9 full-GC SMR reclaim behavior passed")
-end
-
-local function run_newkey_barrier_scope(t)
-  clean_build(t)
-
-  with_temp_paths(t, { "lj-newkey-barrier-scope.lua" }, function(script)
-    local luajit = shell_quote(t:path("src", "luajit"))
-    local lua_path = "LUA_PATH=" .. shell_quote(runtime.lua_path(t))
-    write_file(script, table.concat({
-      'local th = require"threading"',
-      'local n = 12000',
-      'collectgarbage("collect")',
-      'local before = th.gcstats()',
-      'local t = {}',
-      'for i = 1, n do t["newkey_barrier_" .. i] = i end',
-      'local after_insert = th.gcstats()',
-      'local insert_ssb = after_insert.worker_ssb_converted - before.worker_ssb_converted',
-      'local insert_grey = after_insert.worker_grey_drained - before.worker_grey_drained',
-      'assert(insert_ssb < 1024, "fresh-key insert requeued the table via SSB")',
-      'assert(insert_grey < 1024, "fresh-key insert rescanned the table")',
-      'before = th.gcstats()',
-      'collectgarbage("collect")',
-      'local after_collect = th.gcstats()',
-      'local collect_grey = after_collect.worker_grey_drained - before.worker_grey_drained',
-      'assert(collect_grey < 4096, "full GC drained one table traversal per key")',
-      'print("insert_ssb=" .. insert_ssb .. " collect_grey=" .. collect_grey)',
-      ""
-    }, "\n"))
-    assert_command_output_contains(
-      lua_path .. " " .. luajit .. " " .. shell_quote(script),
-      "insert_ssb=",
-      { timeout = "20s", stderr = true })
-  end)
-  print("M9 fresh-key barrier scope behavior passed")
-end
-
-local function run_table_rescan_pressure(t)
-  clean_build(t)
-
-  with_temp_paths(t, { "lj-table-rescan-pressure.lua" }, function(script)
-    local luajit = shell_quote(t:path("src", "luajit"))
-    local lua_path = "LUA_PATH=" .. shell_quote(runtime.lua_path(t))
-    write_file(script, table.concat({
-      'local th = require"threading"',
-      'local rounds = 5',
-      'local n = 10000',
-      'local keep = {}',
-      'collectgarbage("collect")',
-      'local before = th.gcstats()',
-      'for r = 1, rounds do',
-      '  local t = {}',
-      '  local prefix = "table_rescan_pressure_" .. r .. "_"',
-      '  for i = 1, n do t[i] = prefix .. i end',
-      '  keep[r] = t',
-      'end',
-      'local mid = th.gcstats()',
-      'collectgarbage("collect")',
-      'local after = th.gcstats()',
-      'assert(keep[rounds][n] == "table_rescan_pressure_" .. rounds .. "_" .. n)',
-      'local build_ssb = mid.worker_ssb_converted - before.worker_ssb_converted',
-      'local total_ssb = after.worker_ssb_converted - before.worker_ssb_converted',
-      'local total_grey = after.worker_grey_drained - before.worker_grey_drained',
-      'assert(total_ssb < 4096, "table stores flooded SSB: " .. total_ssb)',
-      'assert(total_grey < 4096, "table stores flooded grey rescans: " .. total_grey)',
-      'print("table_rescan_build_ssb=" .. build_ssb ..',
-      '      " total_ssb=" .. total_ssb .. " total_grey=" .. total_grey)',
-      ""
-    }, "\n"))
-    assert_command_output_contains(
-      lua_path .. " " .. luajit .. " " .. shell_quote(script),
-      "table_rescan_build_ssb=",
-      { timeout = "20s", stderr = true })
-  end)
-  print("M9 active table rescan pressure behavior passed")
+local function gc_probe(script, marker)
+  return function(t)
+    clean_build(t)
+    local cmd = "LUA_PATH=" .. shell_quote(runtime.lua_path(t)) .. " " ..
+                shell_quote(t:path("src", "luajit")) .. " " ..
+                shell_quote(t:path("tests", "gc", script))
+    assert_command_output_contains(cmd, marker, { timeout = "20s", stderr = true })
+  end
 end
 
 local function run_bench_smoke(t)
   clean_build(t)
 
-  luajit_script(t, "t-threading-api.lua")
+  luajit_script(t, "threading/t-threading-api.lua")
 
   local luajit = shell_quote(t:path("src", "luajit"))
-  local bench_mt = shell_quote(t:path("aux", "bench", "bench_mt.lua"))
-  local bench_lua = shell_quote(t:path("aux", "bench", "bench.lua"))
+  local bench_mt = shell_quote(t:path("bench", "bench_mt.lua"))
+  local bench_lua = shell_quote(t:path("bench", "bench.lua"))
   assert_command_output_all_contains(
     "BENCH_SCALE=0.0001 " .. luajit .. " " .. bench_mt ..
       " 1 chan_pingpong",
@@ -328,7 +144,7 @@ local function run_bench_smoke(t)
     { "chan_pingpong", "ops/s" })
   assert_command_output_contains(
     "BENCH_SCALE=0.0001 BENCH_THREADS='1 2' BENCH_FILTER=arith-MT " ..
-      shell_quote(t:path("aux", "bench", "run.sh")) .. " scaling " .. luajit,
+      shell_quote(t:path("bench", "run.sh")) .. " scaling " .. luajit,
     "weak_bridge_skipped=")
   assert_command_output_all_contains(
     "BENCH_SCALE=0.05 " .. luajit .. " -joff " .. bench_lua ..
@@ -346,9 +162,9 @@ end
 local function run_bench_regression(t)
   clean_build(t)
 
-  local base = t:path("bench", "baseline_372b369b9afd_.csv")
-  local base_csv = t:read(base)
-  assert_compare_ok("pinned baseline self-compare",
+  local base_csv = bench_csv.baseline_csv_from_text(
+    "first 1 10\nsecond 1 20\n", "first 1 50\nsecond 1 40\n")
+  assert_compare_ok("baseline self-compare",
                     bench_csv.compare(base_csv, base_csv))
 
   local bad_csv = rewrite_benchmark_csv(base_csv, function(cols)
@@ -417,7 +233,7 @@ local function run_bench_regression(t)
   with_temp_paths(t, { "lj-bench-mini.lua" },
     function(mini)
       local luajit = shell_quote(t:path("src", "luajit"))
-      write_mini_benchmark(t, mini)
+      write_mini_benchmark(mini)
       local jit_out = capture_command(luajit .. " " .. shell_quote(mini),
                                       { timeout = "20s" })
       local interp_out = capture_command(luajit .. " -joff " .. shell_quote(mini),
@@ -427,6 +243,10 @@ local function run_bench_regression(t)
                         bench_csv.compare(mini_csv, mini_csv))
       assert_compare_ok("generated mini raw benchmark self-compare",
                         bench_csv.compare_bench_text(jit_out, jit_out))
+      local interp = bench_driver.compare_bins(t:path("src", "luajit"),
+        t:path("src", "luajit"), mini, { column = "interp_ns_per_op" })
+      assert(interp.rows[1].baseline == 20 and interp.rows[1].current == 20,
+             "interpreter comparison must launch both binaries with -joff")
       assert_compare_ok("direct Lua driver binary self-compare",
                         bench_driver.compare_bins(t:path("src", "luajit"),
                                                   t:path("src", "luajit"),
@@ -447,9 +267,9 @@ local function run_bench_regression(t)
     local cli = shell_quote(t:path("bench", "bench_csv_cli.lua"))
     local run_baseline = shell_quote(t:path("bench", "run_baseline.sh"))
     local compare_baseline = shell_quote(t:path("bench", "compare_baseline.sh"))
-    local aux_run = shell_quote(t:path("aux", "bench", "run.sh"))
+    local aux_run = shell_quote(t:path("bench", "run.sh"))
 
-    write_mini_benchmark(t, mini)
+    write_mini_benchmark(mini)
     write_file(jit_txt, capture_command(luajit .. " " .. shell_quote(mini),
                                         { timeout = "20s" }))
     write_file(interp_txt,
@@ -522,13 +342,12 @@ local function run_bench_stock_compare(t)
     return
   end
 
-  local bench_lua = t:path("aux", "bench", "bench.lua")
+  local bench_lua = t:path("bench", "bench.lua")
   local filters = os.getenv("LJ_BENCH_STOCK_FILTERS") or
     "arith_loop fib30 tab_hash_write tab_store_existing " ..
     "tab_insert_newkey alloc_tables closures_upval"
-  -- The b1.2.0 comparison is a catastrophic-cliff guard, not a parity gate.
-  -- Ordinary multi-x gaps remain visible in the output and are b1.2.1 debt;
-  -- only regressions on the scale of roughly 100x fail by default.
+  -- This smoke check reports every ratio. Set LJ_BENCH_STOCK_MAX for a
+  -- stricter threshold on a dedicated benchmark machine.
   local max = tonumber(os.getenv("LJ_BENCH_STOCK_MAX") or
                        os.getenv("BENCH_GEOMEAN_MAX") or "100.0")
   local timeout = os.getenv("LJ_BENCH_STOCK_TIMEOUT") or "60s"
@@ -568,7 +387,7 @@ end
 local function run_generational(t)
   clean_build(t)
 
-  run_luajit_script_jit_modes(t, "t-gc-generational-mode.lua")
+  run_luajit_script_jit_modes(t, "gc/t-gc-generational-mode.lua")
   build_and_run_alloc_account(t)
   print("M10 generational mode behavior passed")
 end
@@ -604,7 +423,7 @@ return function(add)
       local flags = "-DLJ_ARENA_TEST_HELPERS -DLUA_USE_ASSERT"
       build.with_default_build_restore(t, function()
         build.build_and_run_c(t, t:tmp("lj_t-gc2-stats-arenas"),
-                              "t-gc2-stats-arenas.c", {
+                              "gc/t-gc2-stats-arenas.c", {
           clean = true,
           xcflags = flags,
           cflags = flags,
@@ -617,25 +436,25 @@ return function(add)
   add({
     name = "m9_trace_hard_assist_cadence",
     description = "trace allocation hard-assist cadence behavior",
-    run = run_trace_hard_assist_cadence
+    run = gc_probe("t-gc-trace-hard-assist-cadence.lua", "assist_delta=")
   })
 
   add({
     name = "m9_fullgc_smr_reclaim",
     description = "full GC drains SMR-retired side tables",
-    run = run_fullgc_smr_reclaim
+    run = gc_probe("t-gc-fullgc-smr-reclaim.lua", "smr_reclaimed_delta=")
   })
 
   add({
     name = "m9_newkey_barrier_scope",
     description = "fresh hash-key barrier does not requeue the whole table",
-    run = run_newkey_barrier_scope
+    run = gc_probe("t-gc-newkey-barrier-scope.lua", "insert_ssb=")
   })
 
   add({
     name = "m9_table_rescan_pressure",
     description = "active table rescans are coalesced while stores continue",
-    run = run_table_rescan_pressure
+    run = gc_probe("t-gc-table-rescan-pressure.lua", "table_rescan_build_ssb=")
   })
 
   add({

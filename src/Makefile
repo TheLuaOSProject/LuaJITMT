@@ -109,12 +109,8 @@ XCFLAGS=
 # with "make clean", followed by "make".
 # Note that most of these are NOT suitable for benchmarking or release mode!
 #
-# Use the system provided memory allocator (realloc) instead of the
-# bundled memory allocator. This is slower, but sometimes helpful for
-# debugging. This option cannot be enabled on x64 without GC64, since
-# realloc usually doesn't return addresses in the right address range.
-# OTOH this option is mandatory for Valgrind's memcheck tool on x64 and
-# the only way to get useful results from it for all other architectures.
+# Use realloc for arena backing storage on targets that support host
+# allocators. The GC still manages all Lua objects in arenas.
 #XCFLAGS+= -DLUAJIT_USE_SYSMALLOC
 #
 # This define is required to run LuaJIT under Valgrind. The Valgrind
@@ -222,22 +218,24 @@ TARGET_ASHLDFLAGS= $(LDOPTIONS) $(TARGET_XSHLDFLAGS) $(TARGET_FLAGS) $(TARGET_SH
 TARGET_ALIBS= $(TARGET_XLIBS) $(LIBS) $(TARGET_LIBS)
 
 TARGET_TESTARCH:=$(shell $(TARGET_CC) $(TARGET_TCFLAGS) -E lj_arch.h -dM)
-ifneq (,$(findstring LJ_TARGET_X64 ,$(TARGET_TESTARCH)))
+# Match the enabled definition. A feature macro can mention LJ_TARGET_X64
+# in its expression even when the compiler is targeting ARM64.
+ifneq (,$(findstring LJ_TARGET_X64 1,$(TARGET_TESTARCH)))
   TARGET_LJARCH= x64
 else
-ifneq (,$(findstring LJ_TARGET_X86 ,$(TARGET_TESTARCH)))
+ifneq (,$(findstring LJ_TARGET_X86 1,$(TARGET_TESTARCH)))
   TARGET_LJARCH= x86
 else
-ifneq (,$(findstring LJ_TARGET_ARM ,$(TARGET_TESTARCH)))
+ifneq (,$(findstring LJ_TARGET_ARM 1,$(TARGET_TESTARCH)))
   TARGET_LJARCH= arm
 else
-ifneq (,$(findstring LJ_TARGET_ARM64 ,$(TARGET_TESTARCH)))
+ifneq (,$(findstring LJ_TARGET_ARM64 1,$(TARGET_TESTARCH)))
   ifneq (,$(findstring __AARCH64EB__ ,$(TARGET_TESTARCH)))
     TARGET_ARCH= -D__AARCH64EB__=1
   endif
   TARGET_LJARCH= arm64
 else
-ifneq (,$(findstring LJ_TARGET_PPC ,$(TARGET_TESTARCH)))
+ifneq (,$(findstring LJ_TARGET_PPC 1,$(TARGET_TESTARCH)))
   ifneq (,$(findstring LJ_LE 1,$(TARGET_TESTARCH)))
     TARGET_ARCH= -DLJ_ARCH_ENDIAN=LUAJIT_LE
   else
@@ -245,11 +243,11 @@ ifneq (,$(findstring LJ_TARGET_PPC ,$(TARGET_TESTARCH)))
   endif
   TARGET_LJARCH= ppc
 else
-ifneq (,$(findstring LJ_TARGET_MIPS ,$(TARGET_TESTARCH)))
+ifneq (,$(findstring LJ_TARGET_MIPS 1,$(TARGET_TESTARCH)))
   ifneq (,$(findstring MIPSEL ,$(TARGET_TESTARCH)))
     TARGET_ARCH= -D__MIPSEL__=1
   endif
-  ifneq (,$(findstring LJ_TARGET_MIPS64 ,$(TARGET_TESTARCH)))
+  ifneq (,$(findstring LJ_TARGET_MIPS64 1,$(TARGET_TESTARCH)))
     TARGET_LJARCH= mips64
   else
     TARGET_LJARCH= mips
@@ -520,7 +518,7 @@ LJCORE_O= lj_assert.o lj_gc.o lj_gc2.o lj_safepoint.o lj_err.o lj_char.o lj_bc.o
 	  lj_asm.o lj_trace.o lj_gdbjit.o \
 	  lj_ctype.o lj_cdata.o lj_cconv.o lj_ccall.o lj_ccallback.o \
 	  lj_carith.o lj_clib.o lj_cparse.o \
-	  lj_lib.o lj_alloc.o lib_aux.o \
+	  lj_lib.o lib_aux.o \
 	  $(LJLIB_O) lib_init.o
 
 LJVMCORE_O= $(LJVM_O) $(LJCORE_O)
@@ -538,8 +536,8 @@ ALL_T= $(LUAJIT_T) $(LUAJIT_A) $(LUAJIT_SO) $(HOST_T)
 ALL_HDRGEN= lj_bcdef.h lj_ffdef.h lj_libdef.h lj_recdef.h lj_folddef.h \
 	    host/buildvm_arch.h luajit.h
 ALL_GEN= $(LJVM_S) $(ALL_HDRGEN) luajit_relver.txt $(LIB_VMDEFP)
-WIN_RM= *.obj *.lib *.exp *.dll *.exe *.manifest *.pdb *.ilk
-ALL_RM= $(ALL_T) $(ALL_GEN) *.o host/*.o $(WIN_RM)
+WIN_RM= *.obj *.lib *.exp *.dll *.exe *.manifest *.pdb *.ilk libluajit-5.1.dll.a
+ALL_RM= $(ALL_T) $(ALL_GEN) *.o host/*.o $(WIN_RM) .lj-test-build-signature
 
 ##############################################################################
 # Build mode handling.
@@ -637,19 +635,20 @@ libbc:
 	./$(LUAJIT_T) host/genlibbc.lua -o host/buildvm_libbc.h $(LJLIB_C)
 	$(MAKE) all
 
-depend:
-	@for file in $(ALL_HDRGEN); do \
-	  test -f $$file || touch $$file; \
-	  done
-	@$(HOST_CC) $(HOST_ACFLAGS) -MM *.c host/*.c | \
+# Preprocess the runtime with the target's actual ABI and unwind flags.
+# Publish only a complete dependency file, even if preprocessing fails.
+depend: $(ALL_HDRGEN)
+	@set -e; \
+	  trap '$(HOST_RM) Makefile.dep.raw Makefile.dep.tmp' EXIT; \
+	  $(TARGET_CC) $(TARGET_ACFLAGS) -MM *.c >Makefile.dep.raw; \
+	  $(HOST_CC) $(HOST_ACFLAGS) -MM host/*.c >>Makefile.dep.raw; \
 	  sed -e "s| [^ ]*/dasm_\S*\.h||g" \
 	      -e "s|^\([^l ]\)|host/\1|" \
 	      -e "s| lj_target_\S*\.h| lj_target_*.h|g" \
 	      -e "s| lj_emit_\S*\.h| lj_emit_*.h|g" \
-	      -e "s| lj_asm_\S*\.h| lj_asm_*.h|g" >Makefile.dep
-	@for file in $(ALL_HDRGEN); do \
-	  test -s $$file || $(HOST_RM) $$file; \
-	  done
+	      -e "s| lj_asm_\S*\.h| lj_asm_*.h|g" \
+	      Makefile.dep.raw >Makefile.dep.tmp; \
+	  mv Makefile.dep.tmp Makefile.dep
 
 .PHONY: default all amalg clean libbc depend
 
@@ -742,6 +741,7 @@ include Makefile.dep
 
 $(LUAJIT_A): $(LJVMCORE_O)
 	$(E) "AR        $@"
+	$(Q)$(HOST_RM) $@
 	$(Q)$(TARGET_AR) $@ $(LJVMCORE_O)
 
 # The shared library links the dynamic object set directly.  Keep these as real

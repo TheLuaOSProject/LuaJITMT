@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Threading Library</title>
+<meta charset="utf-8">
+<meta name="Copyright" content="Copyright (C) 2005-2026">
+<meta name="Language" content="en">
+<link rel="stylesheet" type="text/css" href="bluequad.css" media="screen">
+<link rel="stylesheet" type="text/css" href="bluequad-print.css" media="print">
+</head>
+<body>
+<div id="site">
+<a href="https://luajit.org"><span>Lua<span id="logo">JIT</span></span></a>
+</div>
+<div id="head">
+<h1>Threading Library</h1>
+</div>
+<div id="nav">
+<ul><li>
+<a href="luajit.html">LuaJIT</a>
+<ul><li>
+<a href="https://luajit.org/download.html">Download <span class="ext">&raquo;</span></a>
+</li><li>
+<a href="install.html">Installation</a>
+</li><li>
+<a href="running.html">Running</a>
+</li></ul>
+</li><li>
+<a href="extensions.html">Extensions</a>
+<ul><li>
+<a href="ext_ffi.html">FFI Library</a>
+<ul><li>
+<a href="ext_ffi_tutorial.html">FFI Tutorial</a>
+</li><li>
+<a href="ext_ffi_api.html">ffi.* API</a>
+</li><li>
+<a href="ext_ffi_semantics.html">FFI Semantics</a>
+</li></ul>
+</li><li>
+<a class="current" href="ext_threading.html">Threading</a>
+</li><li>
+<a href="ext_buffer.html">String Buffers</a>
+</li><li>
+<a href="ext_jit.html">jit.* Library</a>
+</li><li>
+<a href="ext_c_api.html">Lua/C API</a>
+</li><li>
+<a href="ext_profiler.html">Profiler</a>
+</li></ul>
+</li><li>
+<a href="https://luajit.org/status.html">Status <span class="ext">&raquo;</span></a>
+</li><li>
+<a href="https://luajit.org/faq.html">FAQ <span class="ext">&raquo;</span></a>
+</li><li>
+<a href="https://luajit.org/list.html">Mailing List <span class="ext">&raquo;</span></a>
+</li></ul>
+</div>
+<div id="main">
+<p>
+LuaJIT-MT adds <tt>require("threading")</tt>. A worker runs a Lua function on
+an OS thread with its own Lua stack and access to the same heap. Arguments,
+upvalues, return values and messages can all refer to shared objects.
+</p>
+<pre class="code">
+local th = require("threading")
+local queue = th.channel(1)
+local worker = th.spawn(function(q)
+  local value, received = q:recv()
+  assert(received)
+  value.answer = value.input + 1
+  return value
+end, queue)
+
+local item = { input = 41 }
+assert(queue:send(item))
+local ok, value = worker:join()
+assert(ok, value)
+assert(value == item and item.answer == 42)
+</pre>
+<p>
+In this example the sender waits for the worker to finish before reading
+the result. Sending a table does not copy it. Other references can still
+change it. A sequence such as <tt>t.n = t.n + 1</tt> can lose updates if
+two workers read the same initial value.
+</p>
+
+<h2 id="workers">Workers</h2>
+<h3><tt>threading.spawn(fn [,arg...])</tt></h3>
+<p>
+Starts a worker that calls <tt>fn</tt> with the supplied arguments. The
+returned handle keeps the results available for later joins. Dropping
+the handle does not cancel a running worker.
+</p>
+<h3><tt>threading.current()</tt></h3>
+<p>
+Returns the calling thread's handle. Use <tt>handle:id()</tt> for its
+numeric identifier and <tt>handle:running()</tt> to query its state.
+</p>
+<h3><tt>handle:join([timeout])</tt></h3>
+<p>
+Waits for completion. Success returns <tt>true</tt> followed by every
+result, including embedded <tt>nil</tt> values. Failure returns
+<tt>false</tt> and the worker's error object. A timeout returns
+<tt>nil, "timeout"</tt>. You can join the same worker again. Joining
+yourself without a timeout raises an error.
+</p>
+
+<h2 id="channels">Channels</h2>
+<p>
+Timeouts for joins, sends and receives are in seconds. Omit the timeout
+to wait, or supply zero for an immediate attempt. Check both return values
+when receiving, since <tt>nil</tt> is a valid message.
+</p>
+<h3><tt>threading.channel([capacity])</tt></h3>
+<p>
+Creates a channel. A positive capacity permits buffered messages. The
+default capacity of zero pairs each send with a receiver.
+</p>
+<h3><tt>channel:send(value [,timeout])</tt></h3>
+<p>
+Returns <tt>true</tt> on success or <tt>nil, "timeout"</tt> if the wait
+expires. Sending on a closed channel raises an error.
+</p>
+<h3><tt>channel:recv([timeout])</tt></h3>
+<p>
+Returns <tt>value, true</tt> when a message is available,
+<tt>nil, "timeout"</tt> on timeout, or <tt>nil, false</tt> after the
+closed channel drains.
+</p>
+<h3><tt>channel:peek()</tt></h3>
+<p>
+Checks for a message without removing it. Returns <tt>value, true</tt>
+or <tt>nil, false</tt>. Another receiver may take the message immediately.
+</p>
+<h3><tt>channel:close()</tt></h3>
+<p>
+Closes the channel and wakes pending senders and receivers.
+</p>
+
+<h2 id="coordination">Coordination and timing</h2>
+<p>
+<tt>threading.mutex()</tt> creates an unlocked mutex. Call
+<tt>m:lock()</tt> to wait for it or <tt>m:trylock()</tt> for a boolean
+result without waiting. A successful acquisition requires a matching
+<tt>m:unlock()</tt>, including on error paths. Keep critical sections short.
+</p>
+<p>
+<tt>threading.fence()</tt> issues a memory fence. A fence alone cannot
+make a multi-step update atomic. <tt>threading.cpucount()</tt> reports
+the CPU count. <tt>threading.now()</tt> reads the monotonic clock in
+seconds, or returns <tt>nil</tt> if unavailable. Use
+<tt>threading.sleep(seconds)</tt> to suspend the caller.
+</p>
+
+<h2 id="gc">Collector controls</h2>
+<p>
+<tt>threading.gcworkers([count])</tt> reads or sets the number of background
+collector workers. Zero leaves collection to mutators.
+<tt>threading.gcmode([mode])</tt> reads or requests
+<tt>"incremental"</tt> or <tt>"generational"</tt> collection. Both
+setters return the previous setting. These settings concern the whole heap.
+</p>
+<p>
+<tt>threading.gcstats()</tt> returns a table of diagnostic counters.
+Fields such as <tt>total_bytes</tt> can change while the table is built.
+The counters describe implementation work and may change as the collector
+evolves.
+</p>
+
+<h2 id="native">Native code</h2>
+<p>
+Keep a Lua stack under one caller's control. Separate C API operations
+on one stack can interfere with each other. Native libraries and memory
+accessed through FFI pointers retain their own lifetime and synchronization
+requirements. A Lua reference to a pointer does not keep the pointed-to
+memory alive.
+</p>
+<br class="flush">
+</div>
+<div id="foot">
+<hr class="hide">
+Copyright &copy; 2005-2026
+<span class="noprint">
+&middot;
+<a href="contact.html">Contact</a>
+</span>
+</div>
+</body>
+</html>

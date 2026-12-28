@@ -1,5 +1,5 @@
 /*
-** Per-OS-thread state block scaffolding for LuaJIT-MT.
+** Per-OS-thread state and registration for LuaJIT-MT.
 ** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 */
 
@@ -736,7 +736,7 @@ void lj_tg_attach(global_State *g, TGState *tg)
   lj_tg_poll_store_rlx(tg, 0);
   lj_tg_profile_request_store_rlx(tg, 0);
   lj_tg_reqmask_store_rlx(tg, 0);
-  tg_adopt_gc2_phase(g, tg);  /* 09 section 9.3 attach catch-up scaffold. */
+  tg_adopt_gc2_phase(g, tg);  /* Join the collection already in progress. */
   tg_attach_catchup(g, tg);
   tg_hotcount_test_pause_after_catchup();
   lj_tg_flags_and_rlx(tg, (uint8_t)~TGF_DEAD);

@@ -1,5 +1,5 @@
 /*
-** Concurrent GC scaffold.
+** Concurrent marking, sweeping and finalization.
 ** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 */
 
@@ -11175,11 +11175,8 @@ int lj_gc2_mark_proto_for_pc(global_State *g, const BCIns *pc)
   ** minor/major mark plane merely because a diagnostic caller resolves a PC. */
   if (gc2_phase_acq(g) == LJ_GC2_IDLE)
     return 1;
-  /* Custom lua_Alloc storage is temporarily outside GC2 reclamation. Treat a
-  ** well-formed pointer as retained without probing arena-aligned metadata;
-  ** notes/archive/pre-aarch64/lua-alloc-temporarily-disabled-2026-07-10.md
-  ** documents this boundary.
-  */
+  /* A non-arena allocation has no aligned header to probe. Host-backed
+  ** arenas use the same metadata as internally mapped arenas. */
   if (la_load32_acq(&g->allocf_arena) == 0)
     return 1;
   a = lj_arena_of(pc);
@@ -15562,7 +15559,7 @@ static uint32_t gc2_drain_ssb_owned(global_State *g)
       break;
   }
   if (total)
-    gc2_worker_runs_add(g, 1);  /* Temporary single-worker scaffold. */
+    gc2_worker_runs_add(g, 1);
   return converted;
 }
 
@@ -18222,10 +18219,8 @@ static int gc2_retain_candidate_status(global_State *g, GCobj *o,
     goto done;
   }
   if (la_load32_acq(&g->allocf_arena) == 0) {
-    /* Custom lua_Alloc is intentionally outside the current GC2 retention
-    ** tranche. Preserve the temporary compatibility behavior documented in
-    ** notes/archive/pre-aarch64/lua-alloc-temporarily-disabled-2026-07-10.md.
-    */
+    /* Without arena metadata, validate the object tag and cdata base
+    ** directly. Only arena bodies participate in bitmap reclamation. */
     base = o;
     gct = (uint32_t)la_load8_acq(&o->gch.gct);
 #if LJ_HASFFI
@@ -19817,8 +19812,7 @@ static GC2TabProofResult gc2_traverse_tab_rec(
   if (LJ_UNLIKELY(ffi_fin < 0))
     goto retry_scan;
   if (record_weak)
-    weak_recorded = gc2_note_weak_table(
-      g, t, weak);  /* 05 section 5.8 discovery scaffold. */
+    weak_recorded = gc2_note_weak_table(g, t, weak);
   if (!weak_recorded)
     goto retry_scan;  /* PENDING remains the durable weak follow-up identity. */
   if (array)

@@ -591,7 +591,7 @@ static LJ_AINLINE void lj_gc_barrierobjtv_(lua_State *L, GCobj *p,
 LJ_FUNC void lj_gc_pubtabkey_(lua_State *L, GCtab *t, cTValue *key);
 
 /*
-** M5 publication wrappers. Callers use these GC2 barriers when publishing
+** Shared-value publication wrappers. Callers use these GC2 barriers when publishing
 ** references that can be observed by another thread or concurrent traversal.
 */
 #define lj_gc_pubtab(L, t) \

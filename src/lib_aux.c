@@ -301,11 +301,6 @@ static int error_finalizer(lua_State *L)
 #endif
 
 #ifdef LUAJIT_USE_SYSMALLOC
-
-#if LJ_64 && !LJ_GC64 && !defined(LUAJIT_USE_VALGRIND)
-#error "Must use builtin allocator for 64 bit target"
-#endif
-
 static void *mem_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
 {
   (void)ud;
@@ -317,32 +312,14 @@ static void *mem_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
     return realloc(ptr, nsize);
   }
 }
+#endif
 
 LUALIB_API lua_State *luaL_newstate(void)
 {
+#ifdef LUAJIT_USE_SYSMALLOC
   lua_State *L = lua_newstate(mem_alloc, NULL);
-  if (L) {
-    panicf_store(G(L), panic);
-#ifndef LUAJIT_DISABLE_VMEVENT
-    luaL_findtable(L, LUA_REGISTRYINDEX, LJ_VMEVENTS_REGKEY, LJ_VMEVENTS_HSIZE);
-    lua_pushcfunction(L, error_finalizer);
-    lua_rawseti(L, -2, VMEVENT_HASH(LJ_VMEVENT_ERRFIN));
-    vmevmask_store_rel(G(L), VMEVENT_MASK(LJ_VMEVENT_ERRFIN));
-    L->top--;
-#endif
-  }
-  return L;
-}
-
 #else
-
-LUALIB_API lua_State *luaL_newstate(void)
-{
-  lua_State *L;
-#if LJ_64 && !LJ_GC64
-  L = lj_state_newstate(LJ_ALLOCF_INTERNAL, NULL);
-#else
-  L = lua_newstate(LJ_ALLOCF_INTERNAL, NULL);
+  lua_State *L = lua_newstate(LJ_ALLOCF_INTERNAL, NULL);
 #endif
   if (L) {
     panicf_store(G(L), panic);
@@ -356,14 +333,3 @@ LUALIB_API lua_State *luaL_newstate(void)
   }
   return L;
 }
-
-#if LJ_64 && !LJ_GC64
-LUA_API lua_State *lua_newstate(lua_Alloc f, void *ud)
-{
-  UNUSED(f); UNUSED(ud);
-  fputs("Must use luaL_newstate() for 64 bit target\n", stderr);
-  return NULL;
-}
-#endif
-
-#endif

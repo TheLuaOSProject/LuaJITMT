@@ -41,7 +41,7 @@ jobs:
           make -C src -j2 CC=clang XCFLAGS="$checks" \
             TARGET_CFLAGS=-ftrivial-auto-var-init=pattern BUILDMODE=static
           tools/ci/linux_x64_shared.sh
-          clang -O2 -mcx16 $checks -Isrc tests/t-lockless-progress-metrics.c \
+          clang -O2 -mcx16 $checks -Isrc tests/threading/t-lockless-progress-metrics.c \
             src/libluajit.a -lm -ldl -pthread -o "$RUNNER_TEMP/lj-progress"
           timeout 30 "$RUNNER_TEMP/lj-progress"
       - name: Check the Linux runtime with UndefinedBehaviorSanitizer
@@ -72,7 +72,7 @@ jobs:
             TARGET_CFLAGS="$instrument" TARGET_LDFLAGS='-fsanitize=thread -no-pie'
           for name in t-tgregistry-slot t-vm-return-shutdown t-tg-auto-reap; do
             gcc -O2 -g -mcx16 $checks $instrument -no-pie -Isrc \
-              "tests/$name.c" src/libluajit.a -lm -ldl -pthread -o "$RUNNER_TEMP/$name"
+              "tests/threading/$name.c" src/libluajit.a -lm -ldl -pthread -o "$RUNNER_TEMP/$name"
           done
           timeout 90 "$RUNNER_TEMP/t-tgregistry-slot"
           timeout 60 "$RUNNER_TEMP/t-vm-return-shutdown"
@@ -108,21 +108,9 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - name: Allow sparse checkout around reserved benchmark paths
-        shell: pwsh
-        run: |
-          git config --global core.protectNTFS false
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          sparse-checkout-cone-mode: false
-          # Git for Windows refuses to materialize paths with reserved DOS
-          # device names. The benchmark-only aux/ tree is not needed by the
-          # native Windows platform build/run smoke, so exclude it at checkout
-          # while keeping the rest of the source tree complete.
-          sparse-checkout: |
-            /*
-            !/aux/
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64

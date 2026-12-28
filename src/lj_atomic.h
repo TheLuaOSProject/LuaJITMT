@@ -1,15 +1,13 @@
 /*
 ** lj_atomic.h — atomics layer for LuaJIT-MT.
-** Normative implementation of 02_memory_model.md §2.6.
-** Drop into src/ unmodified at milestone M1.
 **
 ** Conventions:
 **  - operates on PLAIN types (uint8_t/uint32_t/uint64_t/void*), not
 **    _Atomic, so struct layouts stay identical to upstream;
 **  - suffix = memory order: _rlx relaxed, _acq acquire, _rel release,
 **    _seq seq_cst;
-**  - every call site must carry a comment naming the invariant (I-n)
-**    or doc section that justifies its ordering.
+**  - document the publication or lifetime invariant at the call site.
+**    See lj_mtfields.md for shared field ownership and ordering.
 */
 #ifndef _LJ_ATOMIC_H
 #define _LJ_ATOMIC_H

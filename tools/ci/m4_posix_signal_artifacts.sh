@@ -126,7 +126,7 @@ grep -F 'XOg_CMP|REX_64' "$root/src/lj_asm_x86.h" >/dev/null
 static_fixture="$tmpdir/static-main"
 "${CC:-cc}" -std=gnu11 -O2 -mcx16 -static \
   -DLJ_THR_SIGNAL_TEST_HELPERS -DLJ_PROFILE_TIMER_TEST_HELPERS \
-  -I"$root/src" "$root/tests/t-posix-signal-safety.c" \
+  -I"$root/src" "$root/tests/profile/t-posix-signal-safety.c" \
   "$root/src/libluajit.a" -lm -ldl -pthread -o "$static_fixture"
 "${TIMEOUT:-timeout}" 30s "$static_fixture" >/dev/null
 

@@ -1277,7 +1277,7 @@ static int tab_freeze_forward(lua_State *L, GCtab *t, int weak,
     */
     tab_resize_pub_value(L, t, weak, key, oldp);
     if (lj_tv_cas(slot, oldp, &forward))
-      return 1;  /* M5: old slot ownership moved to its next generation. */
+      return 1;  /* Old slot ownership moved to its next generation. */
     lj_tab_wait_no_l();
   }
 }

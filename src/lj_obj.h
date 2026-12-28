@@ -2009,7 +2009,7 @@ typedef struct GC2State {
   uint8_t jit_poll_pad[3];
   uint8_t hookmask;
 #else
-  uint32_t phase;	/* LJ_GC2_*; authoritative scaffold phase. */
+  uint32_t phase;	/* Current LJ_GC2_* collector phase. */
 #endif
   uint32_t jit_phase_gate;  /* Native trace entry admitted by GC2. */
   uint32_t cycle;	/* Monotonically increasing color-GC cycle id. */
@@ -2130,7 +2130,7 @@ typedef struct GC2State {
   uint32_t gcpause_pct;	/* GC2 pacing percentage. */
   uint32_t assist_shift;  /* Bounded assist work is 1 << shift. */
   uint32_t assist_active;  /* Nonblocking owner token for mark assists. */
-  uint32_t generational;  /* M10: requested generational mode. */
+  uint32_t generational;  /* Requested generational mode. */
   GCRef *grey_stack;	/* GC2 grey work deque ring. */
   MSize grey_capacity;	/* Allocated grey deque slots. */
   uint32_t sweep_owner_next_tid;  /* Worker-owned sweep scheduling hint. */
@@ -2390,7 +2390,7 @@ typedef struct global_State {
   uint32_t thread_gcprep_pending;  /* Reserved/queued terminal destructors. */
   lua_State *threading_states;  /* All non-main lua_State objects. */
   lua_State *thread_gcprep;  /* Terminal THREAD preparation queue. */
-  GC2State gc2;		/* Concurrent GC scaffold state. */
+  GC2State gc2;		/* Concurrent collector state. */
   /*
   ** Bit 0 is the one-way secondary-Lua-thread latch. Bits 1..31 are a
   ** transient count of installed table-resize VM guards. Native x64 tests the
@@ -7145,6 +7145,11 @@ LJ_FUNC const void * LJ_FASTCALL lj_obj_ptr(global_State *g, cTValue *o);
 #if LJ_ABI_PAUTH
 #if LJ_TARGET_ARM64
 #include <ptrauth.h>
+/* Some Clang headers omit Apple's representation-preserving cast. A C
+** conversion between code and data pointers can change the signature. */
+#if !defined(ptrauth_nop_cast) && defined(__clang__)
+#define ptrauth_nop_cast(type, value) __builtin_bit_cast(type, (value))
+#endif
 #define lj_ptr_sign(ptr, ctx) \
   ptrauth_sign_unauthenticated((ptr), ptrauth_key_function_pointer, (ctx))
 #define lj_ptr_strip(ptr) ptrauth_strip((ptr), ptrauth_key_function_pointer)

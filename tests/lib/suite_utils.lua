@@ -17,27 +17,12 @@ function M.append_list(dst, src)
   return dst
 end
 
-function M.case_registry(add)
-  local cases = {}
-  local function register(test)
-    cases[test.name] = test
-    add(test)
-  end
-  return cases, register
-end
-
 function M.run_case(cases, t, name, args)
   local test = cases[name]
   if not test then error("unknown test: " .. tostring(name), 2) end
   io.stderr:write("== " .. name .. " ==\n")
   test.run(t, args or {})
   io.stderr:write("ok " .. name .. "\n")
-end
-
-function M.run_cases(cases, t, names)
-  for i = 1, #names do
-    M.run_case(cases, t, names[i])
-  end
 end
 
 local function read_raw_file(path, missing_ok)
@@ -188,8 +173,6 @@ function M.capture_command(cmd, opts)
   end
   local outpath = os.tmpname()
   local statuspath = os.tmpname()
-  os.remove(outpath)
-  os.remove(statuspath)
 
   -- Capture through files, not io.popen(). Some release runners, notably
   -- Darling, may keep inherited stdout/stderr descriptors open in a server

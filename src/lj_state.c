@@ -37,7 +37,6 @@
 #include "lj_profile.h"
 #include "lj_lex.h"
 #include "lj_locale.h"
-#include "lj_alloc.h"
 #include "lj_mcode.h"
 #include "lj_vmevent.h"
 #include "luajit.h"
@@ -1241,12 +1240,7 @@ static void close_state(lua_State *L)
   }
   if (!lj_gc2_small_arena_registry_fini_try(g))
     abort();
-#ifndef LUAJIT_USE_SYSMALLOC
-  if (g->allocf == lj_alloc_f)
-    lj_alloc_destroy(g->allocd);
-  else
-#endif
-    g->allocf(g->allocd, G2GG(g), sizeof(GG_State), 0);
+  g->allocf(g->allocd, G2GG(g), sizeof(GG_State), 0);
 }
 
 LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
@@ -1354,11 +1348,6 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
   g->prng = prng;
 #if LJ_HASJIT
   g->jitp = &GG->J;
-#endif
-#ifndef LUAJIT_USE_SYSMALLOC
-  if (allocf == lj_alloc_f) {
-    lj_alloc_setprng(allocd, &g->prng);
-  }
 #endif
   mainthread_rel(g, L);
   lj_uv_setprev_rel(&g->uvhead, &g->uvhead);

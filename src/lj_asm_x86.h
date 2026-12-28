@@ -2097,7 +2097,7 @@ static void asm_tabnode_retiring_guard(ASMState *as, Reg node)
   */
   if (!mt_active_or_entering_acq(J2G(as->J)))
     return;
-  /* M6: active-MT JIT hash readers leave retiring hash generations like the VM. */
+  /* Active-MT JIT hash readers leave retiring hash generations like the VM. */
   asm_guardcc(as, CC_NE);
   asm_href_tab_node_flags_test_acq(as, node, (int32_t)TABNODE_FLAG_RETIRING);
 }
@@ -2218,7 +2218,7 @@ static void asm_href(ASMState *as, IRIns *ir, IROp merge)
     emit_loadu64(as, tmp, (uint64_t)irt_toitype(kt) << 47);
   }
 
-  /* M6: dynamic HREF masks against the loaded node header, not GCtab.hmask. */
+  /* Dynamic HREF masks against the loaded node header, not GCtab.hmask. */
   khash = isk ? ir_khash(as, irkey) : 1;
   if (khash == 0) {
     asm_tabnode_retiring_guard(as, dest);
@@ -3338,7 +3338,7 @@ static void asm_tbar(ASMState *as, IRIns *ir)
   args[1] = ir->op1;      /* GCtab *t       */
   args[2] = ASMREF_TMP2;  /* cTValue *key   */
   asm_gencall(as, ci, args);
-  checkmclim(as);  /* M6: split long TBAR sequence for assert red zone. */
+  checkmclim(as);  /* Split long TBAR sequence for assert red zone. */
   keytmp = ra_releasetmp(as, ASMREF_TMP2);
   gtmp = ra_releasetmp(as, ASMREF_TMP1);
   if (keybarrier) {
@@ -3363,13 +3363,13 @@ static void asm_obar(ASMState *as, IRIns *ir)
   args[1] = ir->op1;      /* TValue *tv      */
   l_end = emit_label(as);
   asm_gencall(as, ci, args);
-  checkmclim(as);  /* M6: split long OBAR sequence for assert red zone. */
+  checkmclim(as);  /* Split long OBAR sequence for assert red zone. */
   emit_loada(as, ra_releasetmp(as, ASMREF_TMP1), J2G(as->J));
   l_call = emit_label(as);
   emit_sjcc(as, CC_Z, l_end);
   emit_gmroi(as, XG_ARITHi(XOg_CMP), RID_DISPATCH,
 	     DISPATCH_TG(mark_active), 0);
-  checkmclim(as);  /* M6: split long OBAR sequence for assert red zone. */
+  checkmclim(as);  /* Split long OBAR sequence for assert red zone. */
   l_gate = emit_label(as);
   tv = ra_alloc1(as, ir->op1, RSET_GPR);
   val = ra_alloc1(as, ir->op2, rset_exclude(RSET_GPR, tv));
@@ -4164,7 +4164,7 @@ static void asm_gc_check(ASMState *as)
   MCLabel l_call, l_end;
   Reg tmp;
   ra_evictset(as, RSET_SCRATCH);
-  checkmclim(as);  /* M6: start long GC check sequence on a fresh red zone. */
+  checkmclim(as);  /* Start long GC check sequence on a fresh red zone. */
   l_end = emit_label(as);
   /* Exit trace if in GCSatomic or GCSfinalize. Avoids syncing GC objects. */
   asm_guardcc(as, CC_NE);  /* Assumes asm_snap_prep() already done. */
@@ -4175,7 +4175,7 @@ static void asm_gc_check(ASMState *as)
   if (!jmprel_ok(as->mcp, (MCode *)(void *)ci->func))
     asm_mcode_put_u8(as, --as->mcp, XI_NOP);
   asm_gencall(as, ci, args);
-  checkmclim(as);  /* M6: split long GC check sequence for assert red zone. */
+  checkmclim(as);  /* Split long GC check sequence for assert red zone. */
   tmp = ra_releasetmp(as, ASMREF_TMP1);
   emit_gettg(as, tmp, gl);
   emit_loadi(as, ra_releasetmp(as, ASMREF_TMP2), as->gcsteps);
@@ -4185,7 +4185,7 @@ static void asm_gc_check(ASMState *as)
   emit_opgl(as, XO_ARITH(XOg_CMP), tmp|REX_GC64, gc2.hard_check_bytes);
   emit_getgl(as, tmp, gc2.alloc_since_trigger);
   emit_sjcc(as, CC_AE, l_call);
-  checkmclim(as);  /* M6: split GC2-hard and color-GC threshold tests. */
+  checkmclim(as);  /* Split GC2-hard and color-GC threshold tests. */
   emit_opgl(as, XO_ARITH(XOg_CMP), tmp|REX_GC64, gc.threshold);
   emit_getgl(as, tmp, gc.total);
   as->gcsteps = 0;

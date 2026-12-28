@@ -17,7 +17,7 @@ for name in cas128 tab-pair; do
   "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Watomic-alignment \
     -arch x86_64 -mcx16 -mmacosx-version-min="$minver" -pthread \
     -DLUAJIT_DISABLE_JIT -I"$root/src" \
-    -c "$root/tests/t-arm64-$name-contract.c" -o "$object"
+    -c "$root/tests/arm64/t-arm64-$name-contract.c" -o "$object"
   "$cc" -arch x86_64 -mmacosx-version-min="$minver" -pthread \
     "$object" -o "$fixture"
   codesign --force --sign - "$fixture"

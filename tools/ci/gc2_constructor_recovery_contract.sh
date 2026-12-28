@@ -35,7 +35,7 @@ run_profile() {
   lj_ci_require_symbols lj_arena_test_construct_pause lj_gc2_test_recovery_pause
   for name in gc2-recovery gc-root-pending-race gc-root-pending; do
     fixture=$tmpdir/t-$name-$profile
-    lj_ci_compile_fixture "$fixture" "$root/tests/t-$name.c"
+    lj_ci_compile_fixture "$fixture" "$root/tests/gc/t-$name.c"
     lj_ci_run_fixture 120 "$fixture"
   done
   echo "gc2_constructor_recovery_contract passed=$profile profile=$LJ_CI_PROFILE_ID"

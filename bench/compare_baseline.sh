@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compare two bench/run_baseline.sh CSVs with the M6/M9 JIT geomean gate.
+# Compare two bench/run_baseline.sh CSVs using the geometric mean of per-workload ratios.
 set -eu
 
 if [ "$#" -ne 2 ]; then

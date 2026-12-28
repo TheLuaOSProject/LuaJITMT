@@ -1,5 +1,5 @@
 /*
-** Arena heap bitmap scaffolding.
+** Arena allocation, bitmap tracking and reclamation.
 ** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 */
 

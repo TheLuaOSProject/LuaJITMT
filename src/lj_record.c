@@ -2396,7 +2396,7 @@ static TRef rec_idx_array_asize_ref(jit_State *J, GCtab *t, TRef tab,
 {
   if (!direct_array && rec_idx_tab_array_has_hdr(t, record_array)) {
     TRef arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), tab, IRFL_TAB_ARRAY);
-    /* M6: shared separated non-array bounds use TabArrayHdr.asize. */
+    /* Shared separated non-array bounds use TabArrayHdr.asize. */
     rec_idx_array_hdr_guards(J, tab, arrayref);
     return rec_idx_array_hdr_asize(J, arrayref);
   }
@@ -2444,7 +2444,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 #if LJ_HAS_X64_MT_JIT_HELPERS
 	arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
 	if (!direct_array && rec_idx_tab_array_has_hdr(t, record_array)) {
-	  /* M6: shared separated AREF pairs slots with TabArrayHdr.asize. */
+	  /* Shared separated AREF pairs slots with TabArrayHdr.asize. */
 	  rec_idx_array_hdr_guards(J, ix->tab, arrayref);
 	  asizeref = rec_idx_array_hdr_asize(J, arrayref);
 	  rec_idx_abc(J, asizeref, ikey, asize);
@@ -2456,7 +2456,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 	  if (!direct_array) {
 	    TRef arrayref2 = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab,
 				    IRFL_TAB_ARRAY);
-	    /* M6: shared AREF guards TAB_ARRAY pair stability. */
+	    /* Shared AREF guards TAB_ARRAY pair stability. */
 	    emitir(IRTG(IR_EQ, IRT_PGC), arrayref2, arrayref);
 	  }
 	}
@@ -2501,7 +2501,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
   }
 
 #if LJ_HAS_X64_MT_JIT_HELPERS
-  /* M6: empty-hash misses fall through to HREF so x64 uses TabNodeHdr.hmask. */
+  /* Empty-hash misses fall through to HREF so x64 uses TabNodeHdr.hmask. */
 #else
   if (hrefk_hmask == 0) {  /* Shortcut for empty hash part. */
     /* Guard that the hash part stays empty. */
@@ -2536,7 +2536,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
 	emitir(IRTGI(IR_EQ), hm, lj_ir_kint(J, (int32_t)hrefk_hmask));
 #endif
 	node = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_NODE);
-	/* M6: x64 HREFK guards the constant slot against the loaded node header,
+	/* x64 HREFK guards the constant slot against the loaded node header,
 	** avoiding the GCtab.hmask mirror as a correctness source. */
 	kslot = lj_ir_kslot(J, key, (IRRef)(hslot / sizeof(Node)));
 	return emitir(IRTG(IR_HREFK, IRT_PGC), node, kslot);
@@ -2932,13 +2932,13 @@ TRef lj_record_idx(jit_State *J, RecordIndex *ix)
 	}
     }
 #if LJ_HAS_X64_MT_JIT_HELPERS
-    /* M6: numeric NEWREF/HSTORE uses the generic returned-slot helper. */
-    /* M6: previous-nil in-bounds ASTORE/HSTORE uses the helper bridge. */
+    /* Numeric NEWREF/HSTORE uses the generic returned-slot helper. */
+    /* Previous-nil in-bounds ASTORE/HSTORE uses the helper bridge. */
 #else
     if (loadop == IR_HLOAD)
-      lj_trace_err_info(J, LJ_TRERR_NYIBC);  /* M5: no raw hash HSTORE. */
+      lj_trace_err_info(J, LJ_TRERR_NYIBC);  /* No raw hash HSTORE. */
     if (loadop == IR_ALOAD)
-      lj_trace_err_info(J, LJ_TRERR_NYIBC);  /* M5: no raw array ASTORE. */
+      lj_trace_err_info(J, LJ_TRERR_NYIBC);  /* No raw array ASTORE. */
 #endif
     if (tref_ref(xref) < rbref) {  /* HREFK forwarded? */
       lj_ir_rollback(J, rbref);  /* Rollback to eliminate hmask guard. */

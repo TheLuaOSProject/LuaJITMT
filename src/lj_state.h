@@ -169,9 +169,6 @@ lj_state_thread_registry_next_cas(lua_State *th, lua_State **oldp,
   return la_casptr((void **)&th->thread_next, (void **)oldp, next,
 		   LA_ACQ_REL, LA_ACQ);
 }
-#if LJ_64 && !LJ_GC64 && !(defined(LUAJIT_USE_VALGRIND) && defined(LUAJIT_USE_SYSMALLOC))
-LJ_FUNC lua_State *lj_state_newstate(lua_Alloc f, void *ud);
-#endif
 
 #define LJ_ALLOCF_INTERNAL	((lua_Alloc)(void *)(uintptr_t)(1237<<4))
 

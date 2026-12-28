@@ -802,7 +802,7 @@ static int threading_gc_enter_counted(lua_State *L, GCudata *rootud,
 	   LJ_GC2_FINSPAWN_CALLBACK_ACTIVE) != 0)
 	threshold = lj_gc_mt_threshold_load(g);
       lj_gc_mt_threshold_store(g, threshold);
-      /* M4: no automatic GC while children run. */
+      /* Disable the legacy threshold while workers use GC2. */
       lj_gc_threshold_store(g, LJ_MAX_MEM);
     }
     /* Pair live publication with the string collector's post-gate recheck.
