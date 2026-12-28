@@ -2480,13 +2480,48 @@ void lj_arena_huge_unmap_claimed(void *p, size_t size)
 
 static size_t hugetab_mapsize(uint32_t hbits)
 {
-  size_t cap, hdr = offsetof(LJHugeTabHdr, ent);
+  size_t cap, index, hdr = offsetof(LJHugeTabHdr, ent);
   if (hbits > LJ_HUGETAB_MAX_BITS)
     return 0;
   cap = (size_t)1 << hbits;
-  if (cap > (~(size_t)0 - hdr) / sizeof(LJHugeEnt))
+  index = ((cap + 4095u) >> 12) * sizeof(uint64_t);
+  if (cap > (~(size_t)0 - hdr - index) / sizeof(LJHugeEnt))
     return 0;
-  return hdr + cap * sizeof(LJHugeEnt);
+  return hdr + cap * sizeof(LJHugeEnt) + index;
+}
+
+/* One bit per 64 slots in the zero-filled tail of the directory mapping.
+** Mark the actual candidate before the publishing CAS, including a reused
+** tombstone or a wrapped probe. Bits are never cleared. A lost insert or
+** deletion can cost a redundant scan, never hide an occupied slot. A bit
+** grants no access to an entry or mapping. Keep the normal slot checks. */
+static LJ_AINLINE uint64_t *hugetab_blocks(LJHugeTabHdr *h)
+{
+  return (uint64_t *)((uint8_t *)h + offsetof(LJHugeTabHdr, ent) +
+		      ((size_t)h->mask + 1u) * sizeof(LJHugeEnt));
+}
+
+static uint32_t hugetab_scan_start(LJHugeTabHdr *h, uint32_t slot)
+{
+  uint64_t *blocks = hugetab_blocks(h);
+  uint32_t word = slot >> 12, start;
+  uint64_t bits;
+  if (slot > h->mask)
+    return slot;
+  bits = la_load64_acq(&blocks[word]) & (~(uint64_t)0 << ((slot >> 6) & 63u));
+  while (!bits) {
+    if (++word > (h->mask >> 12))
+      return h->mask + 1u;
+    bits = la_load64_acq(&blocks[word]);
+  }
+  start = (word << 12) + (lj_ffs64(bits) << 6);
+  return start < slot ? slot : start;
+}
+
+static LJ_AINLINE uint32_t hugetab_scan_next(LJHugeTabHdr *h, uint32_t slot)
+{
+  slot++;
+  return (slot & 63u) ? slot : hugetab_scan_start(h, slot);
 }
 
 static uint32_t hugetab_hash(uint64_t addr, uint32_t mask)
@@ -2800,7 +2835,7 @@ static int hugetab_has_lifetime_claim(LJHugeTabHdr *h)
   if (!h)
     return 0;
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);
     /* Ordinary fini only releases an empty side table. Any live slot is an
@@ -2900,7 +2935,7 @@ int lj_arena_hugetab_fini_all_try(HugeTab *ht, uint32_t *unmappedp)
   ** registry grace there is no actor left to complete them, so the full-slot
   ** CAS supersedes all of them. */
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     for (;;) {
       uint64_t addr = hugetab_slot_addr_acq(e);
@@ -2993,7 +3028,7 @@ int lj_arena_hugetab_terminal_certificate_ready(HugeTab *ht)
   ** that outer quiescence retains each live slot while this read-only pass
   ** rejects only table-scan authority that freeall cannot safely overtake. */
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     for (;;) {
       uint64_t addr = hugetab_slot_addr_acq(e);
@@ -3030,7 +3065,7 @@ int lj_arena_hugetab_terminal_ready(HugeTab *ht)
   ** and makes an accidental lawful publisher lose one exact slot CAS. The
   ** wrapper itself remains protected by the caller's joined-world contract. */
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     for (;;) {
       uint64_t addr = hugetab_slot_addr_acq(e);
@@ -3180,6 +3215,11 @@ static int hugetab_insert(HugeTab *ht, void *p, size_t size,
       return -1;
     des.lo = addr;
     des.hi = meta;
+    {
+      uint32_t slot = (uint32_t)(freeent - h->ent);
+      uint64_t bit = (uint64_t)1 << ((slot >> 6) & 63u);
+      (void)la_or64_rlx(&hugetab_blocks(h)[slot >> 12], bit);
+    }
     if (la_cas128(&freeent->slot, &freeval, des)) {  /* 04 §4.5.1 publish. */
       hugetab_table_topology_changed(ht);
       return 1;
@@ -3529,7 +3569,7 @@ int lj_arena_hugetab_next(HugeTab *ht, uint32_t *cursor, void **pp,
   if (!h || !cursor)
     return 0;
   cap = h->mask + 1u;
-  for (i = *cursor; i < cap;) {
+  for (i = hugetab_scan_start(h, *cursor); i < cap;) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);
     if (addr > LJ_HUGETAB_TOMBSTONE) {
@@ -3552,8 +3592,9 @@ int lj_arena_hugetab_next(HugeTab *ht, uint32_t *cursor, void **pp,
       hugetab_decode(meta, hi);
       return 1;
     }
-    *cursor = ++i;
+    i = hugetab_scan_next(h, i);
   }
+  *cursor = i;
   return 0;
 }
 
@@ -3651,7 +3692,7 @@ int lj_arena_hugetab_range_lookup(HugeTab *ht, const void *p, void **basep,
     }
   }
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);  /* 04 §4.5.1 slot state. */
     if (addr > LJ_HUGETAB_TOMBSTONE) {
@@ -3888,7 +3929,7 @@ int lj_arena_hugetab_mark_range(HugeTab *ht, const void *p, void **basep,
       return result;
   }
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     int result = hugetab_mark_range_entry(&h->ent[i], target, basep, hi);
     if (result != -2)
       return result;
@@ -4092,7 +4133,7 @@ static int hugetab_reader_range_acquire(HugeTab *ht, const void *p,
   if (bounded_cdata)
     return missing;
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     int result = hugetab_reader_entry(h, &h->ent[i], target, mode,
 				      basep, reader, hi);
     if (result != LJ_HUGE_READER_NOT_CONTAINING)
@@ -4450,7 +4491,7 @@ void lj_arena_hugetab_clear_marks(HugeTab *ht)
   if (!h)
     return;
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);
     while (addr > LJ_HUGETAB_TOMBSTONE &&
@@ -4471,7 +4512,7 @@ void lj_arena_hugetab_prepare_sweep(HugeTab *ht)
   if (!h)
     return;
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);
     if (addr > LJ_HUGETAB_TOMBSTONE) {
@@ -4497,7 +4538,7 @@ void lj_arena_hugetab_abort_sweep(HugeTab *ht)
   if (!h)
     return;
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);
     if (addr > LJ_HUGETAB_TOMBSTONE) {
@@ -4526,7 +4567,7 @@ void lj_arena_hugetab_finish_sweep(HugeTab *ht, int preserve_marks)
   if (!h)
     return;
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     for (;;) {
       uint64_t addr = hugetab_slot_addr_acq(e);
@@ -4599,15 +4640,16 @@ int lj_arena_hugetab_sweep_next(HugeTab *ht, uint32_t *cursor,
   if (!h || !cursor)
     return 0;
   cap = h->mask + 1u;
-  for (i = *cursor; i < cap; i++) {
+  for (i = hugetab_scan_start(h, *cursor); i < cap;
+       i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);
-    *cursor = i + 1u;
     if (addr > LJ_HUGETAB_TOMBSTONE) {
       uint64_t meta = hugetab_slot_meta_acq(e);
       if (hugetab_slot_addr_acq(e) == addr &&
 	  (meta & LJ_HUGEF_SWEEP_OLD) &&
 	  (meta & (LJ_HUGEF_TRAVERSABLE|LJ_HUGEF_FREEING))) {
+	*cursor = i + 1u;
 	if (pp)
 	  *pp = (void *)(uintptr_t)addr;
 	hugetab_decode(meta, hi);
@@ -4615,6 +4657,7 @@ int lj_arena_hugetab_sweep_next(HugeTab *ht, uint32_t *cursor,
       }
     }
   }
+  *cursor = i;
   return 0;
 }
 
@@ -5418,7 +5461,7 @@ uint64_t lj_arena_hugetab_live_bytes(HugeTab *ht, uint32_t required_flags)
     return 0;
   required_flags &= LJ_HUGEF_MASK;
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);  /* 04 §4.5.1 slot state. */
     if (addr > LJ_HUGETAB_TOMBSTONE) {
@@ -5454,7 +5497,7 @@ int lj_arena_hugetab_transfer(HugeTab *dst, HugeTab *src, uint32_t owner_tid)
   if ((src_topology || dst_topology) && src_topology != dst_topology)
     return 0;  /* Membership may move only within one enumerated universe. */
   cap = h->mask + 1u;
-  for (i = 0; i < cap; i++) {
+  for (i = hugetab_scan_start(h, 0); i < cap; i = hugetab_scan_next(h, i)) {
     LJHugeEnt *e = &h->ent[i];
     uint64_t addr = hugetab_slot_addr_acq(e);
     if (addr > LJ_HUGETAB_TOMBSTONE) {
@@ -8029,7 +8072,8 @@ void lj_arena_clear_registered_marks(HugeTab *registry)
   ** The small-arena directory has no HugeTab object roots of its own. Borrow
   ** its root lane as an exact mapping pin, independent of counted-reader
   ** saturation. Deletion revalidates this lane even after closing readers. */
-  for (slot = 0; slot <= h->mask; slot++) {
+  for (slot = hugetab_scan_start(h, 0); slot <= h->mask;
+       slot = hugetab_scan_next(h, slot)) {
     uint64_t addr = hugetab_slot_addr_acq(&h->ent[slot]);
     GCArena *a = (GCArena *)(uintptr_t)addr;
     if (addr <= LJ_HUGETAB_TOMBSTONE ||

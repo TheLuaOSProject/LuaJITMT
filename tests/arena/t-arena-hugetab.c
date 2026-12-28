@@ -66,6 +66,68 @@ static void delete_unmap(HugeTab *ht, void *p)
   lj_arena_huge_unmap(p, hi.size);
 }
 
+/* Physical snapshots deliberately bypass the sparse scan index. Walk the
+** two iterators in lockstep with this independent directory census. */
+static void check_directory(HugeTab *ht, uint32_t expected)
+{
+  uint32_t slot, count = 0, cursor = 0, sweep = 0;
+  uint32_t cap = lj_arena_hugetab_slot_count(ht);
+  void *found, *p;
+  lj_arena_hugetab_prepare_sweep(ht);
+  for (slot = 0; slot < cap; slot++) {
+    LJHugeInfo hi;
+    int r = lj_arena_hugetab_slot_snapshot_bounded(ht, slot, &p, &hi);
+    if (r == LJ_ARENA_HUGETAB_SLOT_EMPTY)
+      continue;
+    assert(r == LJ_ARENA_HUGETAB_SLOT_PRESENT);
+    assert(hi.flags & LJ_HUGEF_SWEEP_OLD);
+    assert(lj_arena_hugetab_next(ht, &cursor, &found, NULL));
+    assert(cursor == slot + 1 && found == p);
+    assert(lj_arena_hugetab_sweep_next(ht, &sweep, &found, NULL));
+    assert(sweep == cursor && found == p);
+    count++;
+  }
+  assert(count == expected);
+  assert(!lj_arena_hugetab_next(ht, &cursor, &found, NULL));
+  assert(cursor == cap && found == NULL);
+  assert(!lj_arena_hugetab_sweep_next(ht, &sweep, &found, NULL));
+  assert(sweep == cap && found == NULL);
+  lj_arena_hugetab_abort_sweep(ht);
+  assert(!lj_arena_hugetab_has_sweep_old(ht));
+  assert(lj_arena_hugetab_is_empty(ht) == (expected == 0));
+}
+
+static void test_directory_scans(PRNGState *rs)
+{
+  const size_t size = LJ_HUGE_THRESHOLD + 37u;
+  HugeTab ht = { 0 }, sparse = { 0 };
+  void *p[128];
+  uint32_t i;
+  assert(lj_arena_hugetab_init(&ht, 7));
+  assert(lj_arena_hugetab_init(&sparse, TG_HUGETAB_BITS));
+  check_directory(&sparse, 0);
+  for (i = 0; i < 128; i++) {
+    p[i] = lj_arena_huge_map(rs, size, LJ_AF_TRAVERSABLE);
+    assert(p[i] != NULL);
+    assert(lj_arena_hugetab_insert(&ht, p[i], size, LJ_HUGEF_TRAVERSABLE) == 1);
+  }
+  check_directory(&ht, 128);
+  for (i = 0; i < 128; i += 2)
+    assert(lj_arena_hugetab_delete(&ht, p[i], NULL) == 1);
+  check_directory(&ht, 64);
+  for (i = 0; i < 128; i += 2)
+    assert(lj_arena_hugetab_insert(&ht, p[i], size, LJ_HUGEF_TRAVERSABLE) == 1);
+  check_directory(&ht, 128);
+  assert(lj_arena_hugetab_transfer(&sparse, &ht, 42));
+  check_directory(&ht, 0);
+  check_directory(&sparse, 128);
+  for (i = 0; i < 128; i++)
+    delete_unmap(&sparse, p[i]);
+  check_directory(&sparse, 0);
+  lj_arena_hugetab_fini(&ht);
+  lj_arena_hugetab_fini(&sparse);
+}
+
 static void test_recovery_state(PRNGState *rs)
 {
   const size_t size = LJ_HUGE_THRESHOLD + 1901u;
@@ -3188,6 +3250,7 @@ int main(void)
   uint32_t i, terminal_unmapped;
 
   lj_prng_seed_fixed(&rs);
+  test_directory_scans(&rs);
   test_huge_reader_lifetime(&rs);
   test_table_token_slot_leases(&rs);
   test_huge_reader_root_recovery_orders(&rs);
