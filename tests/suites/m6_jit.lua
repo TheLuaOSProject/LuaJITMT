@@ -59,6 +59,7 @@ local m6_cases = {
   "m6_jit_trace_proto_gc",
   "m6_jit_cell_ops",
   "m6_jit_upvalue_identity",
+  "m6_jit_x64_rooted_upvalue",
   "m6_jit_cell_cnew_epoch",
   "m6_jit_fnew_bump",
   "m6_jit_barrier_xpoll",
@@ -2247,6 +2248,10 @@ assert(exits > 0, "active-MT rooted-length BC_LOOP never entered native code")
     name = "m6_jit_x64_rooted_upvalue",
     description = "x64 rooted native upvalue reads and concurrent interpreter stores",
     run = function(t)
+      if t.target_arch ~= "x64" then
+        print("m6_jit_x64_rooted_upvalue SKIP: requires x64")
+        return
+      end
       build_default(t)
       build_and_run_c(t, t:tmp("lj_t-jit-sweep-upvalue-read"),
                       "jit/t-jit-sweep-upvalue-read.c", { timeout = "20s" })

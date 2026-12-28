@@ -3362,14 +3362,15 @@ static int api_upvaluejoin_try(lua_State *L, int idx1, uint32_t n1,
       status = API_UV_FLUSH;
       goto leave;
     }
-    if (!lj_func_uv_lease_try(G(L), cell, &lease) ||
-        (!flushed && !lj_func_uv_lease_try(G(L), old, &old_lease))) {
+    if (!lj_func_uv_lease_try(G(L), cell, &lease)) {
       status = API_UV_RETRY;
       goto leave;
     }
-    /* Shared traces resolve closed upvalues at each access. The CAS below
-    ** must still replace the exact closed cell whose link we checked. */
-    if (!flushed && (mref_acq(old->uv.v, TValue) != &old->uv.tv ||
+    /* Only the no-flush fast path needs to inspect the displaced cell.
+    ** If it is unavailable, release the leases and use the normal trace
+    ** invalidation path. The CAS still verifies the exact old edge. */
+    if (!flushed && (!lj_func_uv_lease_try(G(L), old, &old_lease) ||
+                     mref_acq(old->uv.v, TValue) != &old->uv.tv ||
                      mref_acq(cell->uv.v, TValue) != &cell->uv.tv)) {
       status = API_UV_FLUSH;
       goto leave;
