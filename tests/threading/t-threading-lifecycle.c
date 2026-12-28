@@ -30,7 +30,8 @@
 enum {
   RELEASE_NONE,
   RELEASE_DETACH,
-  RELEASE_CLOSE
+  RELEASE_CLOSE,
+  RELEASE_LAST
 };
 
 typedef struct LifecycleCtx {
@@ -59,6 +60,9 @@ static uint32_t first_cpcall_owned;
 static uint32_t shutdown_returned;
 static uint32_t close_escaped_cleanup;
 static uint32_t close_worker_done;
+static uint32_t last_paused;
+static uint32_t stop_completed;
+static uint32_t close_waiting;
 static LifecycleCtx *close_ctx;
 static TGState *reclaim_victim;
 static uint32_t transfer_arrivals;
@@ -74,6 +78,9 @@ extern void __real_lj_tg_attach(global_State *g, TGState *tg);
 extern int __real_lj_vm_cpcall(lua_State *L, lua_CFunction func, void *ud,
                                lua_CPFunction cp);
 extern void __real_lj_threading_shutdown(lua_State *L);
+extern void __real_lj_native_enter(TGState *tg);
+extern uint32_t __real_lj_safepoint_handshake(global_State *g, uint32_t actions);
+extern void __real_lj_gc2_finalizer_spawn_release(global_State *g);
 extern uint32_t __real_lj_arena_alloc_transfer(TGAlloc *dst, TGAlloc *src);
 
 static int closing_panic(lua_State *L)
@@ -98,7 +105,7 @@ static void wait_flag(uint32_t *flag)
 void __wrap_lj_state_release(lua_State *L, uint32_t tid)
 {
   uint32_t mode = la_load32_acq(&release_mode);
-  if (L == target_L && mode != RELEASE_NONE) {
+  if (L == target_L && (mode == RELEASE_DETACH || mode == RELEASE_CLOSE)) {
     la_store32_rel(&release_entered, 1);
     if (mode == RELEASE_DETACH) {
       wait_flag(&release_gate);
@@ -171,6 +178,46 @@ void __wrap_lj_threading_shutdown(lua_State *L)
   la_store32_rel(&release_mode, RELEASE_NONE);
 }
 
+/* Let the last foreign owner detach after shutdown's initial admission walk.
+** The STOPREQ handshake cannot retain it once its TG has been unlinked. */
+uint32_t __wrap_lj_safepoint_handshake(global_State *g, uint32_t actions)
+{
+  if (la_load32_acq(&release_mode) == RELEASE_LAST && g == test_g &&
+      actions == LJ_GC2_HS_STOPREQ) {
+    uint32_t n;
+    assert(mt_shutdown_acq(g) && mt_live_acq(g) == 1);
+    la_store32_rel(&close_ctx->go, 1);
+    wait_flag(&last_paused);
+    n = __real_lj_safepoint_handshake(g, actions);
+    la_store32_rel(&stop_completed, 1);
+    return n;
+  }
+  return __real_lj_safepoint_handshake(g, actions);
+}
+
+void __wrap_lj_native_enter(TGState *tg)
+{
+  __real_lj_native_enter(tg);
+  if (la_load32_acq(&release_mode) == RELEASE_LAST &&
+      la_load32_acq(&stop_completed) && tg == test_g->main_tg)
+    la_store32_rel(&close_waiting, 1);
+}
+
+void __wrap_lj_gc2_finalizer_spawn_release(global_State *g)
+{
+  if (la_load32_acq(&release_mode) == RELEASE_LAST && g == test_g) {
+    int i;
+    assert(!mt_live_acq(g));
+    la_store32_rel(&last_paused, 1);
+    for (i = 0; i < 5000 && !la_load32_acq(&shutdown_returned) &&
+         !la_load32_acq(&close_waiting); i++)
+      sleep_ns(1000000L);
+    assert(!la_load32_acq(&shutdown_returned));
+    assert(la_load32_acq(&close_waiting) && mt_entering_acq(g));
+  }
+  __real_lj_gc2_finalizer_spawn_release(g);
+}
+
 uint32_t __wrap_lj_arena_alloc_transfer(TGAlloc *dst, TGAlloc *src)
 {
   if (reclaim_victim != NULL && src == &reclaim_victim->alloc) {
@@ -209,6 +256,7 @@ static void *detach_worker(void *arg)
   wait_flag(&ctx->go);
   lj_threading_detach(ctx->L, 1);
   la_store32_rel(&ctx->done, 1);
+  la_store32_rel(&close_worker_done, 1);
   return NULL;
 }
 
@@ -291,6 +339,26 @@ static void reset_wrapper_state(uint32_t mode, lua_State *L)
   la_store32_rel(&release_mode, mode);
 }
 
+static void test_last_foreign_leave(void)
+{
+  lua_State *L = luaL_newstate();
+  LifecycleCtx leaving = {0};
+  pthread_t thread;
+  assert(L);
+  test_g = G(L);
+  leaving.L = lua_newthread(L);
+  assert(leaving.L);
+  close_ctx = &leaving;
+  reset_wrapper_state(RELEASE_LAST, leaving.L);
+  assert(pthread_create(&thread, NULL, detach_worker, &leaving) == 0);
+  wait_flag(&leaving.ready);
+  assert(leaving.attached && mt_live_acq(test_g) == 1);
+  lua_close(L);
+  assert(pthread_join(thread, NULL) == 0);
+  assert(la_load32_acq(&leaving.done) && la_load32_acq(&last_paused));
+  close_ctx = NULL;
+}
+
 int main(void)
 {
   lua_State *L = luaL_newstate();
@@ -358,6 +426,7 @@ int main(void)
     assert(0);
   }
 
+  test_last_foreign_leave();
   printf("t-threading-lifecycle OK: detach reclamation and close/attach "
          "cleanup barriers verified\n");
   return 0;

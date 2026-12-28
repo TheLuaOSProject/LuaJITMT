@@ -683,6 +683,10 @@ void lj_threading_shutdown(lua_State *L)
       (void)threading_futex_wait_l(L, &g->mt_live, live, 1000000);
     }
   }
+  /* A live foreign TG can start its final release after the first admission
+  ** walk. Seeing live reach zero acquires its prior cleanup reservation.
+  ** Spawned workers also have a join handle, foreign callers do not. */
+  threading_wait_entering(L, g);
   for (node = lj_thread_live_head_acq(g); node != NULL;
        node = lj_thread_live_next_acq(node)) {
     LJGC2Lease lease;
@@ -833,11 +837,16 @@ static int threading_gc_enter(lua_State *L, GCudata *rootud)
 
 static void threading_gc_leave(global_State *g)
 {
+  /* Finalizer notification needs to observe zero live peers, but still
+  ** dereferences g. Transfer lifetime to the existing admission count before
+  ** publishing the decrement, including on provisional attach rollback. */
+  (void)mt_entering_add_acqrel(g, 1);
   if (mt_live_sub_acqrel(g, 1) == 1) {
     lj_gc_threshold_store(g, lj_gc_mt_threshold_load(g));
     lj_gc2_finalizer_spawn_release(g);
     mt_live_futex_wake(g, INT_MAX);
   }
+  threading_entering_leave(g);
 }
 
 typedef struct ThreadingWorkerCtx {

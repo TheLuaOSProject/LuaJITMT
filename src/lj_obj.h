@@ -2402,7 +2402,7 @@ typedef struct global_State {
   */
   uint32_t mt_active;
   uint32_t mt_live;	/* Active secondary Lua threads. */
-  uint32_t mt_entering;	/* Secondary entrants before mt_live claim. */
+  uint32_t mt_entering;	/* Attach and final release reservations. */
   uint32_t mt_gc_exclusive;  /* Explicit color GC excludes secondary entry. */
   uint32_t mt_shutdown;	/* VM teardown is rejecting new secondary threads. */
   GCSize mt_gc_threshold;  /* Saved automatic-GC threshold. */

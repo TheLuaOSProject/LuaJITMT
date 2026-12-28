@@ -270,6 +270,9 @@ return function(add)
           "-Wl,--wrap=lj_tg_attach",
           "-Wl,--wrap=lj_vm_cpcall",
           "-Wl,--wrap=lj_threading_shutdown",
+          "-Wl,--wrap=lj_native_enter",
+          "-Wl,--wrap=lj_safepoint_handshake",
+          "-Wl,--wrap=lj_gc2_finalizer_spawn_release",
           "-Wl,--wrap=lj_arena_alloc_transfer"
         }
       },
