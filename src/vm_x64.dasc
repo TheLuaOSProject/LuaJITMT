@@ -362,7 +362,7 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 #define TABNODE_FLAGS_OFS	(TABNODE_HMASK_OFS + (int)offsetof(TabNodeHdr, flags))
 |// poll and profile_request are adjacent aligned words. A single qword test
 |// routes both counted handshakes and SIGPROF requests into owner context.
-|// Linux also checks for a public debug hook change at these boundaries.
+|// Linux also checks for a debug hook or engine mode change here.
 |.define TGPOLL, qword [DISPATCH+DISPATCH_TG(poll)]
 |.define TGCHECKPOINT, dword [DISPATCH+DISPATCH_TG(vm_checkpoint_pending)]
 |
@@ -374,9 +374,9 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 |
 |.macro vm_hook_events
 |  mov TMPR, [DISPATCH+DISPATCH_TG(gl)]
-|  movzx TMPRd, byte [TMPR+HOOKMASK_OFS]
+|  movzx TMPRd, word [TMPR+GL_OFS(gc2.dispatchmode)]
 |  xor TMPRd, dword [DISPATCH+DISPATCH_TG(dispatch_events)]
-|  and TMPRd, HOOK_EVENTMASK
+|  and TMPRd, LJ_X64_DISPATCH_MASK
 |.endmacro
 |
 |.macro vm_poll_flags

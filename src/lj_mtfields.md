@@ -48,6 +48,8 @@ introducing a shared field or changing its ownership or memory ordering.
 | jit_State.flags / param | public JIT options | acquire loads, masked CAS on flags and release stores on individual parameters |
 | jit_State.record_flags / record_param | private to the recorder token owner | copied once after the trace start event and used through code emission |
 | main_tg.hotcount_reset_word | desired generation and 16-bit bucket value | one 64-bit acq_rel CAS, acquire load before x64 counter use |
+| g->gc2.dispatchmode / hookmask / jit_phase_gate on Linux x64 | public dispatch, hook events and JIT admission | controllers publish the hotcount generation before enabling dispatch with a byte CAS. The interpreter samples the adjacent mode and hook bytes. Native polls include the low gate bit and exit on closure or a mismatch. |
+| TG.dispatch_events on Linux x64 | installed engine and hook mask plus expected open gate | the TG owner or its certified native-park delegate publishes the masked word with release after rebuilding dispatch. Polls compare it with the public bits and the owner repairs stale dispatch. |
 | TG.hotcount / hotcount_applied_word | owner or certified native park | plain bucket fills precede the release store of the sampled word. The next x64 comparison detects a newer reset. |
 | g->vmevent_owner | VM-event callback owner TG id | one nonwaiting CAS acq_rel and exact-owner CAS release to zero |
 | BCIns at patch sites | generation word | one 32-bit load acq snapshot; idempotent single-writer transitions store rel; competing semantic transitions use exact full-word CAS acq_rel (`bc_publish_cas`), with immutable prototype sidecars for stale JIT recovery |

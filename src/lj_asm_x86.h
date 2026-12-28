@@ -4219,16 +4219,14 @@ static void asm_xpoll(ASMState *as, IRIns *ir)
   }
 #if LJ_DISPATCH_TG_ONLY
   {
-    /* Gate open, hooks clear is the usual case. A disabled hook cannot
-    ** execute on trace. The interpreter repairs its table on landing. */
-    MCode *poll = as->mcp;
+    /* Compare the owner's installed dispatch with the same mode and hooks
+    ** as the interpreter. A closed GC gate always forces a normal exit. */
     asm_guardcc(as, CC_NE);
     emit_rmro(as, XO_CMP, gate, RID_DISPATCH, DISPATCH_TG(dispatch_events));
-    emit_gri(as, XG_ARITHi(XOg_AND), gate, LJ_X64_DISPATCH_GATE|HOOK_EVENTMASK);
-    emit_sjcc(as, CC_E, poll);
-    emit_gri(as, XG_ARITHi(XOg_CMP), gate, LJ_X64_DISPATCH_GATE);
-    emit_rmro(as, XO_MOVZXw, gate, gate, 0);
-    emit_loadu64(as, gate, (uintptr_t)&hookmask_field(J2G(as->J)));
+    emit_gri(as, XG_ARITHi(XOg_AND), gate,
+             LJ_X64_DISPATCH_GATE|LJ_X64_DISPATCH_MASK);
+    emit_rmro(as, XO_MOV, gate, gate, 0);
+    emit_loadu64(as, gate, (uintptr_t)&dispatchmode_field(J2G(as->J)));
   }
 #else
   /* A SWEEP owner closes this gate before sampling active jit_base/vmstate.

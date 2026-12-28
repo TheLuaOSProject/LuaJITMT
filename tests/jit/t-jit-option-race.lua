@@ -16,6 +16,10 @@ local function run(id, count, ready, start)
     assert(start:recv(10))
   end
   for i = 1, count do
+    if jit.os == "Linux" and jit.arch == "x64" then
+      if (i + id) % 23 == 0 then jit.off() end
+      if (i + id) % 23 == 1 then jit.on() end
+    end
     -- Toggle optimization passes and thresholds while another thread can
     -- be recording, emitting, or executing this same function.
     if (i + id) % 2 == 0 then
@@ -42,6 +46,7 @@ for id, worker in ipairs(workers) do
   assert(ok and result == id, tostring(result))
 end
 -- Exercise a traceable loop with one last uncontended reset.
+jit.on()
 jit.opt.start("3", "hotloop=1")
 for i = 1, 32 do assert(work(i, 32) == 32 * i + 1584) end
 assert(util.traceinfo(1))

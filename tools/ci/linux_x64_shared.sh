@@ -44,7 +44,7 @@ done
 
 for script in \
     gc/t-gc-workers library/t-buffer-serial-errors \
-    jit/t-jit-fnew-inherited jit/t-jit-secondary \
+    jit/t-jit-fnew-inherited jit/t-jit-secondary jit/t-jit-option-race \
     jit/t-jit-flush-thread-stress jit/t-jit-util-flush-race \
     jit/t-jit-park-vmevent-reentrant jit/t-x64-jit-rooted-upvalue \
     jit/t-x64-jit-side-upvalue jit/t-x64-jit-boxed-arithmetic \

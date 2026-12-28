@@ -353,11 +353,19 @@ int main(void)
   assert(main_tg->hotcount[bucket0] == 5u);
   assert(peer.hotcount[bucket0] == 99u);
 
-  /* The real engine off->on path must publish the mode first and then drive
-  ** one REDISPATCH|RESET_HOTCOUNT boundary across both TGs. Turning off does
-  ** not reset, while turning back on advances exactly one generation. */
+  /* Turning off does not reset. Turning back on advances one generation.
+  ** A TG-local VM can publish both while a non-native peer is paused. */
+#if LJ_DISPATCH_TG_ONLY
+  (void)lj_native_leave_tg(&peer);
+  assert(!lj_tg_dispatch_events_pending(&peer));
+#endif
   assert(luaJIT_setmode(L, 0, LUAJIT_MODE_OFF|LUAJIT_MODE_ENGINE) == 1);
   assert(desired_generation(g) == generation);
+#if LJ_DISPATCH_TG_ONLY
+  assert(lj_tg_dispatch_events_pending(&peer));
+  assert(!lj_tg_dispatch_events_pending(main_tg));
+  assert(!lj_tg_poll_acq(&peer) && !lj_tg_reqmask_acq(&peer));
+#endif
   for (i = 0; i < HOTCOUNT_SIZE; i++) {
     main_tg->hotcount[i] = (HotCount)(0x4400u + i);
     peer.hotcount[i] = (HotCount)(0x5500u + i);
@@ -368,6 +376,17 @@ int main(void)
   value = (HotCount)(13u * HOTCOUNT_LOOP - 1u);
   assert(desired_generation(g) == generation);
   assert_filled(main_tg, value, generation);
+#if LJ_DISPATCH_TG_ONLY
+  assert(!lj_tg_dispatch_events_pending(main_tg));
+  assert(!lj_tg_dispatch_events_pending(&peer));
+  assert(!lj_tg_poll_acq(&peer) && !lj_tg_reqmask_acq(&peer));
+  for (i = 0; i < HOTCOUNT_SIZE; i++)
+    assert(peer.hotcount[i] == (HotCount)(0x5500u + i));
+  lj_native_enter(&peer);
+  /* Explicit counted composition remains synchronous. */
+  assert(lj_gc2_handshake(g, LJ_GC2_HS_REDISPATCH |
+                          LJ_GC2_HS_RESET_HOTCOUNT) == 2u);
+#endif
   assert_filled(&peer, value, generation);
   for (i = 0; i < HOTCOUNT_SIZE; i++)
     assert(G2GG(g)->hotcount[i] == (HotCount)(0x7100u + i));

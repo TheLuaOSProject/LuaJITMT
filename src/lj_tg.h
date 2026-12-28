@@ -301,7 +301,7 @@ struct TGState {
   uint32_t profile_request;  /* Uncounted VM events in the high poll word. */
   uint32_t mark_active;
 #if LJ_TARGET_X64 && LJ_TARGET_LINUX
-  uint32_t dispatch_events;  /* Open native gate plus installed debug events. */
+  uint32_t dispatch_events;  /* Expected native gate, hooks and JIT mode. */
 #endif
   global_State *gl;
   lua_State *cur_L;
@@ -711,8 +711,13 @@ static LJ_AINLINE void lj_tg_gc_assist_store_rlx(TGState *tg,
 static LJ_AINLINE int lj_tg_dispatch_events_pending(const TGState *tg)
 {
 #if LJ_TARGET_X64 && LJ_TARGET_LINUX
-  return tg && tg->gl && (hookmask_load(tg->gl) & HOOK_EVENTMASK) !=
-    (la_load32_acq(&tg->dispatch_events) & HOOK_EVENTMASK);
+  if (tg && tg->gl) {
+    uint32_t current = dispatchmode_load_acq(tg->gl) |
+      ((uint32_t)hookmask_load(tg->gl) << 8);
+    return ((current ^ la_load32_acq(&tg->dispatch_events)) &
+            LJ_X64_DISPATCH_MASK) != 0;
+  }
+  return 0;
 #else
   UNUSED(tg);
   return 0;

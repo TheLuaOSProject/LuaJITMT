@@ -611,6 +611,13 @@ static void expect_opt_start_without_token(lua_State *L)
   /* No release thread. Option changes and errors must complete while the
   ** owner is stopped, without touching the active recorder snapshot. */
   jit_owner_test_rel(g, owner, 0);
+#if LJ_DISPATCH_TG_ONLY
+  /* No release thread exists to satisfy a blocking recorder claim. */
+  ljt_lua_dostring(L,
+    "jit.off(); assert(not jit.status())\n"
+    "jit.on(); assert(jit.status())\n");
+  assert(jit_token_acq(g) == owner);
+#endif
   ljt_lua_dostring(L,
     "jit.opt.start()\n"
     "jit.opt.start('2', 'hotloop=3', 'hotexit=4', 'callunroll=23', '-sink')\n");

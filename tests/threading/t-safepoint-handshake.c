@@ -16,6 +16,7 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
+#include "luajit.h"
 
 #include "lj_obj.h"
 #include "lj_atomic.h"
@@ -569,6 +570,23 @@ static void test_dispatch_peer_hooks(int native)
     sleep_ns(1000000L);
   }
   assert(i < 5000);
+#if LJ_HASJIT
+  if (native) {
+    unsigned round;
+    uint64_t epoch = gc2_hs_epoch_acq(G(L));
+    /* The sender is parked outside a native section. No counted handshake
+    ** can complete. Require the running trace to see both changes without
+    ** relying on allocation, hooks, or an explicit C call in its loop. */
+    for (round = 0; round < 4; round++) {
+      int mode = (round & 1) ? LUAJIT_MODE_ON : LUAJIT_MODE_OFF;
+      assert(luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | mode));
+      for (i = 0; i < 2000 && lj_tg_dispatch_events_pending(tg); i++)
+        sleep_ns(1000000L);
+      assert(!lj_tg_dispatch_events_pending(tg));
+      assert(gc2_hs_epoch_acq(G(L)) == epoch);
+    }
+  }
+#endif
   lj_dispatch_test_mode_hook(dispatch_peer_pause);
   la_store32_rel(&dispatch_peer_test.start, 1);
   dispatch_peer_wait(&dispatch_peer_test.held);

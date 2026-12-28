@@ -85,6 +85,12 @@ static void check(enum Binding binding, uint32_t action)
   while (!(lj_tg_reqmask_acq(self) & action)) la_cpu_pause();
   assert(lj_tg_in_native_acq(self) == 0);
   assert(luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF));
+#if LJ_DISPATCH_TG_ONLY
+  /* A mode setter repairs only its own image. Request the competing
+  ** counted update explicitly to exercise the owner lookup across heaps. */
+  assert(lj_thr_get_tg() == raw);
+  assert(lj_safepoint_handshake(g, LJ_GC2_HS_REDISPATCH) >= 2);
+#endif
   assert(gc2_hs_pending_acq(g) == 0 && gc2_hs_leader_acq(g) == 0);
   assert(gc2_hs_epoch_acq(g) >= epoch + 2);
   assert(lj_tg_hs_epoch_ack_acq(self) == gc2_hs_epoch_acq(g));

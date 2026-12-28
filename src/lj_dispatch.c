@@ -225,7 +225,6 @@ void lj_dispatch_init_hotcount(global_State *g)
 #define DISPMODE_CALL	0x01	/* Override call dispatch. */
 #define DISPMODE_RET	0x02	/* Override return dispatch. */
 #define DISPMODE_INS	0x04	/* Override instruction dispatch. */
-#define DISPMODE_JIT	0x10	/* JIT compiler on. */
 #define DISPMODE_PROF	0x40	/* Profiling active. */
 #define DISPMODE_UPDATE	0x80	/* Dispatch table update in progress. */
 
@@ -398,6 +397,12 @@ static void dispatch_apply_mode(ASMFunction *disp, uint8_t mode)
 static uint8_t dispatch_tg_mode(global_State *g, TGState *tg, uint8_t hookmask)
 {
   uint8_t mode = dispatch_state_mode(g, hookmask);
+#if LJ_DISPATCH_TG_ONLY
+  /* Match the exact publication consumed by VM polls. A setter stopped
+  ** between changing J->flags and publishing dispatch must not stall us. */
+  mode = (uint8_t)((mode & ~DISPMODE_JIT) |
+                   (dispatchmode_load_acq(g) & DISPMODE_JIT));
+#endif
 #if LJ_PROFILE_TGLOCAL
   if (lj_tg_hookmask_load(tg) & HOOK_PROFILE)
     mode |= DISPMODE_PROF|DISPMODE_INS;
@@ -417,8 +422,8 @@ void lj_dispatch_apply_tg(global_State *g, TGState *tg)
     mode = dispatch_tg_mode(g, tg, hookmask);
     dispatch_apply_mode(tg->dispatch, mode);
 #if LJ_DISPATCH_TG_ONLY
-    la_store32_rel(&tg->dispatch_events,
-                   LJ_X64_DISPATCH_GATE | (hookmask & HOOK_EVENTMASK));
+    la_store32_rel(&tg->dispatch_events, LJ_X64_DISPATCH_GATE |
+                   ((hookmask & HOOK_EVENTMASK) << 8) | (mode & DISPMODE_JIT));
 #endif
   } while (mode != dispatch_tg_mode(g, tg, hookmask_load(g)) ||
            lj_tg_dispatch_events_pending(tg));
@@ -465,9 +470,11 @@ static void dispatch_update_wait_no_l(void)
 /* Update dispatch table depending on various flags. */
 void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
 {
+#if !LJ_DISPATCH_TG_ONLY
   uint32_t redispatch = 0;
 #if LJ_HASJIT
   uint32_t reset_hotcount = 0;
+#endif
 #endif
   uint8_t oldmode, mode;
 retry:
@@ -489,13 +496,19 @@ retry:
 #endif
   if (oldmode != mode) {  /* Mode changed? */
 #if LJ_HASJIT
-    /* An async profile interruption must never become the publisher of an
-    ** unrelated JIT off->on transition: it cannot run the counted reset
-    ** handshake. The ordinary JIT controller will observe and publish it. */
+    /* Leave hotcount reset and JIT transitions to ordinary controllers.
+    ** An async profile interruption can run on the publisher itself. */
     if (nolock > 1 && ((oldmode ^ mode) & DISPMODE_JIT))
       return;
 #endif
 #if LJ_DISPATCH_TG_ONLY
+#if LJ_HASJIT
+    /* Publish the generation first. Even if this setter stops at the mode
+    ** CAS, no peer can observe newly enabled hot dispatch without its reset.
+    ** Racing enables can reset again, as can an explicit hotloop change. */
+    if ((mode & DISPMODE_JIT) && !(oldmode & DISPMODE_JIT))
+      lj_dispatch_init_hotcount(g);
+#endif
     if (!dispatchmode_cas(g, &oldmode, mode))
       goto retry;
 #if defined(LJ_DISPATCH_TEST_HELPERS)
@@ -506,18 +519,17 @@ retry:
       goto retry;
     dispatch_apply_mode(G2GG(g)->dispatch, mode);
     dispatchmode_store_rel(g, mode);
-#endif
-
 #if LJ_HASJIT
     if ((mode & DISPMODE_JIT) && !(oldmode & DISPMODE_JIT))
       reset_hotcount = 1;
 #endif
     if (gc2_n_threads_acq(g) > 1)
       redispatch = 1;
+#endif
     if (dispatch_state_mode(g, hookmask_load(g)) != mode)
       goto retry;
   }
-#if LJ_HASJIT
+#if LJ_HASJIT && !LJ_DISPATCH_TG_ONLY
   if (reset_hotcount && !(mode & DISPMODE_JIT))
     reset_hotcount = 0;
   if (reset_hotcount && lj_dispatch_hotcount_publish(g) == 0)
@@ -525,7 +537,7 @@ retry:
 #endif
   /* Never write a live peer's dispatch table here. Refresh only the caller's
   ** TG and perform a fresh exact-owner revalidation before any local recorder
-  ** overlay. A foreign recorder is repaired by its REDISPATCH ACK. */
+  ** overlay. An owner with stale dispatch repairs it at its next poll. */
   {
     TGState *tg = G2TG(g);
     /* A counted leader may be repairing a native-parked owner. A signal
@@ -534,6 +546,7 @@ retry:
                (!lj_tg_in_native_acq(tg) && !lj_tg_jit_active_acq(tg))))
       lj_dispatch_sync_tg(g, tg);
   }
+#if !LJ_DISPATCH_TG_ONLY
   if (redispatch && nolock > 1)
     return;  /* Async callers must not run a counted handshake. */
 #if LJ_HASJIT
@@ -548,6 +561,7 @@ retry:
 #endif
   if (redispatch)
     (void)lj_gc2_handshake(g, LJ_GC2_HS_REDISPATCH);
+#endif
 }
 
 /* -- JIT mode setting ---------------------------------------------------- */
@@ -593,14 +607,24 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
     if ((mode & LUAJIT_MODE_FLUSH)) {
       (void)lj_trace_flushall_hs(L);
     } else {
+#if !LJ_DISPATCH_TG_ONLY
       int token = lj_jit_token_acquire_wait(G2J(g));
-      if (!(mode & LUAJIT_MODE_ON))
+#endif
+      if (!(mode & LUAJIT_MODE_ON)) {
 	jit_flags_setmask(G2J(g), JIT_F_ON, 0);
-      else
+#if LJ_DISPATCH_TG_ONLY
+	/* Cover an admission which raced the initial abort. A recorder
+	** which has not yet published START checks the flag itself. */
+	lj_trace_state_abort(G2J(g));
+#endif
+      } else {
 	jit_flags_setmask(G2J(g), 0, JIT_F_ON);
+      }
       lj_dispatch_update(g, 0);
+#if !LJ_DISPATCH_TG_ONLY
       if (token)
 	lj_jit_token_release(G2J(g));
+#endif
     }
     break;
   case LUAJIT_MODE_FUNC:

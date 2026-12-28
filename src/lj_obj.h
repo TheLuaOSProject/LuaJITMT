@@ -2004,8 +2004,9 @@ typedef struct GC2SSBNode GC2SSBNode;
 typedef struct GC2WeakOverflow GC2WeakOverflow;
 typedef struct GC2State {
 #if LJ_TARGET_X64 && LJ_TARGET_LINUX
-  /* A native loop observes debug events and the low gate byte together. */
-  uint8_t jit_poll_pad[3];
+  /* One x64 load observes dispatch mode, debug events and the trace gate. */
+  uint8_t jit_poll_pad[2];
+  uint8_t dispatchmode;
   uint8_t hookmask;
 #endif
   uint32_t jit_phase_gate;  /* Native trace entry admitted by GC2. */
@@ -2343,11 +2344,11 @@ typedef struct global_State {
   GCstr strempty;	/* Empty string. */
   uint8_t stremptyz;	/* Zero terminator of empty string. */
 #if LJ_TARGET_X64 && LJ_TARGET_LINUX
-  uint8_t hookmask_pad;	/* The hook mask is adjacent to the GC2 trace gate. */
+  uint8_t hookmask_pad, dispatchmode_pad;  /* Both live next to the GC2 gate. */
 #else
   uint8_t hookmask;	/* Hook mask. */
-#endif
   uint8_t dispatchmode;	/* Dispatch mode. */
+#endif
   uint8_t vmevmask;	/* VM event mask. */
   uint32_t hookactive;	/* Active debug hook callbacks. */
   uint32_t vmevent_owner;  /* TG serializing VM-event protected callbacks. */
@@ -2547,20 +2548,27 @@ static LJ_AINLINE void jit_owner_test_rel(global_State *g, uint32_t token,
 #endif
 #endif
 
+#define DISPMODE_JIT	0x10	/* Hot loop and function entry dispatch. */
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+#define dispatchmode_field(g) ((g)->gc2.dispatchmode)
+#else
+#define dispatchmode_field(g) ((g)->dispatchmode)
+#endif
+
 static LJ_AINLINE uint8_t dispatchmode_load_acq(global_State *g)
 {
-  return la_load8_acq(&g->dispatchmode);  /* 07 section 7.3 dispatch table. */
+  return la_load8_acq(&dispatchmode_field(g));
 }
 
 static LJ_AINLINE void dispatchmode_store_rel(global_State *g, uint8_t mode)
 {
-  la_store8_rel(&g->dispatchmode, mode);  /* 07 section 7.3 dispatch table. */
+  la_store8_rel(&dispatchmode_field(g), mode);
 }
 
 static LJ_AINLINE int dispatchmode_cas(global_State *g, uint8_t *oldp,
 				       uint8_t mode)
 {
-  return la_cas8(&g->dispatchmode, oldp, mode, LA_ACQ_REL, LA_ACQ);
+  return la_cas8(&dispatchmode_field(g), oldp, mode, LA_ACQ_REL, LA_ACQ);
 }
 
 static LJ_AINLINE uint8_t vmevmask_load_acq(global_State *g)
@@ -2827,7 +2835,10 @@ static LJ_AINLINE void mt_shutdown_rel(global_State *g, uint32_t shutdown)
 
 #if LJ_TARGET_X64 && LJ_TARGET_LINUX
 #define hookmask_field(g) ((g)->gc2.hookmask)
-#define LJ_X64_DISPATCH_GATE 0x100u
+#define LJ_X64_DISPATCH_MASK ((HOOK_EVENTMASK << 8) | DISPMODE_JIT)
+#define LJ_X64_DISPATCH_GATE 0x10000u
+LJ_STATIC_ASSERT(offsetof(GC2State, hookmask) ==
+                 offsetof(GC2State, dispatchmode) + 1);
 LJ_STATIC_ASSERT(offsetof(GC2State, jit_phase_gate) ==
                  offsetof(GC2State, hookmask) + 1);
 LJ_STATIC_ASSERT(offsetof(GC2State, thread_scan_cycle) == 16);

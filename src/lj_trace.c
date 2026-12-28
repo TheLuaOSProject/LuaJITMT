@@ -15666,6 +15666,14 @@ static int trace_stop(jit_State *J)
   }
 
   trace_test_stop_checkpoint(J, 2);  /* Admission transferred to token lifetime. */
+#if LJ_DISPATCH_TG_ONLY
+  /* A controller can disable the engine during parent admission. Honor
+  ** the abort up to the last reversible point. A later disable leaves
+  ** committed traces intact, including the publication suffix below. */
+  if (!(jit_flags_acq(J) & JIT_F_ON) ||
+      lj_trace_state_aborted(lj_trace_state_load(J)))
+    lj_trace_err(J, LJ_TRERR_RETRY);
+#endif
   /* Commit and publish the final trace before enabling bytecode/exits. */
   lj_mcode_commit(J, J->cur.mcode);
   lj_mcode_sync_core(J);
@@ -16079,6 +16087,16 @@ static TValue *trace_state(lua_State *L, lua_CFunction dummy, void *ud)
     case LJ_TRACE_START:
       {
 	TraceStartResult start_result;
+#if LJ_DISPATCH_TG_ONLY
+	/* Root and side admissions can both observe ON, then be paused
+	** before publishing START. Recheck under the published recorder
+	** state so a concurrent engine disable either stops us here or
+	** aborts the active recording. */
+	if (!(jit_flags_acq(J) & JIT_F_ON)) {
+	  trace_terminal_release(J->L, J);
+	  return NULL;
+	}
+#endif
 	if (lj_trace_state_aborted(
 	      lj_trace_state_store_active(J, LJ_TRACE_RECORD)))
 	  goto retry;

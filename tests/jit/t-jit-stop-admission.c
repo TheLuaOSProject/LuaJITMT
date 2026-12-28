@@ -14,8 +14,10 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
+#include "luajit.h"
 #include "lj_atomic.h"
 #include "lj_bc.h"
+#include "lj_dispatch.h"
 #include "lj_func.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
@@ -34,6 +36,8 @@
 /* Private fixture seam; deliberately not part of the runtime header API. */
 LJ_FUNC void lj_trace_test_set_stop_hook(
   void (*hook)(jit_State *J, uint32_t stage));
+
+typedef enum { RECLAIM, INVALIDATE_PARENT, DISABLE_ENGINE, GDB_FAILURE } StopAction;
 
 typedef struct StopAdmissionCtx {
   global_State *g;
@@ -57,7 +61,7 @@ typedef struct StopAdmissionCtx {
   uint32_t stop_events;
   uint8_t oldflags;
   uint8_t oldcount;
-  int invalidate;
+  StopAction action;
   pthread_t reclaimer;
 } StopAdmissionCtx;
 
@@ -157,12 +161,18 @@ static void stop_checkpoint(jit_State *J, uint32_t stage)
   assert(gc2_smr_readers_acq(ctx->g) == 0);
   ctx->fired = 1;
 #ifdef LUAJIT_USE_GDBJIT
-  if (stage == 4) {
+  if (ctx->action == GDB_FAILURE) {
+    assert(stage == 4);
     fail_gdb_alloc = 1;
     return;
   }
 #endif
-  if (ctx->invalidate) {
+  if (ctx->action == DISABLE_ENGINE) {
+    assert(luaJIT_setmode(J->L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF));
+    assert(!(jit_flags_acq(J) & JIT_F_ON));
+    return;
+  }
+  if (ctx->action == INVALIDATE_PARENT) {
     assert(stage == 1);
     ctx->oldflags = la_load8_acq(&ctx->parent->unused1);
     la_store8_rel(&ctx->parent->unused1,
@@ -188,7 +198,7 @@ static void call_probe(lua_State *L, int function_index, int flag)
   lua_pop(L, 1);
 }
 
-static void run_case(uint32_t stage, int invalidate)
+static void run_case(uint32_t stage, StopAction action)
 {
   lua_State *L = ljt_lua_newstate_openlibs();
   global_State *g = G(L);
@@ -200,7 +210,7 @@ static void run_case(uint32_t stage, int invalidate)
   memset(&ctx, 0, sizeof(ctx));
   ctx.g = g;
   ctx.stage = stage;
-  ctx.invalidate = invalidate;
+  ctx.action = action;
   lua_gc(L, LUA_GCSTOP, 0);
   lua_pushcfunction(L, trace_event);
   lua_setglobal(L, "stop_admission_event");
@@ -238,7 +248,7 @@ static void run_case(uint32_t stage, int invalidate)
   assert(J->curfinal == NULL && J->cur.traceno == 0);
   assert(lj_trace_state_load(J) == LJ_TRACE_IDLE);
   assert(gc2_smr_readers_acq(g) == 0);
-  if (!invalidate && stage <= 3) {
+  if (action == RECLAIM) {
     /* Completion and token release precede the fixture's reclaimer release. */
     assert(lj_gc2_test_idle_reclaim_paused());
     assert(la_load32_acq(&ctx.reclaimer_done) == 0);
@@ -249,7 +259,7 @@ static void run_case(uint32_t stage, int invalidate)
   assert(lj_jit_token_try_l(L, J));
   child = traceref_safe(J, ctx.traceno);
   snap = &trace_snap_acq(ctx.parent)[ctx.exitno];
-  if (stage == 1) {
+  if (stage == 1 || (action == DISABLE_ENGINE && stage == 2)) {
     assert(child == NULL);
     assert(J->mctop == ctx.oldmctop);
     assert(trace_retired_unpublished_acq(ctx.scratch));
@@ -260,10 +270,10 @@ static void run_case(uint32_t stage, int invalidate)
     assert(trace_exittarget_acq(ctx.parent, ctx.exitno) == ctx.oldtarget);
     assert(snap_count_acq(snap) == ctx.oldcount);
     assert(ctx.stop_events == 0);
-    if (invalidate) {
+    if (action != RECLAIM)
       assert(ctx.abort_events == 1);  /* Ordinary RETRY stays observable. */
+    if (action == INVALIDATE_PARENT)
       la_store8_rel(&ctx.parent->unused1, ctx.oldflags);
-    }
   } else {
     TraceNo tr = trace_nextside_acq(ctx.root);
     uint32_t linked = 0, children = trace_nchild_acq(ctx.root);
@@ -279,6 +289,8 @@ static void run_case(uint32_t stage, int invalidate)
     assert(children >= ctx.oldnchild + 1);
     assert(trace_exittarget_acq(ctx.parent, ctx.exitno) == trace_mcode_acq(child));
     assert(snap_count_acq(snap) == SNAPCOUNT_DONE);
+    if (action == DISABLE_ENGINE)
+      assert(ctx.stop_events == 1 && ctx.abort_events == 0);
 #ifdef LUAJIT_USE_GDBJIT
     if (stage == 4) {
       assert(trace_gdbjit_entry_acq(child) == NULL);
@@ -287,7 +299,7 @@ static void run_case(uint32_t stage, int invalidate)
 #endif
   }
   lj_jit_token_release_l(L, J);
-  if (!invalidate && stage <= 3) {
+  if (action == RECLAIM) {
     lj_gc2_test_idle_reclaim_release();
     assert(pthread_join(ctx.reclaimer, NULL) == 0);
     assert(la_load32_acq(&ctx.reclaimer_done) != 0);
@@ -295,20 +307,26 @@ static void run_case(uint32_t stage, int invalidate)
   }
   alarm(0);
   active_ctx = NULL;
+  if (action == DISABLE_ENGINE)
+    assert(luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_ON));
   for (i = 0; i < 8; i++)
     call_probe(L, probe, 1);
   lua_close(L);
-  printf("side publication stage=%u invalidation=%d OK\n", stage, invalidate);
+  printf("side publication stage=%u action=%d OK\n", stage, action);
 }
 
 int main(void)
 {
-  run_case(1, 0);  /* Reclaimer wins before admission: abort before publication. */
-  run_case(2, 0);  /* Reclaimer closes after admission, before trace_save(). */
-  run_case(3, 0);  /* Reclaimer closes after trace_save(), before parent linking. */
-  run_case(1, 1);  /* Validation failure retains the ordinary abort event. */
+  run_case(1, RECLAIM);  /* Reclaimer wins before admission. */
+  run_case(2, RECLAIM);  /* After admission, before trace_save(). */
+  run_case(3, RECLAIM);  /* After trace_save(), before parent linking. */
+  run_case(1, INVALIDATE_PARENT);  /* Preserve the ordinary abort event. */
+#if LJ_DISPATCH_TG_ONLY
+  run_case(2, DISABLE_ENGINE);  /* The recorder can still roll back. */
+  run_case(3, DISABLE_ENGINE);  /* Finish linking committed machine code. */
+#endif
 #ifdef LUAJIT_USE_GDBJIT
-  run_case(4, 0);  /* GDB allocation failure cannot unpublish the linked trace. */
+  run_case(4, GDB_FAILURE);  /* The linked trace remains published. */
 #endif
   puts("t-jit-stop-admission OK");
   return 0;
