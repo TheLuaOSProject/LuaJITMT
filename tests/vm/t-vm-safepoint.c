@@ -854,8 +854,16 @@ int main(void)
   assert(g->gc2.hs_epoch == epoch0);
   assert(tg->hs_epoch_ack == g->gc2.hs_epoch);
   epoch0 = g->gc2.hs_epoch;
-  assert(luaL_dostring(L, "jit.off(function() end)") == LUA_OK);
-  assert(g->gc2.hs_epoch == epoch0 + 1u);
+  /* A disabled prototype with no compiled roots needs no peer exit.
+  ** Check both the semantic flag and the absence of a retirement pass. */
+  scoped_slots0 = gc2_jit_scoped_slots_retired_acq(g);
+  assert(luaL_dostring(L,
+    "local f = function() end; jit.off(f); return f") == LUA_OK);
+  assert(lua_isfunction(L, -1));
+  assert(proto_flags_acq(funcproto(funcV(L->top-1))) & PROTO_NOJIT);
+  assert(gc2_jit_scoped_slots_retired_acq(g) == scoped_slots0);
+  lua_pop(L, 1);
+  assert(g->gc2.hs_epoch == epoch0);
   assert(tg->hs_epoch_ack == g->gc2.hs_epoch);
   epoch0 = g->gc2.hs_epoch;
   assert(luaL_dostring(L, "jit.flush(1)") == LUA_OK);

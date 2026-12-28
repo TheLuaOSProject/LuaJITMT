@@ -356,8 +356,22 @@ int main(void)
   /* Turning off does not reset. Turning back on advances one generation.
   ** A TG-local VM can publish both while a non-native peer is paused. */
 #if LJ_DISPATCH_TG_ONLY
+  ljt_lua_loadstring(L, "local function f(x) return x + 1 end return f");
   (void)lj_native_leave_tg(&peer);
   assert(!lj_tg_dispatch_events_pending(&peer));
+  {
+    uint64_t epoch = gc2_hs_epoch_acq(g);
+    GCproto *pt = funcproto(funcV(L->top-1));
+    /* There is no trace to retire. This peer cannot acknowledge a
+    ** scoped flush, including for the uncompiled child. */
+    assert(luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_OFF));
+    assert(proto_flags_acq(pt) & PROTO_NOJIT);
+    assert(luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_FLUSH));
+    assert(luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON));
+    assert(!(proto_flags_acq(pt) & PROTO_NOJIT));
+    assert(gc2_hs_epoch_acq(g) == epoch);
+    lua_pop(L, 1);
+  }
 #endif
   assert(luaJIT_setmode(L, 0, LUAJIT_MODE_OFF|LUAJIT_MODE_ENGINE) == 1);
   assert(desired_generation(g) == generation);

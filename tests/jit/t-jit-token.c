@@ -10,6 +10,7 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
+#include "luajit.h"
 
 #include "lj_obj.h"
 #include "lj_atomic.h"
@@ -619,6 +620,69 @@ static void expect_flush_waits_for_token(lua_State *L, const char *code,
     ljt_lua_dostring(L, "assert(lj_m6_token_tracecount() == 0)\n");
 }
 
+#if LJ_DISPATCH_TG_ONLY
+static int proto_contains_op(GCproto *pt, BCOp op)
+{
+  BCPos i;
+  for (i = 0; i < pt->sizebc; i++)
+    if (bc_op(bc_load_acq(proto_bc(pt) + i)) == op)
+      return 1;
+  return 0;
+}
+
+static void expect_enable_without_token(lua_State *L)
+{
+  global_State *g = G(L);
+  uint32_t owner = foreign_token_owner(L);
+  GCproto *outer, *leaf;
+  int base = lua_gettop(L);
+  ljt_lua_dostring(L,
+    "jit.on(); jit.opt.start('hotloop=1')\n"
+    "local function outer()\n"
+    "  return function(n)\n"
+    "    local s = 0; for i = 1, n do s = s + i end; return s\n"
+    "  end\n"
+    "end\n"
+    "jit.off(outer, true)\n"
+    "local leaf = outer()\n"
+    "for i = 1, 16 do assert(leaf(80) == 3240) end\n"
+    "return outer, leaf\n");
+  assert(lua_gettop(L) == base + 2);
+  outer = funcproto(funcV(L->top-2));
+  leaf = funcproto(funcV(L->top-1));
+  assert(proto_flags_acq(outer) & PROTO_NOJIT);
+  assert(proto_flags_acq(leaf) & PROTO_NOJIT);
+  assert(proto_contains_op(leaf, BC_IFORL));
+
+  /* No releasing thread. Re-enable a child without the parent, then
+  ** finish a stopped scan whose NOJIT bit was already cleared. */
+  jit_owner_test_rel(g, owner, 0);
+  assert(luaJIT_setmode(L, -2, LUAJIT_MODE_ALLSUBFUNC | LUAJIT_MODE_ON));
+  assert(proto_flags_acq(outer) & PROTO_NOJIT);
+  assert(!(proto_flags_acq(leaf) & PROTO_NOJIT));
+  assert(proto_contains_op(leaf, BC_FORL));
+  assert(!proto_contains_op(leaf, BC_IFUNCF));
+  assert(jit_token_acq(g) == owner);
+  {
+    BCIns *pc = proto_bc(leaf);
+    BCIns expected = bc_load_acq(pc);
+    assert(bc_op(expected) == BC_FUNCF);
+    assert(bc_publish_op_cas(pc, &expected, BC_IFUNCF));
+    assert(luaJIT_setmode(L, -1, LUAJIT_MODE_FUNC | LUAJIT_MODE_ON));
+    assert(bc_load_acq(pc) == expected);
+  }
+  assert(luaJIT_setmode(L, -2, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON));
+  assert(!(proto_flags_acq(outer) & PROTO_NOJIT));
+  assert(jit_token_acq(g) == owner);
+  assert(!(la_load32_acq(&g->jit_owner_wait_seq) & 1u));
+  jit_owner_test_rel(g, 0, 0);
+  lua_pushinteger(L, 80);
+  ljt_lua_pcall(L, 1, 1, "re-enabled numeric for");
+  assert(lua_tointeger(L, -1) == 3240);
+  lua_settop(L, base);
+}
+#endif
+
 static void expect_opt_start_without_token(lua_State *L)
 {
   global_State *g = G(L);
@@ -1185,6 +1249,9 @@ int main(void)
     "for tr = 1, 1024 do\n"
     "  if util.traceinfo(tr) then jit.flush(tr); break end\n"
     "end\n", 0);
+#if LJ_DISPATCH_TG_ONLY
+  expect_enable_without_token(L);
+#endif
   expect_opt_start_without_token(L);
   expect_token_wait_stopreq(L,
     "local ok, err = pcall(jit.flush)\n"

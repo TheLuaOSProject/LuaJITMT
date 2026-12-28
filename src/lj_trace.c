@@ -12782,19 +12782,26 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
   (void)lj_trace_free_gc(g, T);
 }
 
-/* Re-enable compiling a prototype by unpatching any modified bytecode. */
+/* Keep the hint sticky. A second enabler must be able to finish this
+** scan if the first stopped after clearing NOJIT. Only replace the exact
+** disabled instruction we inspected. A newly published JFORL carries a
+** trace number where FORL would expect a branch displacement. */
 static void trace_reenableproto(GCproto *pt)
 {
-  if ((proto_flags_acq(pt) & PROTO_ILOOP)) {
+  uint8_t flags = la_and8_acqrel(&pt->flags, (uint8_t)~PROTO_NOJIT);
+  if (flags & PROTO_ILOOP) {
     BCIns *bc = proto_bc(pt);
     BCPos i, sizebc = pt->sizebc;
-    (void)la_and8_acqrel(&pt->flags, (uint8_t)~PROTO_ILOOP);
-    if (bc_op(bc[0]) == BC_IFUNCF)
-      bc_publish_op(&bc[0], BC_FUNCF);
+    BCIns ins = bc_load_acq(bc);
+    if (bc_op(ins) == BC_IFUNCF)
+      (void)bc_publish_op_cas(bc, &ins, BC_FUNCF);
     for (i = 1; i < sizebc; i++) {
-      BCOp op = bc_op(bc[i]);
+      BCOp op;
+      ins = bc_load_acq(&bc[i]);
+      op = bc_op(ins);
       if (op == BC_IFORL || op == BC_IITERL || op == BC_ILOOP)
-	bc_publish_op(&bc[i], (int)op+(int)BC_LOOP-(int)BC_ILOOP);
+	(void)bc_publish_op_cas(&bc[i], &ins,
+			       (BCOp)((int)op + (int)BC_LOOP - (int)BC_ILOOP));
     }
   }
 }
@@ -14240,15 +14247,14 @@ static uint32_t trace_flushproto(jit_State *J, GCproto *pt)
 static uint32_t setptmode(jit_State *J, GCproto *pt, int mode)
 {
   if ((mode & LUAJIT_MODE_ON)) {  /* (Re-)enable JIT compilation. */
-    (void)la_and8_acqrel(&pt->flags, (uint8_t)~PROTO_NOJIT);
     trace_reenableproto(pt);  /* Unpatch all ILOOP etc. bytecodes. */
     return 0;
   } else {  /* Flush and/or disable JIT compilation. */
-    uint32_t flushed;
     if (!(mode & LUAJIT_MODE_FLUSH))
       (void)la_or8_acqrel(&pt->flags, PROTO_NOJIT);
-    flushed = trace_flushproto(J, pt);  /* Flush all traces of prototype. */
-    return (mode & LUAJIT_MODE_FLUSH) ? flushed : flushed + 1u;
+    /* The token excludes a new root. Changing NOJIT alone has no native
+    ** edge to unlink and needs no EXIT_TRACES acknowledgement. */
+    return trace_flushproto(J, pt);
   }
 }
 
@@ -15481,8 +15487,16 @@ static TraceStartResult trace_start(jit_State *J)
 	BCIns expected = root_startins;
 	BCOp disabled =
 	  (BCOp)((int)op + (int)BC_ILOOP - (int)BC_LOOP);
-	if (bc_publish_op_cas(J->pc, (uint32_t *)&expected, disabled))
-	  (void)la_or8_acqrel(&J->pt->flags, PROTO_ILOOP);
+	/* Advertise a possible patch before installing it. Order the
+	** completed instruction against jit.on's fetch-and on the same
+	** flag byte. Either its scan sees the patch or we undo it here.
+	** The recorder token excludes a new jit.off during this sequence. */
+	if ((la_or8_acqrel(&J->pt->flags, PROTO_ILOOP) & PROTO_NOJIT) &&
+	    bc_publish_op_cas(J->pc, &expected, disabled) &&
+	    !(la_or8_acqrel(&J->pt->flags, 0) & PROTO_NOJIT)) {
+	  setbc_op(&expected, disabled);
+	  (void)bc_publish_cas(J->pc, &expected, root_startins);
+	}
       }
     }
     return TRACE_START_RESULT_IDLE;  /* Silently ignored. */

@@ -631,7 +631,10 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
   case LUAJIT_MODE_ALLFUNC:
   case LUAJIT_MODE_ALLSUBFUNC: {
     LJStateClaim claim;
-    int token = lj_jit_token_acquire_wait(G2J(g));
+    /* Enabling a prototype only restores hot opcodes on the rooted tree.
+    ** Flushing still needs the owner of the published trace topology. */
+    int token = LJ_DISPATCH_TG_ONLY && (mode & LUAJIT_MODE_ON) ?
+      0 : lj_jit_token_acquire_wait(G2J(g));
     cTValue *tv;
     GCproto *pt;
     if (!lj_state_tryclaim(L, lj_thr_current_id(g), &claim)) {
