@@ -2409,6 +2409,9 @@ typedef struct global_State {
   GCSize mt_gc_threshold;  /* Saved automatic-GC threshold. */
   TabResizeState tab_resize;  /* Cold persistent table-resize state. */
   uint32_t mt_openuv;  /* Bit 0: activated; bits 1..31: open upvalue count. */
+#if LJ_HASJIT
+  uint32_t jit_owner_wait_seq;  /* Explicit controls waiting on jit_owner_word. */
+#endif
   struct global_State *locale_next;  /* Process locale admission list. */
 } global_State;
 
@@ -2534,7 +2537,10 @@ static LJ_AINLINE int jit_token_release_exact(global_State *g,
 					       uint32_t owner)
 {
   LJJitOwnerWord old = jit_owner_pack(owner, 0);
-  return owner != 0 && jit_owner_word_cas(g, &old, jit_owner_pack(0, 0));
+  if (!owner || !jit_owner_word_cas(g, &old, jit_owner_pack(0, 0)))
+    return 0;
+  la_owner_notify(&g->jit_owner_wait_seq);
+  return 1;
 }
 
 #if defined(LJ_GC2_TEST_HELPERS) || defined(LJ_TRACE_TEST_HELPERS)
@@ -2544,6 +2550,8 @@ static LJ_AINLINE void jit_owner_test_rel(global_State *g, uint32_t token,
 					   uint32_t lifecycle)
 {
   la_store64_rel(&g->jit_owner_word, jit_owner_pack(token, lifecycle));
+  if (!token && !lifecycle)
+    la_owner_notify(&g->jit_owner_wait_seq);
 }
 #endif
 #endif
@@ -3206,10 +3214,7 @@ static LJ_AINLINE int lj_state_grayagain_cycle_cas(lua_State *L,
 
 static LJ_AINLINE void lj_state_owner_notify(lua_State *L)
 {
-  uint32_t seq = la_load32_acq(&L->owner_wait_seq);
-  if ((seq & 1u) && la_cas32(&L->owner_wait_seq, &seq, seq + 1u,
-			      LA_ACQ_REL, LA_ACQ))
-    la_futex_wake(&L->owner_wait_seq, 0x7fffffff);
+  la_owner_notify(&L->owner_wait_seq);
 }
 
 static LJ_AINLINE uint64_t lj_state_scan_epoch_acq(const lua_State *L)

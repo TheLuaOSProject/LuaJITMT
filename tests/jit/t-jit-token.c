@@ -428,13 +428,26 @@ static void expect_loop_xpoll_shape(lua_State *L, int want_xpoll)
     assert(trace_ir_xpoll_wide_count(T) == 0);
 }
 
-static void *release_jit_token_after_delay(void *arg)
+static void *release_jit_token_when_armed(void *arg)
 {
   TokenReleaseCtx *ctx = (TokenReleaseCtx *)arg;
-  (void)lj_thr_sleep_ns(NULL, 30000000);
-  assert(jit_token_acq(ctx->g) == ctx->owner);
+  global_State *g = ctx->g;
+  LJJitOwnerWord reservation = jit_owner_pack(0, ctx->owner);
+  int i;
+  for (i = 0; i < 5000; i++) {
+    if (la_load32_acq(&g->jit_owner_wait_seq) & 1u)
+      break;
+    (void)lj_thr_sleep_ns(NULL, 1000000);
+  }
+  assert(i < 5000);
+  /* A callback may return its reservation to the recorder while a flush
+  ** is parked. The same registration covers both nonzero forms. */
+  if (jit_owner_word_acq(g) == reservation) {
+    assert(jit_owner_word_cas(g, &reservation, jit_owner_pack(ctx->owner, 0)));
+    assert(la_load32_acq(&g->jit_owner_wait_seq) & 1u);
+  }
+  assert(jit_token_release_exact(g, ctx->owner));
   la_store32_rel(&ctx->released, 1);
-  jit_owner_test_rel(ctx->g, 0, 0);
   return NULL;
 }
 
@@ -443,7 +456,8 @@ static void *publish_stopreq_while_token_waits(void *arg)
   TokenStopReqCtx *ctx = (TokenStopReqCtx *)arg;
   int i;
   for (i = 0; i < 5000; i++) {
-    if (lj_tg_in_native_acq(ctx->tg)) {
+    if ((la_load32_acq(&ctx->g->jit_owner_wait_seq) & 1u) &&
+        lj_tg_in_native_acq(ctx->tg)) {
       la_store32_rel(&ctx->saw_native, 1);
       break;
     }
@@ -452,8 +466,7 @@ static void *publish_stopreq_while_token_waits(void *arg)
   assert(la_load32_acq(&ctx->saw_native) != 0);
   la_store32_rel(&ctx->signaled,
 		 lj_safepoint_handshake(ctx->g, LJ_GC2_HS_STOPREQ));
-  assert(jit_token_acq(ctx->g) == ctx->owner);
-  jit_owner_test_rel(ctx->g, 0, 0);
+  assert(jit_token_release_exact(ctx->g, ctx->owner));
   la_store32_rel(&ctx->released, 1);
   return NULL;
 }
@@ -591,12 +604,17 @@ static void expect_flush_waits_for_token(lua_State *L, const char *code,
   ctx.g = g;
   ctx.owner = foreign_token_owner(L);
   ctx.released = 0;
-  jit_owner_test_rel(g, ctx.owner, 0);
-  assert(pthread_create(&th, NULL, release_jit_token_after_delay, &ctx) == 0);
+  assert(!(la_load32_acq(&g->jit_owner_wait_seq) & 1u));
+  if (expect_all_flushed)
+    jit_owner_test_rel(g, ctx.owner, 0);
+  else
+    jit_owner_test_rel(g, 0, ctx.owner);
+  assert(pthread_create(&th, NULL, release_jit_token_when_armed, &ctx) == 0);
   ljt_lua_dostring(L, code);
   assert(pthread_join(th, NULL) == 0);
   assert(la_load32_acq(&ctx.released) == 1);
   assert(jit_token_acq(g) == 0);
+  assert(!(la_load32_acq(&g->jit_owner_wait_seq) & 1u));
   if (expect_all_flushed)
     ljt_lua_dostring(L, "assert(lj_m6_token_tracecount() == 0)\n");
 }

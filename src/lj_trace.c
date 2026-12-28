@@ -2960,16 +2960,27 @@ int lj_jit_trace_flush_close_l(lua_State *L, jit_State *J,
 
 int lj_jit_token_acquire_wait(jit_State *J)
 {
+  global_State *g = J2G(J);
   TGState *tg = J2TG(J);
   lua_State *L = tg ? lj_tg_load_cur_L(tg) : NULL;
   int had_stopreq = lj_safepoint_had_stopreq(L);
   if (lj_jit_token_held(J))
     return 0;
   for (;;) {
+    LJJitOwnerWord owner;
+    uint32_t actions = 0;
     if (lj_jit_token_try(J))
       return 1;
+    /* An explicit flush or first shared admission must retire existing
+    ** code before returning. A recorder and its callback reservation
+    ** share the same compiler workspace. Wait for final release of that
+    ** pair, including across callback handoff. Hot recording only tries. */
     lj_trace_state_abort(J);
-    lj_safepoint_checkstop_fresh(L, lj_thr_retry_yield(L), had_stopreq);
+    owner = jit_owner_word_acq(g);
+    if (owner)
+      actions = lj_thr_wait_owner(L, &g->jit_owner_word, owner,
+                                  &g->jit_owner_wait_seq, LJ_THR_WAIT_NS);
+    lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
   }
 }
 

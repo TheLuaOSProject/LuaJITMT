@@ -437,6 +437,9 @@ LJ_FUNC uint32_t lj_thr_retry_yield(lua_State *L);
 #define LJ_THR_WAIT_NS 1000000
 LJ_FUNC uint32_t lj_thr_wait_u32(lua_State *L, uint32_t *word,
                                 uint32_t expected, int64_t ns);
+LJ_FUNC uint32_t lj_thr_wait_owner(lua_State *L, uint64_t *word,
+                                  uint64_t expected, uint32_t *signal,
+                                  int64_t ns);
 static LJ_AINLINE uint32_t lj_thr_lock_wait(lua_State *L, uint32_t *word,
                                           int64_t ns)
 {

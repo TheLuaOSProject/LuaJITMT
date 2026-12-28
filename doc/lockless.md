@@ -23,6 +23,13 @@ particular thread clears a flag is a wait, even if it only calls
   the same word contended before sleeping. `la_lock_release` wakes all only
   if it observes that marker. A timeout never removes another waiter's
   registration. This is a sleeping mutex with no FIFO guarantee.
+* **Owners with an identity.** A state claim records a thread and actor.
+  The compiler records a token and callback reservation. These must change
+  as complete 64-bit pairs. `lj_thr_wait_owner` arms a separate generation
+  and confirms the same pair before parking. `la_owner_notify` consumes
+  the registration on release. A stack scanner can lose the right to
+  access the state on release, so waiters on its temporary claim yield
+  and recheck instead. Hot recording never waits for compiler ownership.
 * **Notifications.** `lj_thr_wait_u32` in `src/lj_thr.c` parks on an exact
   32-bit value. It publishes the caller as native so GC can still scan its
   roots and returns pending safepoint actions. The caller keeps the word

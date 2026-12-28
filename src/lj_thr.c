@@ -2130,28 +2130,36 @@ uint32_t lj_state_owner_wait(lua_State *L, lua_State *target, uint32_t owner,
 			     int64_t ns)
 {
   LJStateOwner expected;
-  uint32_t seq;
   if (!target || owner == 0)
     return 0;
+  /* Scan release publishes zero as its final access to the state. It
+  ** cannot send a second notification after that lifetime boundary. */
   if (owner == LJ_THREAD_GCSCAN || owner == LJ_THREAD_GCPREP)
     return lj_thr_retry_yield(L);
   expected = lj_state_owner_word_acq(target);
   if (lj_state_owner_tid(expected) != owner)
     return 0;
-  seq = la_load32_acq(&target->owner_wait_seq);
+  return lj_thr_wait_owner(L, &target->thr_owner, expected,
+                           &target->owner_wait_seq, ns);
+}
+
+uint32_t lj_thr_wait_owner(lua_State *L, uint64_t *word, uint64_t expected,
+                           uint32_t *signal, int64_t ns)
+{
+  uint32_t seq = la_load32_acq(signal);
   if (!(seq & 1u)) {
-    if (!la_cas32(&target->owner_wait_seq, &seq, seq + 1u, LA_ACQ_REL, LA_ACQ))
+    if (!la_cas32(signal, &seq, seq + 1u, LA_ACQ_REL, LA_ACQ))
       return 0;
     seq++;
   }
-  /* Order registration against the releasing owner's CAS to GCSCAN (or
-  ** its actor handoff) on the same atomic word. If we win, its acquire CAS
+  /* Order registration against the releasing owner's CAS on the same
+  ** full word, including any actor handoff. If we win, its acquire CAS
   ** observes the armed generation. If we lose, retry without sleeping. The
   ** kernel compares the generation, so a wake before syscall entry counts
   ** even if the numeric owner id remains the same. */
-  if (!lj_state_owner_word_cas(target, &expected, expected))
+  if (!la_cas64(word, &expected, expected, LA_ACQ_REL, LA_ACQ))
     return 0;
-  return lj_thr_wait_u32(L, &target->owner_wait_seq, seq, ns);
+  return lj_thr_wait_u32(L, signal, seq, ns);
 }
 
 /* A parked mutator must stay visible to stack scans and shutdown. The

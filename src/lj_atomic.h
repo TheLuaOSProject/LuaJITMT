@@ -362,6 +362,17 @@ LA_INLINE void la_futex_wake_counted(uint32_t *p, uint32_t *waiters, int n)
     la_futex_wake(p, n);
 }
 
+/* A 64-bit owner can carry two identities and cannot double as a futex.
+** Its waiters arm one odd generation in lj_thr_wait_owner. Call this
+** after replacing the exact owner, while the signal word is still live.
+** A new owner may already be present. All waiters recheck ownership. */
+LA_INLINE void la_owner_notify(uint32_t *signal)
+{
+  uint32_t seq = la_load32_acq(signal);
+  if ((seq & 1u) && la_cas32(signal, &seq, seq + 1u, LA_ACQ_REL, LA_ACQ))
+    (void)la_futex_wake(signal, 0x7fffffff);
+}
+
 /* One waitable lock protocol for operations that require exclusive
 ** ownership. A failed try never parks. Before sleeping a contender changes
 ** HELD to CONTENDED, or finds that another waiter already did so. A release
