@@ -73,7 +73,8 @@ operations contend or let a stale wake authorize a new operation.
 | FFI declaration changes | A full parse can complete a tag in place. Two concurrent writers could overwrite each other's rollback records. | `lj_ctype_parse_lock` claims an odd generation. Unlock publishes the next even generation and wakes registered readers and writers. |
 | Locale | libc owns a process-wide locale and may reuse the returned string. Heap registration, checking for active participants, mutation and copying the result must agree. | `lib_os.c` uses a process lock and a temporary writer flag observed by entrants. The lock is released before handing a Lua string to the caller. |
 | Profiling and optional GDB JIT support | Signal and timer state and the debugger descriptor are process resources. Stopping a session must respect callbacks and descriptor lifetimes. | `lj_profile.c` waits on lifecycle changes and active callbacks. `lj_gdbjit.c` uses try-only live updates. Teardown waits to unregister surviving entries. |
-| Startup, shutdown and finalization | A worker needs a published state before entry. A closing heap cannot free storage reachable by a worker. A finalizer must run once and can call Lua. | `lib_threading.c` tracks entrants and live workers. GC2 and FFI retain finalizer records until the corresponding generation is finished. |
+| Worker startup and completion | Stack setup can fail. A fresh shutdown request must let the parent cancel startup before the child runs user code. | In `lib_threading.c` the worker publishes READY. The parent changes it to RUNNING and returns immediately, even if the child stops there. Cancellation can win before or after READY. The same state word wakes the parent on setup failure and all joiners on DONE. Timed waits let owners service safepoints. |
+| Shutdown and finalization | A closing heap cannot free storage reachable by a worker. A finalizer must run once and can call Lua. | `lib_threading.c` tracks entrants and live workers. GC2 and FFI retain finalizer records until the corresponding generation is finished. |
 
 ## Checking a change
 
@@ -91,6 +92,9 @@ Useful checks include the following.
   commit and a cursor update.
 * `tests/threading/t-thread-live-slots.c` removes the original stack
   values and holds the child scan claim through a repeated join.
+* `tests/threading/t-threading-spawn-native.c` stops a released worker
+  before its user call. The parent must return from spawn and observe a
+  timed-out join. It also cancels startup on either side of READY.
 * `tests/gc/t-gc2-worker-scheduler.c` covers release before registration,
   several sleepers and a timeout on the same word.
 * `tests/gc/t-auto-control-peer-transitions.c` pauses a first attach or

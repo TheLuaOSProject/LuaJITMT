@@ -504,66 +504,45 @@ static uint32_t threading_futex_wait_l(lua_State *L, uint32_t *addr,
   return lj_thr_wait_u32(L, addr, expect, ns);
 }
 
-static void threading_wake_thread(LJThread *th)
+/* The state never returns to an earlier value. It is also the futex word,
+** so publication before a waiter reaches the kernel cannot be missed. The
+** child must finish stack setup (which can fail) before spawn succeeds.
+** Only the parent can authorize user code after checking for a fresh STOPREQ.
+** Once authorized, neither side needs another acknowledgement. */
+static int threading_start_change(LJThread *th, uint32_t from, uint32_t to)
 {
-  la_add32_rlx(&th->futex, 1);
-  la_futex_wake(&th->futex, INT_MAX);
-}
-
-static int threading_start_release(LJThread *th)
-{
-  uint32_t expect = LJ_THREAD_STARTING;
-  if (la_cas32(&th->state, &expect, LJ_THREAD_RUNNING, LA_ACQ_REL, LA_ACQ)) {
-    la_futex_wake(&th->state, INT_MAX);
-    return 1;
-  }
-  return expect == LJ_THREAD_RUNNING;
+  if (!la_cas32(&th->state, &from, to, LA_ACQ_REL, LA_ACQ))
+    return 0;
+  la_futex_wake(&th->state, INT_MAX);
+  return 1;
 }
 
 static void threading_start_abort(LJThread *th)
 {
-  for (;;) {
-    uint32_t state = la_load32_acq(&th->state);
-    uint32_t expect = LJ_THREAD_STARTING;
-    if (state != LJ_THREAD_STARTING)
-      return;
-    if (la_cas32(&th->state, &expect, LJ_THREAD_ABORTING,
-		 LA_ACQ_REL, LA_ACQ)) {
-      la_futex_wake(&th->state, INT_MAX);
-      return;
-    }
-  }
+  /* READY may win the first race. Never overwrite a completed failure. */
+  if (!threading_start_change(th, LJ_THREAD_STARTING, LJ_THREAD_ABORTING))
+    (void)threading_start_change(th, LJ_THREAD_READY, LJ_THREAD_ABORTING);
 }
 
-static int threading_worker_wait_start(lua_State *L, LJThread *th)
+static void threading_done(LJThread *th)
 {
-  int native = 0;
-  /* Parent checks fresh STOPREQ after pthread_create before user code runs. */
-  for (;;) {
-    uint32_t state = la_load32_acq(&th->state);
-    if (state == LJ_THREAD_RUNNING || state == LJ_THREAD_ABORTING ||
-	state == LJ_THREAD_DONE) {
-      if (native)
-	(void)lj_native_leave(L);
-      if (state == LJ_THREAD_RUNNING)
-	(void)lj_safepoint_poll(L);
-      return state == LJ_THREAD_RUNNING;
-    }
-    if (!native) {
-      lj_native_enter(L2TG(L));
-      native = 1;
-    }
-    (void)la_futex_wait(&th->state, state, LJ_THR_WAIT_NS);
-  }
+  /* Publish the tuple and wake all joiners, including shutdown and the
+  ** spawning parent if setup failed before the worker reached READY. */
+  la_store32_rel(&th->state, LJ_THREAD_DONE);
+  la_futex_wake(&th->state, INT_MAX);
 }
 
 static int threading_worker_start_ok(lua_State *L, LJThread *th)
 {
-  if (threading_worker_wait_start(L, th)) {
-    if (!lj_safepoint_had_stopreq(L))
-      return 1;
-  }
-  return 0;
+  uint32_t state;
+  if (!threading_start_change(th, LJ_THREAD_STARTING, LJ_THREAD_READY))
+    return 0;  /* Parent cancelled during stack setup. */
+  while ((state = la_load32_acq(&th->state)) == LJ_THREAD_READY)
+    (void)lj_thr_wait_u32(L, &th->state, state, LJ_THR_WAIT_NS);
+  if (state != LJ_THREAD_RUNNING)
+    return 0;
+  (void)lj_safepoint_poll(L);
+  return !lj_safepoint_had_stopreq(L);
 }
 
 static void threading_state_set_env(lua_State *L, lua_State *child, GCtab *env)
@@ -701,11 +680,13 @@ void lj_threading_shutdown(lua_State *L)
       lj_gc2_lease_release(&lease);
       continue;
     }
-    while (la_load32_acq(&th->state) != LJ_THREAD_DONE) {
-      uint32_t futex = la_load32_acq(&th->futex);
-      if (la_load32_acq(&th->state) == LJ_THREAD_DONE)
+    /* The final live decrement precedes DONE. Wait for the worker's
+    ** last result publication before reaping its native handle. */
+    for (;;) {
+      uint32_t state = la_load32_acq(&th->state);
+      if (state == LJ_THREAD_DONE)
 	break;
-      (void)threading_futex_wait_l(L, &th->futex, futex, LJ_THR_WAIT_NS);
+      (void)threading_futex_wait_l(L, &th->state, state, LJ_THR_WAIT_NS);
     }
     if (la_load32_acq(&th->joined) == 0) {
       uint32_t expect = 0;
@@ -950,7 +931,7 @@ static TValue *threading_worker_cp(lua_State *L, lua_CFunction dummy,
 
   /* The handle owns the startup arguments until join. Only the child's
   ** physical owner may relocate its stack or install these argument slots.
-  ** The first ready publication hands the fully populated stack to startup. */
+  ** READY publishes the fully populated stack to the parent. */
   if (!lj_state_rehome_stack(L))
     lj_err_mem(L);
   roots = lj_thread_start_roots_acq(th);
@@ -964,8 +945,6 @@ static TValue *threading_worker_cp(lua_State *L, lua_CFunction dummy,
     L->top = dst + 1;
     lj_state_stack_pubtv(L, L, dst);
   }
-  la_store32_rel(&th->start_ready, 1);
-  threading_wake_thread(th);
 
   if (!threading_worker_start_ok(L, th)) {
     th->status = LUA_ERRRUN;
@@ -975,8 +954,6 @@ static TValue *threading_worker_cp(lua_State *L, lua_CFunction dummy,
     th->nresults = 0;
   } else {
     lj_state_stack_pubrange(L, L);
-    la_store32_rel(&th->start_ready, 2);
-    threading_wake_thread(th);
     ctx->tg->str_vm_outer_cframe = L->cframe;
     status = lua_pcall(L, (int)th->nargs, LUA_MULTRET, 0);
     ctx->tg->str_vm_outer_cframe = NULL;
@@ -1060,8 +1037,7 @@ static void threading_worker_cleanup(ThreadingWorkerCtx *ctx)
   if (ctx->tls_set)
     lj_thr_set_tg(NULL);
   threading_gc_leave(g);
-  la_store32_rel(&th->state, LJ_THREAD_DONE);
-  threading_wake_thread(th);
+  threading_done(th);
 }
 
 static void *threading_worker(void *arg)
@@ -1299,23 +1275,11 @@ static int threading_join_core(lua_State *L, LJThread *th, int has_timeout,
       return 2;
     }
     {
-      uint32_t futex = la_load32_acq(&th->futex);
-      uint32_t actions;
       int had_stopreq = lj_safepoint_had_stopreq(L);
-      if (la_load32_acq(&th->state) == LJ_THREAD_DONE)
-	continue;
-      /* Join waiters still own their Lua stack. Root-scan handshakes cannot
-      ** remotely acknowledge them, and the handshake wakes the TG poll futex
-      ** rather than the thread-completion futex. Bounded waits let the owner
-      ** leave native state and apply safepoints without changing join timeout
-      ** semantics.
-      */
-      if (la_load32_acq(&th->state) != LJ_THREAD_DONE)
-	actions = threading_futex_wait_l(L, &th->futex, futex,
-					 threading_native_wait_slice(has_timeout,
-								     ns));
-      else
-	actions = 0;
+      /* Handshakes signal the TG poll word. Bound the wait on the handle
+      ** so this stack owner can service polls even without a completion. */
+      uint32_t actions = threading_futex_wait_l(
+	L, &th->state, state, threading_native_wait_slice(has_timeout, ns));
       lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
       lj_safepoint_string_join_checkpoint(L);
     }
@@ -1401,8 +1365,7 @@ static void threading_unstarted_tg_finish(lua_State *L, LJThread *th,
   global_State *g = G(L);
   if (!lj_tg_fini_thread(g, tg)) {
     la_store32_rel(&th->joined, 1);
-    la_store32_rel(&th->state, LJ_THREAD_DONE);
-    threading_wake_thread(th);
+    threading_done(th);
     return;
   }
   threading_live_remove(g, th);
@@ -2042,8 +2005,7 @@ static lua_State *threading_spawn_core(lua_State *L, GCtab *env, TValue *base,
     lj_err_mem(L);
   }
   /* The live handle owns L1 from startup through the first join. Subsequent
-  ** joins reach the result stack through the same userdata. A second global
-  ** state root would keep the handle and its results alive after Lua drops it. */
+  ** joins read the immutable result tuple from the same userdata. */
   threading_publish_thread_state(L, ud, th, L1);
   th->tg = tg;
   th->state = LJ_THREAD_STARTING;
@@ -2083,15 +2045,9 @@ static lua_State *threading_spawn_core(lua_State *L, GCtab *env, TValue *base,
       lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
       lj_err_callermsg(L, "VM shutdown in progress");
     }
-    while (la_load32_acq(&th->start_ready) == 0 &&
-	   la_load32_acq(&th->state) == LJ_THREAD_STARTING) {
-      uint32_t futex = la_load32_acq(&th->futex);
-      if (la_load32_acq(&th->start_ready) != 0 ||
-	  la_load32_acq(&th->state) != LJ_THREAD_STARTING)
-	break;
-      if (la_load32_acq(&th->start_ready) == 0 &&
-	  la_load32_acq(&th->state) == LJ_THREAD_STARTING)
-	actions |= threading_futex_wait_l(L, &th->futex, futex, LJ_THR_WAIT_NS);
+    while (la_load32_acq(&th->state) == LJ_THREAD_STARTING) {
+      actions |= threading_futex_wait_l(L, &th->state, LJ_THREAD_STARTING,
+					 LJ_THR_WAIT_NS);
       if (lj_safepoint_fresh_stopreq(L, actions, had_stopreq)) {
 	threading_join_aborted_start(L, th, &actions);
 	lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
@@ -2100,28 +2056,13 @@ static lua_State *threading_spawn_core(lua_State *L, GCtab *env, TValue *base,
     }
   }
 
-  if (!threading_start_release(th)) {
+  if (!threading_start_change(th, LJ_THREAD_READY, LJ_THREAD_RUNNING)) {
     uint32_t actions = 0;
     threading_join_aborted_start(L, th, &actions);
     lj_safepoint_checkstop_fresh(L, actions, lj_safepoint_had_stopreq(L));
     if (th->status == LUA_ERRMEM)
       lj_err_mem(L);
     lj_err_callermsg(L, "cannot start thread");
-  }
-  while (la_load32_acq(&th->start_ready) < 2 &&
-	 la_load32_acq(&th->state) == LJ_THREAD_RUNNING) {
-    uint32_t futex = la_load32_acq(&th->futex);
-    uint32_t actions;
-    int had_stopreq = lj_safepoint_had_stopreq(L);
-    if (la_load32_acq(&th->start_ready) >= 2 ||
-	la_load32_acq(&th->state) != LJ_THREAD_RUNNING)
-      break;
-    if (la_load32_acq(&th->start_ready) < 2 &&
-	la_load32_acq(&th->state) == LJ_THREAD_RUNNING)
-      actions = threading_futex_wait_l(L, &th->futex, futex, LJ_THR_WAIT_NS);
-    else
-      actions = 0;
-    lj_safepoint_checkstop_fresh(L, actions, had_stopreq);
   }
   return L1;
 }

@@ -36,6 +36,7 @@ typedef struct SpawnStopReqCtx {
 
 static TGState *pause_tg;
 static uint32_t pause_spawn_create;
+static int pause_after_ready;
 static uint32_t pause_seen;
 static uint32_t pause_release;
 static uint32_t child_ran;
@@ -47,6 +48,8 @@ static uint32_t retried_unstarted_fini;
 static uint32_t failed_spawn_arguments;
 static uint32_t fail_child_stack;
 static uint32_t child_stack_moves;
+static uint32_t hold_released_child;
+static uint32_t released_child_paused;
 static TGState *blocked_unstarted_tg;
 static pthread_t fixture_main_thread;
 
@@ -58,6 +61,27 @@ extern int __real_lj_vm_cpcall(lua_State *L, lua_CFunction func, void *ud,
 			       lua_CPFunction cp);
 extern int __real_lj_tg_fini_thread(global_State *g, TGState *tg);
 extern int __real_lj_state_rehome_stack(lua_State *L);
+extern void __real_lj_state_stack_pubrange(lua_State *L, lua_State *target);
+
+void __wrap_lj_state_stack_pubrange(lua_State *L, lua_State *target)
+{
+  if (la_load32_acq(&hold_released_child) &&
+      !pthread_equal(pthread_self(), fixture_main_thread)) {
+    GCudata *ud = lj_tg_load_thread_ud(lj_thr_get_tg());
+    LJThread *th = ud ? (LJThread *)uddata(ud) : NULL;
+    if (th && la_load32_acq(&th->state) == LJ_THREAD_RUNNING) {
+      /* The child has accepted the parent's release but has not called the
+      ** Lua function yet. Only a parent that returned from spawn can let
+      ** this worker continue. Bound the old two-way wait for diagnostics. */
+      int i;
+      la_store32_rel(&released_child_paused, 1);
+      for (i = 0; i < 3000 && la_load32_acq(&hold_released_child); i++)
+	sleep_ns(1000000L);
+      assert(!la_load32_acq(&hold_released_child));
+    }
+  }
+  __real_lj_state_stack_pubrange(L, target);
+}
 
 int __wrap_lj_state_rehome_stack(lua_State *L)
 {
@@ -130,10 +154,21 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
   expect = 1;
   if (pause_tg != NULL && lj_tg_in_native_acq(pause_tg) &&
       la_cas32(&pause_spawn_create, &expect, 2, LA_ACQ_REL, LA_ACQ)) {
+    if (pause_after_ready) {
+      LJThread *th = (LJThread *)arg;
+      int i;
+      assert(__real_pthread_create(thread, attr, start_routine, arg) == 0);
+      for (i = 0; i < 3000 &&
+	   la_load32_acq(&th->state) == LJ_THREAD_STARTING; i++)
+	sleep_ns(1000000L);
+      assert(la_load32_acq(&th->state) == LJ_THREAD_READY);
+    }
     la_store32_rel(&pause_seen, 1);
     while (la_load32_acq(&pause_release) == 0)
       sleep_ns(100000L);
     la_store32_rel(&pause_seen, 0);
+    if (pause_after_ready)
+      return 0;
   }
   return __real_pthread_create(thread, attr, start_routine, arg);
 }
@@ -198,6 +233,28 @@ static uint32_t start_active_gc_cycle(lua_State *L)
   return gc2_cycle_acq(g);
 }
 
+static void test_spawn_returns_after_release(void)
+{
+  lua_State *L = ljt_lua_newstate_openlibs();
+  int i;
+  la_store32_rel(&released_child_paused, 0);
+  la_store32_rel(&hold_released_child, 1);
+  ljt_lua_dostring(L,
+    "child = require('threading').spawn(function(x) return x.v end, {v=42})");
+  for (i = 0; i < 3000 && !la_load32_acq(&released_child_paused); i++)
+    sleep_ns(1000000L);
+  assert(la_load32_acq(&released_child_paused));
+  ljt_lua_dostring(L,
+    "assert(child:running())\n"
+    "local ok, why = child:join(0)\n"
+    "assert(ok == nil and why == 'timeout')\n");
+  la_store32_rel(&hold_released_child, 0);
+  ljt_lua_dostring(L,
+    "local ok, n = child:join(5)\n"
+    "assert(ok and n == 42 and not child:running())\n");
+  lua_close(L);
+}
+
 static void test_sticky_stopreq_spawn_ok(void)
 {
   lua_State *L = ljt_lua_newstate_openlibs();
@@ -220,7 +277,7 @@ static void test_sticky_stopreq_spawn_ok(void)
   lua_close(L);
 }
 
-static void test_fresh_stopreq_aborts_before_child_runs(void)
+static void test_fresh_stopreq_aborts_before_child_runs(int after_ready)
 {
   lua_State *L = ljt_lua_newstate_openlibs();
   global_State *g = G(L);
@@ -234,6 +291,7 @@ static void test_fresh_stopreq_aborts_before_child_runs(void)
   ctx.g = g;
   ctx.tg = tg;
   pause_tg = tg;
+  pause_after_ready = after_ready;
   la_store32_rel(&pause_spawn_create, 0);
   la_store32_rel(&pause_seen, 0);
   la_store32_rel(&pause_release, 0);
@@ -400,9 +458,11 @@ static void test_create_failure_retains_retry_tg_until_joined_close(void)
 int main(void)
 {
   fixture_main_thread = pthread_self();
+  test_spawn_returns_after_release();
   test_child_initializes_its_stack();
   test_sticky_stopreq_spawn_ok();
-  test_fresh_stopreq_aborts_before_child_runs();
+  test_fresh_stopreq_aborts_before_child_runs(0);
+  test_fresh_stopreq_aborts_before_child_runs(1);
   test_spawn_preserves_active_gc_cycle();
   test_create_failure_retains_retry_tg_until_joined_close();
   printf("t-threading-spawn-native OK: STOPREQ and retry teardown verified\n");

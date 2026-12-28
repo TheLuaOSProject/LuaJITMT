@@ -112,9 +112,10 @@ typedef enum LJThrTGResult {
 */
 
 #define LJ_THREAD_STARTING	0u
-#define LJ_THREAD_RUNNING	1u
-#define LJ_THREAD_DONE		2u
+#define LJ_THREAD_READY		1u
+#define LJ_THREAD_RUNNING	2u
 #define LJ_THREAD_ABORTING	3u
+#define LJ_THREAD_DONE		4u
 #define LJ_THREAD_OWNER_MAX	0xfffefffeu
 #define LJ_THREAD_STRUCT	0xfffeffffu
 #define LJ_THREAD_GCPREP	0xfffffffeu
@@ -233,12 +234,10 @@ typedef struct LJThread {
   TValue inline_results[2];
   uint32_t state;
   uint32_t joined;
-  uint32_t futex;
   uint32_t status;
   uint32_t nargs;
   uint32_t nresults;
   uint32_t start_root_count;
-  uint32_t start_ready;
   uint32_t main_thread;
 } LJThread;
 

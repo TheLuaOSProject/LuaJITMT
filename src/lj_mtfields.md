@@ -71,6 +71,7 @@ and the reasons for retaining them.
 | os_locale_writer | first attach exclusion | the sole writer stores 1 under os_locale_lock and fences before checking heaps. Entrants publish their reservation, fence and wait for 0 with the same lock protocol. |
 | LJChanSlot | queue position and payload | the full 128-bit word changes together. A successful slot transition commits the operation. Another thread may advance a lagging cursor. |
 | LJChan.signal | event generation and waiter count | one 64-bit acq_rel update. The upper half supplies the futex address. |
+| LJThread.state | one-way startup and completion state, also the futex address | startup uses acq_rel CAS from STARTING to READY to RUNNING. The parent can replace STARTING or READY with ABORTING. DONE is a release store. A waiter acquires the state and parks only on that exact value. |
 | LJThread.results / nresults | immutable join results owned by the thread userdata | the worker initializes the count and values before releasing the pointer, then publishes DONE. GC acquires the pointer before reading the count. Joiners acquire DONE before copying. Up to two results fit inside the handle. Larger arrays use the same lifetime rules as startup roots. |
 | g->str.tabh | RCU pointer | acq / rel |
 | cts->tab / top | permanent page directory and type ID frontier | acquire the published directory page and validate slot visibility. The allocation frontier alone does not commit a type. |
