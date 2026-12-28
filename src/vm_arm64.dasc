@@ -397,9 +397,9 @@ LJ_STATIC_ASSERT(GL_OFS(gc2.cycle_leader) <= 0xffffff &&
 LJ_STATIC_ASSERT(GL_OFS(gc2.alloc_since_trigger) >= 0 &&
 		 GL_OFS(gc2.alloc_since_trigger) <= 0xffffff &&
 		 (GL_OFS(gc2.alloc_since_trigger) & 7) == 0);
-LJ_STATIC_ASSERT(GL_OFS(gc2.hard_bytes) >= 0 &&
-		 GL_OFS(gc2.hard_bytes) <= 0xffffff &&
-		 (GL_OFS(gc2.hard_bytes) & 7) == 0);
+LJ_STATIC_ASSERT(GL_OFS(gc2.pacing) >= 0 &&
+		 GL_OFS(gc2.pacing) <= 0xffffff &&
+		 (GL_OFS(gc2.pacing) & 7) == 0);
 LJ_STATIC_ASSERT(GL_OFS(gcroot) + 8*GCROOT_BASEMT_NUM >= 0 &&
 		 GL_OFS(gcroot) + 8*GCROOT_BASEMT_NUM <= 4095);
 LJ_STATIC_ASSERT(((GL_OFS(gcroot) + 8*GCROOT_BASEMT_NUM) & 7) == 0);
@@ -498,7 +498,7 @@ LJ_STATIC_ASSERT(FRAME_TYPEP == 7);
 |  ldar dst, [ATMP]
 |.endmacro
 |// VM-owned color-GC threshold and GC2 hard-assist decision.
-|.macro arm64_vm_gc_should_step, g, tmp1, tmp1w, tmp2, target, done
+|.macro arm64_vm_gc_should_step, g, tmp1, tmp1w, tmp2, tmp2w, target, done
 |  arm64_vm_u64_acq tmp1, g, GL_OFS(gc.total)
 |  arm64_vm_u64_acq tmp2, g, GL_OFS(gc.threshold)
 |  cmp tmp1, tmp2
@@ -514,11 +514,10 @@ LJ_STATIC_ASSERT(FRAME_TYPEP == 7);
 |  cbz tmp1w, target
 |6:
 |  arm64_vm_gl_acq tmp1, g, gc2.alloc_since_trigger
-|  arm64_vm_gl_acq tmp2, g, gc2.hard_bytes
+|  arm64_vm_gl_acq tmp2w, g, gc2.pacing  // Low half holds the hard limit.
 |  cmp tmp1, tmp2
 |  bls done
-|  arm64_vm_gl_acq tmp2, g, gc2.hard_bytes
-|  cmp tmp2, #LJ_GC2_ACCT_FLUSH
+|  cmp tmp2w, #LJ_GC2_ACCT_FLUSH
 |  blo target
 |  add ATMP, DISPATCH, #(DISPATCH_TG(local_total)&0xfff000)
 |  add ATMP, ATMP, #(DISPATCH_TG(local_total)&0xfff)
@@ -1473,7 +1472,7 @@ static void build_subroutines(BuildCtx *ctx)
   |// VM-owned GC threshold/assist check.
   |// Caveat: uses CARG1, CARG2 and labels 1, 6 and 9.
   |.macro ffgccheck
-  |  arm64_vm_gc_should_step GLREG, CARG1, CARG1w, CARG2, >9, >1
+  |  arm64_vm_gc_should_step GLREG, CARG1, CARG1w, CARG2, CARG2w, >9, >1
   |  b >1
   |9:
   |  bl ->fff_gcstep
@@ -3862,7 +3861,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |   str BASE, L->base
     |   str PC, SAVE_PC
     |   mov CARG1, L
-    |  arm64_vm_gc_should_step GLREG, CARG3, CARG3w, CARG4, >5, >1
+    |  arm64_vm_gc_should_step GLREG, CARG3, CARG3w, CARG4, CARG4w, >5, >1
     |1:
     if (op == BC_TNEW) {
       |  and CARG2, RC, #0x7ff

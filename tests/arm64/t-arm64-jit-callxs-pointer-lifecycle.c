@@ -25,6 +25,7 @@
 #include "lj_ctype.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_ir.h"
 #include "lj_jit.h"
 #include "lj_state.h"
@@ -255,7 +256,7 @@ static void assert_gc2_hard_cadence(lua_State *L, global_State *g,
   saved_since = lj_gc2_alloc_since_load(g);
   g->gc.state = GCSpause;
   lj_gc_threshold_store(g, LJ_MAX_MEM);
-  lj_gc2_hard_store(g, LJ_GC2_ACCT_FLUSH);
+  ljt_gc2_set_hard(g, LJ_GC2_ACCT_FLUSH);
   lj_gc2_alloc_since_store(g, LJ_GC2_ACCT_FLUSH + 1u);
   lj_gc2_hard_check_store(g, LJ_GC2_ACCT_FLUSH + 1u);
 
@@ -296,7 +297,7 @@ static void assert_gc2_hard_cadence(lua_State *L, global_State *g,
   assert(trace_runnable_acq(T, trace_traceno_acq(T)));
 
   lj_gc_threshold_store(g, saved_threshold);
-  lj_gc2_hard_store(g, saved_hard);
+  ljt_gc2_set_hard(g, saved_hard);
   lj_gc2_hard_check_store(g, saved_hard_check);
   lj_gc2_alloc_since_store(g, saved_since);
   g->gc.state = saved_gc_state;

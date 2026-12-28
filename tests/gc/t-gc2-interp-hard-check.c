@@ -14,6 +14,7 @@
 #include "lj_bc.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_tg.h"
 
 #include "../lib/lua_fixture_helpers.h"
@@ -44,8 +45,8 @@ static void arm_gc2_hard_mark(global_State *g)
   /* The explicit cycle-start request makes the ordinary threshold due. Reset
   ** it afterwards: these fixtures isolate the hard cadence from threshold GC. */
   lj_gc_threshold_store(g, LJ_MAX_MEM);
-  la_store64_rel(&g->gc2.hard_bytes, 1);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  ljt_gc2_set_hard(g, 1);
+  lj_gc_stepmul_store(g, 100);
   la_store64_rel(&g->gc2.alloc_since_trigger, 2);
 }
 
@@ -55,8 +56,8 @@ static void arm_gc2_normal_hard_mark(global_State *g)
   lj_gc2_mark_begin(g);
   assert(gc2_phase_acq(g) == LJ_GC2_MARK);
   lj_gc_threshold_store(g, LJ_MAX_MEM);
-  la_store64_rel(&g->gc2.hard_bytes, 2u * LJ_GC2_ACCT_FLUSH);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  ljt_gc2_set_hard(g, 2u * LJ_GC2_ACCT_FLUSH);
+  lj_gc_stepmul_store(g, 100);
   la_store64_rel(&g->gc2.alloc_since_trigger,
 		 2u * LJ_GC2_ACCT_FLUSH + 1u);
 }
@@ -297,7 +298,7 @@ static void test_pending_idle_request(lua_State *L, global_State *g)
       assert(gc2_cycle_leader_acq(g) != 0);
       cycle = gc2_cycle_acq(g);
       lj_gc_threshold_store(g, LJ_MAX_MEM);
-      la_store64_rel(&g->gc2.hard_bytes, ~(uint64_t)0);
+      ljt_gc2_set_hard(g, UINT32_MAX);
       la_store64_rel(&g->gc2.alloc_since_trigger, 0);
       lj_tg_local_total_xchg_acqrel(L2TG(L), 0);
       /* Synthetic flag state isolates both independent suppression bits. */

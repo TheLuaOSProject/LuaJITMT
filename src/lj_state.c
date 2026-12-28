@@ -1390,7 +1390,7 @@ LUA_API lua_State *lua_newstate(lua_Alloc allocf, void *allocd)
   lj_gc_root_rel(g, obj2gco(L));
   setmref(g->gc.sweep, lj_gc_root_ref(g));
   lj_gc_total_store(g, sizeof(GG_State));
-  lj_gc_pause_store(g, LUAI_GCPAUSE);
+  lj_gc_pause_init(g, LUAI_GCPAUSE);
   lj_gc_stepmul_store(g, LUAI_GCMUL);
   lj_dispatch_init((GG_State *)L);
   if (!lj_tg_init(GG, arena_internal, tid)) {

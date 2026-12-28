@@ -23,10 +23,10 @@ for required in \
   'lsr tmp1, tmp2, #LJ_GC_AUTO_SHIFT' \
   'cbz tmp1w, target' \
   'arm64_vm_gl_acq tmp1, g, gc2.alloc_since_trigger' \
-  'arm64_vm_gl_acq tmp2, g, gc2.hard_bytes' \
+  'arm64_vm_gl_acq tmp2w, g, gc2.pacing' \
   'cmp tmp1, tmp2' \
   'bls done' \
-  'cmp tmp2, #LJ_GC2_ACCT_FLUSH' \
+  'cmp tmp2w, #LJ_GC2_ACCT_FLUSH' \
   'blo target' \
   'DISPATCH_TG(local_total)&0xfff000' \
   'DISPATCH_TG(local_total)&0xfff' \
@@ -40,9 +40,9 @@ for required in \
 done
 
 hard_count=$(printf '%s\n' "$predicate" | \
-  grep -Fc 'arm64_vm_gl_acq tmp2, g, gc2.hard_bytes' || true)
-test "$hard_count" -eq 2 || {
-  echo "ARM64 GC-step predicate must reacquire hard_bytes" >&2
+  grep -Fc 'arm64_vm_gl_acq tmp2w, g, gc2.pacing' || true)
+test "$hard_count" -eq 1 || {
+  echo "ARM64 GC-step predicate must acquire one packed hard limit" >&2
   exit 1
 }
 
@@ -52,19 +52,15 @@ leader_line=$(line_of "$predicate" 'gc2.cycle_leader')
 phase_line=$(line_of "$predicate" 'gc2.phase')
 flags_line=$(line_of "$predicate" 'LJ_GC_AUTO_SHIFT')
 since_line=$(line_of "$predicate" 'gc2.alloc_since_trigger')
-hard1_line=$(printf '%s\n' "$predicate" | \
-  grep -nF 'gc2.hard_bytes' | sed -n '1s/:.*//p')
-hard2_line=$(printf '%s\n' "$predicate" | \
-  grep -nF 'gc2.hard_bytes' | sed -n '2s/:.*//p')
+hard_line=$(line_of "$predicate" 'gc2.pacing')
 local_line=$(line_of "$predicate" 'DISPATCH_TG(local_total)&0xfff000')
 test "$total_line" -lt "$threshold_line" && \
   test "$threshold_line" -lt "$leader_line" && \
   test "$leader_line" -lt "$phase_line" && \
   test "$phase_line" -lt "$flags_line" && \
   test "$flags_line" -lt "$since_line" && \
-  test "$since_line" -lt "$hard1_line" && \
-  test "$hard1_line" -lt "$hard2_line" && \
-  test "$hard2_line" -lt "$local_line"
+  test "$since_line" -lt "$hard_line" && \
+  test "$hard_line" -lt "$local_line"
 
 test "$(grep -Fc 'arm64_vm_gc_should_step GLREG' "$vm_source" || true)" \
   -eq 2 || {
@@ -189,20 +185,20 @@ check_predicate_object() {
   }
   nldar=$(printf '%s\n' "$region" | \
     grep -Ec '[[:space:]]ldar[[:space:]]+x[0-9]+, [[]x14[]]' || true)
-  test "$nldar" -eq 6 || {
-    echo "$symbol emitted $nldar predicate acquire loads, expected 6" >&2
+  test "$nldar" -eq 4 || {
+    echo "$symbol emitted $nldar predicate acquire loads, expected 4" >&2
     exit 1
   }
   nldarw=$(printf '%s\n' "$region" | \
     grep -Ec '[[:space:]]ldar[[:space:]]+w[0-9]+, [[]x14[]]' || true)
-  test "$nldarw" -eq 2 || {
-    echo "$symbol lost request/phase acquire widths" >&2
+  test "$nldarw" -eq 3 || {
+    echo "$symbol lost request/phase/hard-limit acquire widths" >&2
     exit 1
   }
   nglobal=$(printf '%s\n' "$region" | \
     grep -Ec '[[:space:]]add[[:space:]]+x14, x22, #0x' || true)
-  test "$nglobal" -eq 7 || {
-    echo "$symbol emitted $nglobal global predicate addresses, expected 7" >&2
+  test "$nglobal" -eq 6 || {
+    echo "$symbol emitted $nglobal global predicate addresses, expected 6" >&2
     exit 1
   }
   printf '%s\n' "$region" | \
@@ -219,30 +215,7 @@ check_predicate_object() {
   printf '%s\n' "$region" | grep -E '[[:space:]]b[.]lo[[:space:]]' >/dev/null
   test "$(printf '%s\n' "$region" | \
     grep -Ec '[[:space:]]b[.]hs[[:space:]]' || true)" -ge 2
-  # The fields can share a high 12-bit immediate. Pair both ADDs with
-  # their acquire load before comparing the two reads of hard_bytes.
-  printf '%s\n' "$region" | awk '
-    /add[[:space:]]+x14, x22, #/ {
-      sub(/^.*x22, /, "")
-      address = $0
-      next
-    }
-    address && /add[[:space:]]+x14, x14, #/ {
-      sub(/^.*x14, /, "")
-      address = address "+" $0
-      next
-    }
-    address && /ldarb?[[:space:]]/ {
-      if ($0 ~ /ldar[[:space:]]+x[0-9]+, \[x14\]/) load[++n] = address
-      address = ""
-    }
-    END {
-      if (n != 5 || load[4] != load[5]) exit 1
-      for (i = 1; i <= 4; i++) if (seen[load[i]]++) exit 1
-    }' || {
-    echo "$symbol did not reacquire the same hard limit" >&2
-    exit 1
-  }
+
 }
 
 run_case() {

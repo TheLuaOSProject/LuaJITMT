@@ -4211,14 +4211,11 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
     }
     break;
   case LUA_GCSETPAUSE:
-    res = (int)lj_gc_pause_xchg(g, (MSize)data);
-    gc2_gcpause_pct_rel(g, data > 0 ? (uint32_t)data : 1u);
-    lj_gc2_update_pacing(g);
+    res = (int)lj_gc2_set_pause(g, (MSize)data);
     lj_gc2_publish_idle_threshold(g);
     break;
   case LUA_GCSETSTEPMUL:
     res = (int)lj_gc_stepmul_xchg(g, (MSize)data);
-    gc2_assist_shift_rel(g, lj_gc2_assist_shift_from_stepmul((uint32_t)data));
     break;
   case LUA_GCISRUNNING:
     res = lj_gc_auto_enabled(g);

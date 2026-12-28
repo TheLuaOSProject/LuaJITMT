@@ -322,9 +322,10 @@ LJ_FUNC int lj_gc2_step_automatic(lua_State *L, uint32_t sweep_limit);
 LJ_FUNC int lj_gc2_resumable_epoch_continue(global_State *g);
 LJ_FUNC void lj_gc2_check_trigger(global_State *g, TGState *tg);
 LJ_FUNC void lj_gc2_update_pacing(global_State *g);
+LJ_FUNC MSize lj_gc2_set_pause(global_State *g, MSize pause);
 LJ_FUNC void lj_gc2_publish_idle_threshold(global_State *g);
 LJ_FUNC void lj_gc2_hard_check_advance(global_State *g, uint64_t since);
-LJ_FUNC uint32_t lj_gc2_assist_shift_from_stepmul(uint32_t stepmul);
+LJ_FUNC uint32_t lj_gc2_assist_shift_load(global_State *g);
 LJ_FUNC uint32_t lj_gc2_assist(global_State *g, TGState *tg);
 /* Allocation-free active-MARK certificate seed for the x64 one-numeric-
 ** upvalue FNEW fast path. Success appends the exact proto/environment pair as

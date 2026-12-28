@@ -4,6 +4,7 @@
 #include "lj_obj.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_safepoint.h"
 #include "lj_tg.h"
 #include "lj_thr.h"
@@ -108,8 +109,7 @@ int main(void)
   /* Keep allocation checkpoints enabled. No collection may supply another
   ** IDLE transition and wake that would mask the lost first request. */
   lj_gc_threshold_store(g, LJ_MAX_MEM);
-  lj_gc2_trigger_store(g, UINT64_MAX);
-  lj_gc2_hard_store(g, UINT64_MAX);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   cycle = gc2_cycle_acq(g);
   completed = gc2_sweep_to_idle_acq(g);
   check_idle(g);

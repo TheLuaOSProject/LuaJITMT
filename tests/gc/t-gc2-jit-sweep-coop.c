@@ -15,6 +15,7 @@
 #include "lj_atomic.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_jit.h"
 #include "lj_target.h"
 #include "lj_thr.h"
@@ -273,7 +274,7 @@ int main(void)
   ** close the gate, and advance hard_check_bytes before returning. */
   la_store64_rel(&g->gc2.alloc_since_trigger,
 		 LJ_GC2_ACCT_FLUSH * 2u - 1u);
-  la_store64_rel(&g->gc2.hard_bytes, LJ_GC2_ACCT_FLUSH);
+  ljt_gc2_set_hard(g, LJ_GC2_ACCT_FLUSH);
   lj_gc2_hard_check_store(g, LJ_GC2_ACCT_FLUSH * 2u);
   la_store64_rel(&tg->local_total, LJ_GC2_ACCT_FLUSH - 4096u);
   lj_gc_threshold_store(g, LJ_MAX_MEM);

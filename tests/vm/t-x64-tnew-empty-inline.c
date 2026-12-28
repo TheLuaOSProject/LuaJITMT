@@ -15,6 +15,7 @@
 #include "lj_arena.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_tab.h"
 #include "lj_tg.h"
 
@@ -661,8 +662,7 @@ static void test_local_accounting_fallback(lua_State *L, global_State *g,
   since0 = lj_gc2_alloc_since_load(g);
   la_store64_rel(&tg->local_total, LJ_GC2_ACCT_FLUSH - TNEW_EMPTY_SIZE);
   lj_gc_threshold_store(g, lj_gc_total_load(g) + 4u * LJ_GC2_ACCT_FLUSH);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
 
   ljt_lua_pcall(L, 0, 1, "empty TNEW accounting fallback pcall");
   assert(lj_tg_local_total_acq(tg) == 0);
@@ -808,8 +808,7 @@ static void test_wide_cell_reuse(uint32_t cell, int pending)
   g = G(L); tg = L2TG(L);
   (void)lua_gc(L, LUA_GCCOLLECT, 0);
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   load_empty_table_chunk(L);
   prime_traversable_bump_window(tg);
   tg->alloc.bump[LJ_ARENAK_TRAVERSABLE].cell = cell;

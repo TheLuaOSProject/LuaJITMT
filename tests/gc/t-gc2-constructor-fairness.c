@@ -106,8 +106,7 @@ int main(int argc, char **argv)
   assert(quota == 1 || quota == 64);
   assert(!detach_hint || workers == 0);
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   for (i = 0; i < count; i++) p[i].L = lua_newthread(L);
   for (i = 0; i < 32; i++) { lua_newtable(L); lua_pop(L, 1); }
   lua_newtable(L);

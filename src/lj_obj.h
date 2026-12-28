@@ -1919,9 +1919,7 @@ typedef struct GCState {
   GCRef grayagain;	/* List of objects for atomic traversal. */
   GCRef weak;		/* List of weak tables (to be cleared). */
   GCSize debt;		/* Debt (how much GC is behind schedule). */
-  GCSize estimate;	/* Estimate of memory actually in use. */
   MSize stepmul;	/* Incremental GC step granularity. */
-  MSize pause;		/* Pause between successive GC cycles. */
 #if LJ_64
   /* Stable, append-only segment prefixes. UINT32_MAX denotes an empty slot;
   ** every real prefix has LJ_LIGHTUD_BITS_LO-32 zero low bits. Segment 255
@@ -2117,8 +2115,7 @@ typedef struct GC2State {
   uint64_t alloc_total_bytes;  /* Monotonic flushed mutator allocation bytes. */
   uint64_t alloc_since_trigger;  /* Flushed mutator allocation bytes. */
   uint64_t cycle_alloc_bytes;  /* Flushed allocation bytes at cycle start. */
-  uint64_t trigger_bytes;  /* Allocation bytes before next GC2 trigger. */
-  uint64_t hard_bytes;	/* Allocation bytes before mutator assists. */
+  uint64_t pacing;	/* Public pause and the hard allocation limit. */
   uint64_t hard_check_bytes;  /* Next trace-side hard assist check. */
   uint64_t assist_runs;  /* Mutator assist attempts past hard limit. */
   uint64_t assist_grey_drained;  /* Grey objects traced by assists. */
@@ -2129,8 +2126,6 @@ typedef struct GC2State {
   uint64_t jit_scoped_slots_retired;  /* Scoped flush trace slots retired. */
   void *clib_cache_retired;  /* Unloaded FFI CLibrary cache entries. */
   void *clib_handle_retired;  /* Handles retained through trace teardown. */
-  uint32_t gcpause_pct;	/* GC2 pacing percentage. */
-  uint32_t assist_shift;  /* Bounded assist work is 1 << shift. */
   uint32_t assist_active;  /* Nonblocking owner token for mark assists. */
   uint32_t generational;  /* Requested generational mode. */
   GCRef *grey_stack;	/* GC2 grey work deque ring. */
@@ -5940,38 +5935,6 @@ static LJ_AINLINE int gc2_mark_close_intent_cas(global_State *g,
 {
   return la_cas32(&g->gc2.mark_close_intent, oldp, owner,
 		  LA_ACQ_REL, LA_ACQ);
-}
-
-static LJ_AINLINE uint32_t gc2_gcpause_pct_acq(global_State *g)
-{
-  return la_load32_acq(&g->gc2.gcpause_pct);
-}
-
-static LJ_AINLINE void gc2_gcpause_pct_store_rlx(global_State *g,
-						 uint32_t pct)
-{
-  la_store32_rlx(&g->gc2.gcpause_pct, pct);
-}
-
-static LJ_AINLINE void gc2_gcpause_pct_rel(global_State *g, uint32_t pct)
-{
-  la_store32_rel(&g->gc2.gcpause_pct, pct);
-}
-
-static LJ_AINLINE uint32_t gc2_assist_shift_acq(global_State *g)
-{
-  return la_load32_acq(&g->gc2.assist_shift);
-}
-
-static LJ_AINLINE void gc2_assist_shift_store_rlx(global_State *g,
-						  uint32_t shift)
-{
-  la_store32_rlx(&g->gc2.assist_shift, shift);
-}
-
-static LJ_AINLINE void gc2_assist_shift_rel(global_State *g, uint32_t shift)
-{
-  la_store32_rel(&g->gc2.assist_shift, shift);
 }
 
 LJ_GC2_COUNTER64_ACCESSORS(gc2_alloc_total_bytes, alloc_total_bytes)

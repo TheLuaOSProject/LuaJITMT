@@ -465,7 +465,7 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 |.macro x64_vm_gcroot_cmpzero, g, idx, target
 |  cmp aword [g+GL_OFS(gcroot)+8*(idx)], 0; jne target  // x64_vm_gcroot_cmpzero.
 |.endmacro
-|.macro x64_vm_gc_should_step, g, tmp, target
+|.macro x64_vm_gc_should_step, g, tmp, tmpd, target
 |  mov tmp, [g+GL_OFS(gc.threshold)]	// TSO acquire load: lj_gc_threshold_load().
 |  cmp tmp, [g+GL_OFS(gc.total)]	// TSO acquire load: lj_gc_total_load().
 |  jbe target
@@ -480,10 +480,10 @@ LJ_STATIC_ASSERT(sizeof(GCtab) == 80u);
 |  jne >6
 |  jmp target
 |6:
-|  mov tmp, [g+GL_OFS(gc2.alloc_since_trigger)]  // TSO acquire load.
-|  cmp tmp, [g+GL_OFS(gc2.hard_bytes)]  // lj_gc2_hard_limit_reached().
-|  jbe >7
-|  cmp qword [g+GL_OFS(gc2.hard_bytes)], LJ_GC2_ACCT_FLUSH
+|  mov tmpd, dword [g+GL_OFS(gc2.pacing)]  // Low half holds the hard limit.
+|  cmp tmp, [g+GL_OFS(gc2.alloc_since_trigger)]  // TSO acquire load.
+|  jae >7
+|  cmp tmpd, LJ_GC2_ACCT_FLUSH
 |  jb target
 |  // Mirror gc_hard_assist_due_interp(): normal hard assists wait until the
 |  // current thread group has enough local allocation debt to flush.
@@ -1676,7 +1676,7 @@ static void build_subroutines(BuildCtx *ctx)
   |// VM-owned GC threshold/assist check. Caveat: uses labels 1 and 9.
   |.macro ffgccheck
   |  load_G TMPR
-  |  x64_vm_gc_should_step TMPR, ITYPE, >9
+  |  x64_vm_gc_should_step TMPR, ITYPE, ITYPEd, >9
   |  jmp >1
   |9:
   |  call ->fff_gcstep
@@ -4517,7 +4517,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov L:RB->base, BASE
     |  mov SAVE_PC, PC
     |  load_G TMPR
-    |  x64_vm_gc_should_step TMPR, ITYPE, >5
+    |  x64_vm_gc_should_step TMPR, ITYPE, ITYPEd, >5
     |1:
     |  test RDd, RDd
     |  jnz >6
@@ -5028,7 +5028,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov L:RB->base, BASE
     |  mov SAVE_PC, PC
     |  load_G TMPR
-    |  x64_vm_gc_should_step TMPR, ITYPE, >3
+    |  x64_vm_gc_should_step TMPR, ITYPE, ITYPEd, >3
     |2:
     |  mov TAB:CARG2, [KBASE+RD*8]	// Caveat: CARG2 == BASE
     |  mov L:CARG1, L:RB		// Caveat: CARG1 == RA

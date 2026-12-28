@@ -16,6 +16,7 @@
 #include "luajit.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_obj.h"
 #include "lj_tab.h"
 #include "lj_thr.h"
@@ -168,8 +169,7 @@ static void scalar_resize_retirement_contention(void)
   luaL_openlibs(L);
   assert(luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE|LUAJIT_MODE_OFF));
   lj_gc_threshold_store(G(L), UINT64_MAX / 2u);
-  lj_gc2_hard_store(G(L), UINT64_MAX / 2u);
-  lj_gc2_trigger_store(G(L), UINT64_MAX / 2u);
+  ljt_gc2_set_hard(G(L), UINT32_MAX);
   reader = lua_newthread(L);  /* Retain a real owner for the reader pthread. */
   lua_createtable(L, 32, 8);
   t = tabV(L->top - 1);

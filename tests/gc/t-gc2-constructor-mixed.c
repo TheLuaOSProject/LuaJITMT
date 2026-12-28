@@ -90,8 +90,7 @@ int main(int argc, char **argv)
   p.n = argc > 2 ? (unsigned)atoi(argv[2]) : 1;
   assert(p.n == 1 && workers <= 2);
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   p.L = lua_newthread(L);  /* Main stack retains this actual attached owner. */
   for (i = 0; i < 32; i++) {
     lua_newtable(L);

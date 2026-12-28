@@ -19,6 +19,7 @@
 #include "lj_cdata.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_meta.h"
 #include "lj_safepoint.h"
 #include "lj_tab.h"
@@ -572,7 +573,6 @@ int main(void)
   assert(tg != NULL);
   test_obj_valid_rejects_nonobject(g);
   test_finreg_entry_rejects_nonobject(L, g);
-  assert(gc2_gcpause_pct_acq(g) == lj_gc_pause_load(g));
   assert(gc2_cycle_leader_acq(g) == 0);
   assert(gc2_cycle_requests_acq(g) == 0);
   assert(gc2_cycle_starts_acq(g) == 0);
@@ -596,11 +596,10 @@ int main(void)
   assert(la_load32_acq(&g->gc2.force_major) == 0);
   assert(gc2_remembered_filtered_acq(g) == 0);
   assert(gc2_remembered_drained_acq(g) == 0);
-  assert(la_load32_acq(&g->gc2.assist_shift) ==
-	 lj_gc2_assist_shift_from_stepmul(g->gc.stepmul));
-  assert(la_load64_acq(&g->gc2.trigger_bytes) >= LJ_GC2_TRIGGER_MIN);
-  assert(la_load64_acq(&g->gc2.hard_bytes) ==
-	 2u * la_load64_acq(&g->gc2.trigger_bytes));
+  assert(lj_gc2_assist_shift_load(g) == 1);
+  assert(lj_gc2_trigger_load(g) >= LJ_GC2_TRIGGER_MIN);
+  assert(lj_gc2_hard_load(g) ==
+	 2u * lj_gc2_trigger_load(g));
   assert(gc2_alloc_total_bytes_acq(g) == 0);
   assert(la_load64_acq(&g->gc2.cycle_alloc_bytes) == 0);
   assert(gc2_assist_runs_acq(g) == 0);
@@ -613,13 +612,12 @@ int main(void)
   test_global_barrier_without_mark_active(L, g, tg);
 
   (void)lua_gc(L, LUA_GCSETPAUSE, 150);
-  assert(la_load32_acq(&g->gc2.gcpause_pct) == 150);
-  assert(la_load64_acq(&g->gc2.trigger_bytes) >= LJ_GC2_TRIGGER_MIN);
-  assert(la_load64_acq(&g->gc2.hard_bytes) ==
-	 2u * la_load64_acq(&g->gc2.trigger_bytes));
+  assert(lj_gc_pause_load(g) == 150);
+  assert(lj_gc2_trigger_load(g) >= LJ_GC2_TRIGGER_MIN);
+  assert(lj_gc2_hard_load(g) ==
+	 2u * lj_gc2_trigger_load(g));
   (void)lua_gc(L, LUA_GCSETSTEPMUL, 400);
-  assert(la_load32_acq(&g->gc2.assist_shift) ==
-	 lj_gc2_assist_shift_from_stepmul(400));
+  assert(lj_gc2_assist_shift_load(g) == 2);
 
   (void)lj_gc2_flush_alloc(g, tg);
   (void)la_xchg64_acqrel(&g->gc2.alloc_since_trigger, 0);
@@ -635,8 +633,7 @@ int main(void)
   ** behavior. Keep the synthetic trigger above the local flush quantum; the
   ** request path has its own block with a one-byte trigger.
   */
-  la_store64_rel(&g->gc2.trigger_bytes, 4u * LJ_GC2_ACCT_FLUSH);
-  la_store64_rel(&g->gc2.hard_bytes, 8u * LJ_GC2_ACCT_FLUSH);
+  ljt_gc2_set_hard(g, 8u * LJ_GC2_ACCT_FLUSH);
 
   p = lj_mem_realloc(L, NULL, 0, 128);
   assert(p != NULL);
@@ -674,7 +671,7 @@ int main(void)
   assert(gc2_cycle_leader_acq(g) == 0);
 
   lj_gc_threshold_store(g, g->gc.total + 4u * LJ_GC2_ACCT_FLUSH);
-  la_store64_rel(&g->gc2.trigger_bytes, 1);
+  ljt_gc2_set_hard(g, 2);
   (void)la_xchg64_acqrel(&g->gc2.alloc_since_trigger, 0);
   cycle_requests0 = gc2_cycle_requests_acq(g);
   cycle_starts0 = gc2_cycle_starts_acq(g);
@@ -1073,8 +1070,8 @@ int main(void)
 
   lj_gc2_mark_begin(g);
   la_store64_rel(&tg->local_total, 0);
-  la_store64_rel(&g->gc2.hard_bytes, 2u * LJ_GC2_ACCT_FLUSH);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  ljt_gc2_set_hard(g, 2u * LJ_GC2_ACCT_FLUSH);
+  lj_gc_stepmul_store(g, 100);
   la_store64_rel(&g->gc2.alloc_since_trigger, 2u * LJ_GC2_ACCT_FLUSH + 1u);
   lj_gc_threshold_store(g, LJ_MAX_MEM);
   assist_runs0 = gc2_assist_runs_acq(g);
@@ -1104,8 +1101,8 @@ int main(void)
   assert(lj_gc2_ismarked(g, obj2gco(grandchild)) == 0);
   assert(lj_gc2_markobj(g, obj2gco(parent)) == 1);
   assert(!lj_gc2_test_ssb_empty(g));
-  la_store64_rel(&g->gc2.hard_bytes, 1);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  ljt_gc2_set_hard(g, 1);
+  lj_gc_stepmul_store(g, 100);
   (void)la_xchg64_acqrel(&g->gc2.alloc_since_trigger, 0);
   assist_runs0 = gc2_assist_runs_acq(g);
   assist_grey0 = gc2_assist_grey_drained_acq(g);
@@ -1164,8 +1161,8 @@ int main(void)
   assert(lj_gc2_markobj(g, obj2gco(parent)) == 1);
   assert(lj_gc2_flush_ssb(g, tg) == 1);
   assert(!lj_gc2_test_ssb_empty(g));
-  la_store64_rel(&g->gc2.hard_bytes, 1);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  ljt_gc2_set_hard(g, 1);
+  lj_gc_stepmul_store(g, 100);
   (void)la_xchg64_acqrel(&g->gc2.alloc_since_trigger, 0);
   assist_runs0 = gc2_assist_runs_acq(g);
   assist_grey0 = gc2_assist_grey_drained_acq(g);
@@ -1224,8 +1221,8 @@ int main(void)
   ** sets the same precondition so the assist path can be tested directly.
   */
   gc2_weak_mark_closed_rel(g, 1);
-  la_store64_rel(&g->gc2.hard_bytes, 1);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  ljt_gc2_set_hard(g, 1);
+  lj_gc_stepmul_store(g, 100);
   (void)la_xchg64_acqrel(&g->gc2.alloc_since_trigger, 0);
   assist_runs0 = gc2_assist_runs_acq(g);
   assist_weak0 = gc2_assist_weak_drained_acq(g);

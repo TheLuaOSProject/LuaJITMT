@@ -597,6 +597,9 @@ return function(add)
       local numeric = compile("gc/t-auto-restart-numeric-max")
       t:run({ numeric }, { env = env, timeout = "25s" })
 
+      local pacing = compile("gc/t-gc2-pacing-controls")
+      t:run({ pacing }, { env = env, timeout = "25s" })
+
       local finalizers = compile("gc/t-auto-finalizer-controls-v3")
       for peer = 0, 1 do
         for inner_error = 0, 1 do

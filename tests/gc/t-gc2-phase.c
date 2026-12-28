@@ -1380,7 +1380,7 @@ int main(void)
   assert(gc2_weak_to_sweep_acq(g) > weak_to_sweep0);
   assert(la_load64_acq(&g->gc2.sweep_live_updates) > sweep_live_updates0);
   live_estimate = la_load64_acq(&g->gc2.live_estimate);
-  trigger_bytes = la_load64_acq(&g->gc2.trigger_bytes);
+  trigger_bytes = lj_gc2_trigger_load(g);
   assert(live_estimate > 0);
   assert(trigger_bytes >= LJ_GC2_TRIGGER_MIN);
   /*

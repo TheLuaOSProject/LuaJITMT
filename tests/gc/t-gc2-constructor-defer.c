@@ -12,6 +12,7 @@
 #include "lj_func.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_obj.h"
 #include "lj_state.h"
 #include "lj_tab.h"
@@ -87,8 +88,7 @@ int main(int argc, char **argv)
   L = ljt_lua_newstate_openlibs();
   g = G(L); tg = L2TG(L);
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   lua_newtable(L);
   lua_pushinteger(L, 7391);
   lua_setfield(L, -2, "owner_defer_sentinel");

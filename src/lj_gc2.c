@@ -1770,9 +1770,6 @@ int lj_gc2_init(global_State *g)
 {
   uint32_t i;
   int registry_ready;
-  gc2_gcpause_pct_store_rlx(g, (uint32_t)lj_gc_pause_load(g));
-  gc2_assist_shift_store_rlx(g,
-    lj_gc2_assist_shift_from_stepmul(lj_gc_stepmul_load(g)));
   if (!lj_gc2_activation_init_unpublished(&g->gc2.activation, 0, 0,
                                            LJ_GC2_ACT_IDLE))
     abort();  /* Constant unpublished IDLE/OPEN authority must be representable. */
@@ -1888,8 +1885,6 @@ int lj_gc2_init(global_State *g)
   gc2_alloc_total_bytes_store_rlx(g, 0);
   lj_gc2_alloc_since_store(g, 0);
   lj_gc2_cycle_alloc_store(g, 0);
-  lj_gc2_trigger_store(g, 0);
-  lj_gc2_hard_store(g, 0);
   gc2_assist_runs_store_rlx(g, 0);
   gc2_assist_grey_drained_store_rlx(g, 0);
   gc2_assist_ssb_converted_store_rlx(g, 0);
@@ -3527,7 +3522,7 @@ void lj_gc2_account_alloc(global_State *g, TGState *tg, GCSize bytes)
 
 uint64_t lj_gc2_flush_alloc_checkpoint(global_State *g, TGState *tg)
 {
-  uint64_t flushed;
+  uint64_t flushed, since, hard;
   if (!g || !tg)
     return 0;
   flushed = lj_gc2_flush_alloc(g, tg);
@@ -3548,10 +3543,11 @@ uint64_t lj_gc2_flush_alloc_checkpoint(global_State *g, TGState *tg)
       return flushed;
   }
   lj_gc2_check_trigger(g, tg);
-  if (lj_gc2_hard_limit_reached(g)) {  /* 05 section 5.11 hard limit. */
-    uint64_t since = lj_gc2_alloc_since_load(g);
+  since = lj_gc2_alloc_since_load(g);
+  hard = lj_gc2_hard_load(g);
+  if (since > hard) {  /* 05 section 5.11 hard limit. */
     if (lj_tg_jit_base(g) == NULL ||
-	lj_gc2_hard_load(g) < LJ_GC2_ACCT_FLUSH ||
+	hard < LJ_GC2_ACCT_FLUSH ||
 	since >= lj_gc2_hard_check_load(g)) {
       if (lj_tg_jit_base(g) != NULL)
 	gc2_jit_hard_checks_add(g, 1);
@@ -3582,15 +3578,12 @@ uint64_t lj_gc2_flush_alloc_checkpoint(global_State *g, TGState *tg)
   return flushed;
 }
 
-uint32_t lj_gc2_assist_shift_from_stepmul(uint32_t stepmul)
+uint32_t lj_gc2_assist_shift_load(global_State *g)
 {
-  uint32_t shift = 0;
-  uint32_t work = stepmul < 100 ? 1u : stepmul / 100u;
-  while (work > 1u && shift < 8u) {
-    work = (work + 1u) >> 1;
-    shift++;
-  }
-  return shift;
+  uint32_t work = lj_gc_stepmul_load(g) / 100u;
+  if (work <= 1u)
+    return 0;
+  return work > 256u ? 8u : lj_fls(work - 1u) + 1u;
 }
 
 static uint64_t gc2_hard_check_next(global_State *g, uint64_t since)
@@ -3620,60 +3613,92 @@ void lj_gc2_hard_check_advance(global_State *g, uint64_t since)
   }
 }
 
-void lj_gc2_update_pacing(global_State *g)
+LJ_STATIC_ASSERT(2u * LJ_GC2_PENDING_ROOT_TRIGGER_MAX < UINT32_MAX);
+
+static uint32_t gc2_pacing_hard(global_State *g, MSize pause)
 {
-  uint64_t live, gc_live, gc2_live, trigger, hard;
-  uint32_t pct;
-  if (!g)
-    return;
-  gc_live = g->gc.estimate ? g->gc.estimate : lj_gc_total_load(g);
-  gc2_live = gc2_live_estimate_acq(g);
-  live = gc2_live > gc_live ? gc2_live : gc_live;
+  uint64_t live = gc2_live_estimate_acq(g);
+  uint64_t total = lj_gc_total_load(g);
+  uint32_t pct = (int32_t)pause > 0 ? pause : 1u;
+  uint32_t trigger;
+  if (live < total)
+    live = total;
   if (live < LJ_GC2_TRIGGER_MIN)
     live = LJ_GC2_TRIGGER_MIN;
-  pct = gc2_gcpause_pct_acq(g);
-  if (pct == 0)
-    pct = 100;
-  trigger = (live / 100u) * (uint64_t)pct +
-	    ((live % 100u) * (uint64_t)pct) / 100u;
+  /* Bound the next pending-root scan by allocations since the previous
+  ** cycle even on large heaps. Compare before multiplying to avoid wrap. */
+  if (live > (uint64_t)LJ_GC2_PENDING_ROOT_TRIGGER_MAX * 100u / pct)
+    trigger = LJ_GC2_PENDING_ROOT_TRIGGER_MAX;
+  else
+    trigger = (uint32_t)(live * pct / 100u);
   if (trigger < LJ_GC2_TRIGGER_MIN)
     trigger = LJ_GC2_TRIGGER_MIN;
-  /*
-  ** Fresh GC objects are published through per-TG pending-root chains until a
-  ** GC2 root scan folds them into the root spine. The root scan is bounded
-  ** only by allocation since the previous cycle, not by live heap size, so cap
-  ** the automatic trigger while this bridge exists. This keeps cycle-start
-  ** root work non-blocking even after a larger live heap raises the ordinary
-  ** pause-derived trigger.
-  */
-  if (trigger > LJ_GC2_PENDING_ROOT_TRIGGER_MAX)
-    trigger = LJ_GC2_PENDING_ROOT_TRIGGER_MAX;
-  hard = trigger > ~(uint64_t)0 / 2u ? ~(uint64_t)0 : trigger * 2u;
-  lj_gc2_trigger_store(g, trigger);  /* 05 section 5.11. */
-  lj_gc2_hard_store(g, hard);  /* 05 section 5.11. */
+  return trigger * 2u;
+}
+
+/* Native loops compare 64-bit debt against an adaptive deadline which can
+** exceed the hard limit after a batch. Start a new cadence at the current
+** limit. If a setter raced this publication, rearm from the winning word.
+** A concurrent assist may advance it again after paying for that batch. */
+static void gc2_rearm_hard_check(global_State *g)
+{
+  uint64_t hard;
+  do {
+    hard = lj_gc2_hard_load(g);
+    lj_gc2_hard_check_store(g, hard);
+  } while (hard != lj_gc2_hard_load(g));
+}
+
+MSize lj_gc2_set_pause(global_State *g, MSize pause)
+{
+  uint64_t next = lj_gc2_pacing_pack(pause, gc2_pacing_hard(g, pause));
+  uint64_t old = la_xchg64_acqrel(&g->gc2.pacing, next);
+  gc2_rearm_hard_check(g);
+  return (MSize)(old >> 32);
+}
+
+void lj_gc2_update_pacing(global_State *g)
+{
+  uint64_t old, next;
+  MSize pause;
+  if (!g)
+    return;
+  old = la_load64_acq(&g->gc2.pacing);
+  pause = (MSize)(old >> 32);
+  next = lj_gc2_pacing_pack(pause, gc2_pacing_hard(g, pause));
+  /* A sweep or recovery calculation may lose to a newer pause setter. */
+  if (next != old)
+    (void)la_cas64(&g->gc2.pacing, &old, next, LA_ACQ_REL, LA_ACQ);
+  gc2_rearm_hard_check(g);
 }
 
 void lj_gc2_publish_idle_threshold(global_State *g)
 {
-  uint64_t trigger, since, remain, total, limit;
-  GCSize threshold;
+  uint64_t hard;
   if (!g)
     return;
-  if (la_load8_acq(&g->gc.state) != GCSpause ||
-      gc2_phase_acq(g) != LJ_GC2_IDLE)
-    return;
-  threshold = lj_gc_threshold_load(g);
-  if (threshold > LJ_GC_THRESHOLD_MAX)
-    return;  /* Honor public STOP and finalizer suppression. */
-  trigger = lj_gc2_trigger_load(g);
-  since = lj_gc2_alloc_since_load(g);
-  remain = since >= trigger ? 0 : trigger - since;
-  total = (uint64_t)lj_gc_total_load(g);
-  limit = (uint64_t)LJ_MAX_MEM - 1u;
-  if (remain > limit || total > limit - remain)
-    lj_gc_threshold_update(g, threshold, (GCSize)limit);
-  else
-    lj_gc_threshold_update(g, threshold, (GCSize)(total + remain));
+  do {
+    uint64_t trigger, since, remain, total;
+    uint64_t limit = (uint64_t)LJ_MAX_MEM - 1u;
+    GCSize threshold;
+    if (la_load8_acq(&g->gc.state) != GCSpause ||
+	gc2_phase_acq(g) != LJ_GC2_IDLE)
+      return;
+    threshold = lj_gc_threshold_load(g);
+    if (threshold > LJ_GC_THRESHOLD_MAX)
+      return;  /* Honor public STOP and finalizer suppression. */
+    hard = lj_gc2_hard_load(g);
+    trigger = lj_gc2_trigger_for_hard(hard);
+    since = lj_gc2_alloc_since_load(g);
+    remain = since >= trigger ? 0 : trigger - since;
+    total = (uint64_t)lj_gc_total_load(g);
+    if (remain > limit || total > limit - remain)
+      lj_gc_threshold_update(g, threshold, (GCSize)limit);
+    else
+      lj_gc_threshold_update(g, threshold, (GCSize)(total + remain));
+    /* A concurrent setter can compute the same expected VM threshold.
+    ** Refresh from the current cadence if this turn overlapped its update. */
+  } while (hard != lj_gc2_hard_load(g));
 }
 
 static void gc2_reset_alloc_trigger(global_State *g)
@@ -3684,7 +3709,7 @@ static void gc2_reset_alloc_trigger(global_State *g)
        tg = lj_tg_next_acq(tg))
     (void)lj_gc2_flush_alloc(g, tg);
   lj_gc2_cycle_alloc_store(g, lj_gc2_alloc_since_xchg(g, 0));
-  lj_gc2_hard_check_store(g, lj_gc2_hard_load(g));
+  gc2_rearm_hard_check(g);
 }
 
 static int gc2_arena_list_contains(GCArena *a, GCArena *want)
@@ -5427,25 +5452,18 @@ static int lj_gc2_finalizer_step_ctx(lua_State *L,
     return 0;
   g = G(L);
   if (gc2_finalizer_queue_pending(g)) {
-    GCSize old, total;
     int finrc;
     if (lj_tg_any_jit_active(g)) {
       if (cost)
 	*cost = LJ_MAX_MEM;
       return -1;  /* 05 section 5.8: do not run finalizers on trace. */
     }
-    old = lj_gc_total_load(g);
     finrc = lj_gc2_finalizer_dispatch_one(L, ctx);
     if (finrc <= 0) {
       if (cost)
 	*cost = LJ_MAX_MEM;
       return -1;  /* Busy owner or finalizer-spawn deferred GC. */
     }
-    total = lj_gc_total_load(g);
-    if (old >= total && g->gc.estimate > old - total)
-      g->gc.estimate -= old - total;
-    if (g->gc.estimate > finalize_cost)
-      g->gc.estimate -= finalize_cost;
     if (cost)
       *cost = finalize_cost;
     return 1;
@@ -7638,8 +7656,8 @@ void lj_gc2_stats_snapshot(global_State *g, GC2StatsSnapshot *s)
   s->alloc_total_bytes = gc2_alloc_total_bytes_acq(g);
   s->alloc_since_trigger = lj_gc2_alloc_since_load(g);
   s->cycle_alloc_bytes = lj_gc2_cycle_alloc_load(g);
-  s->trigger_bytes = lj_gc2_trigger_load(g);
   s->hard_bytes = lj_gc2_hard_load(g);
+  s->trigger_bytes = lj_gc2_trigger_for_hard(s->hard_bytes);
   s->assist_runs = gc2_assist_runs_acq(g);
   s->assist_grey_drained = gc2_assist_grey_drained_acq(g);
   s->assist_ssb_converted = gc2_assist_ssb_converted_acq(g);
@@ -15595,9 +15613,7 @@ uint32_t lj_gc2_assist(global_State *g, TGState *tg)
   lj_tg_gc_assist_store_rlx(tg, 1);
   defer0 = gc2_deferred_epoch_acq(g);
   gc2_assist_runs_add(g, 1);  /* 05 section 5.11 telemetry. */
-  shift = gc2_assist_shift_acq(g);
-  if (shift > 8u)
-    shift = 8u;
+  shift = lj_gc2_assist_shift_load(g);
   limit = 1u << shift;
   (void)lj_gc2_flush_alloc(g, tg);
   while (n + converted + recovered < limit) {

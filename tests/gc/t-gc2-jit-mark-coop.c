@@ -16,6 +16,7 @@
 #include "lj_atomic.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_jit.h"
 #include "lj_thr.h"
 #include "lj_tg.h"
@@ -423,7 +424,7 @@ int main(void)
   lj_gc_threshold_store(g, LJ_MAX_MEM);
 #if defined(LJ_GC2_TEST_HELPERS)
   la_store64_rel(&g->gc2.alloc_since_trigger, LJ_GC2_ACCT_FLUSH * 2u);
-  la_store64_rel(&g->gc2.hard_bytes, LJ_GC2_ACCT_FLUSH);
+  ljt_gc2_set_hard(g, LJ_GC2_ACCT_FLUSH);
   lj_gc2_hard_check_store(g, LJ_GC2_ACCT_FLUSH * 2u);
   la_store64_rel(&tg->local_total, LJ_GC2_ACCT_FLUSH - 1u);
   hard_check0 = lj_gc2_hard_check_load(g);
@@ -569,7 +570,7 @@ int main(void)
   begin_open_mark(g);
   gc2_jit_mark_yield_until_ns_rel(g, ~(uint64_t)0);
   la_store64_rel(&g->gc2.alloc_since_trigger, LJ_GC2_ACCT_FLUSH * 2u);
-  la_store64_rel(&g->gc2.hard_bytes, LJ_GC2_ACCT_FLUSH);
+  ljt_gc2_set_hard(g, LJ_GC2_ACCT_FLUSH);
   lj_gc2_hard_check_store(g, LJ_GC2_ACCT_FLUSH * 2u);
   la_store64_rel(&tg->local_total, LJ_GC2_ACCT_FLUSH);
   lj_gc2_test_jit_mark_checkpoint_reset();

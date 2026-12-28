@@ -58,10 +58,11 @@ static GCSize gc_step_debt_quantum(global_State *g)
 
 static int gc_hard_assist_due_interp(global_State *g, TGState *tg)
 {
-  if (!lj_gc2_hard_limit_reached(g))
-    return 0;
-  return !tg || lj_gc2_hard_load(g) < LJ_GC2_ACCT_FLUSH ||
-	 lj_tg_local_total_acq(tg) >= LJ_GC2_ACCT_FLUSH;
+  uint64_t since = lj_gc2_alloc_since_load(g);
+  uint64_t hard = lj_gc2_hard_load(g);
+  return since > hard &&
+	 (!tg || hard < LJ_GC2_ACCT_FLUSH ||
+	  lj_tg_local_total_acq(tg) >= LJ_GC2_ACCT_FLUSH);
 }
 
 static int gc_logical_running(global_State *g)
@@ -81,14 +82,10 @@ int lj_gc_pending_auto_request(global_State *g)
 #if LJ_HASJIT
 static int gc_hard_assist_due_jit(global_State *g)
 {
-  uint64_t hard, since;
-  if (!lj_gc2_hard_limit_reached(g))
-    return 0;
-  hard = lj_gc2_hard_load(g);
-  if (hard < LJ_GC2_ACCT_FLUSH)
-    return 1;
-  since = lj_gc2_alloc_since_load(g);
-  return since >= lj_gc2_hard_check_load(g);
+  uint64_t since = lj_gc2_alloc_since_load(g);
+  uint64_t hard = lj_gc2_hard_load(g);
+  return since > hard &&
+	 (hard < LJ_GC2_ACCT_FLUSH || since >= lj_gc2_hard_check_load(g));
 }
 #endif
 

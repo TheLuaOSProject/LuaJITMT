@@ -14,6 +14,7 @@
 #include "lj_atomic.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 
 #include "../lib/lua_fixture_helpers.h"
 
@@ -26,8 +27,8 @@ static void run_hard_alloc_trace(lua_State *L, global_State *g,
   lua_settop(L, 0);
   lj_gc2_cycle_to_idle(g);
   g->gc.state = GCSpause;
-  lj_gc_threshold_store(g, LJ_MAX_MEM);
-  la_store64_rel(&g->gc2.hard_bytes, LJ_MAX_MEM);
+  assert(!lua_gc(L, LUA_GCISRUNNING, 0));
+  ljt_gc2_set_hard(g, UINT32_MAX);
   lj_gc2_hard_check_store(g, LJ_MAX_MEM);
   la_store64_rel(&g->gc2.alloc_since_trigger, 0);
 
@@ -38,9 +39,9 @@ static void run_hard_alloc_trace(lua_State *L, global_State *g,
   ljt_lua_dostring(L, src);
   assert(lua_isfunction(L, -1));
 
-  la_store64_rel(&g->gc2.hard_bytes, LJ_GC2_ACCT_FLUSH);
+  ljt_gc2_set_hard(g, LJ_GC2_ACCT_FLUSH);
   lj_gc2_hard_check_store(g, 1);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  lj_gc_stepmul_store(g, 100);
   la_store64_rel(&g->gc2.alloc_since_trigger, LJ_GC2_ACCT_FLUSH + 1u);
   jit_checks0 = gc2_jit_hard_checks_acq(g);
   assist_runs0 = gc2_assist_runs_acq(g);
@@ -86,10 +87,10 @@ static void run_idle_stopped_hard_check_trace(lua_State *L, global_State *g)
     "assert(util.traceinfo(1), 'IDLE_STOPPED loop did not trace')\n");
   lj_gc2_cycle_to_idle(g);
   g->gc.state = GCSpause;
-  lj_gc_threshold_store(g, LJ_MAX_MEM);
-  la_store64_rel(&g->gc2.hard_bytes, 1);
+  assert(!lua_gc(L, LUA_GCISRUNNING, 0));
+  ljt_gc2_set_hard(g, 1);
   lj_gc2_hard_check_store(g, 1);
-  la_store32_rel(&g->gc2.assist_shift, 0);
+  lj_gc_stepmul_store(g, 100);
   la_store64_rel(&g->gc2.alloc_since_trigger, 2);
   jit_checks0 = gc2_jit_hard_checks_acq(g);
   assist_runs0 = gc2_assist_runs_acq(g);
@@ -117,7 +118,6 @@ static void run_idle_stopped_hard_check_trace(lua_State *L, global_State *g)
   assert(gc2_minor_root_scans_acq(g) == minor_roots0);
   lua_pushnil(L);
   lua_setglobal(L, "__gc2_idle_hard_run");
-  lj_gc_threshold_store(g, g->gc.total + 4u * LJ_GC2_ACCT_FLUSH);
 }
 
 int main(void)
@@ -139,6 +139,10 @@ int main(void)
     "while i <= 50 do x = {}; i = i + 1 end\n"
     "assert(type(x) == 'table')\n");
 
+  /* Crossing the hard limit also crosses the allocation trigger. Stop
+  ** automatic starts through the API so the native deadline can be
+  ** exercised independently of any active cycle or phase exit. */
+  assert(lua_gc(L, LUA_GCSTOP, 0) == 0);
   run_hard_alloc_trace(L, g, "TNEW",
     "jit.flush()\n"
     "jit.opt.start('hotloop=1','hotexit=1','-sink')\n"
@@ -209,10 +213,11 @@ int main(void)
     "assert(util.traceinfo(1), 'SNEW hard-check loop did not trace')\n"
     "return hard_snew\n");
 
-  lj_gc_threshold_store(g, g->gc.total + 4u * LJ_GC2_ACCT_FLUSH);
   lj_gc2_cycle_to_idle(g);
   run_idle_stopped_hard_check_trace(L, g);
   lj_gc2_cycle_to_idle(g);
+  assert(lua_gc(L, LUA_GCRESTART, 0) == 0);
+  assert(lua_gc(L, LUA_GCISRUNNING, 0));
   lua_close(L);
   puts("t-gc2-jit-hard-check OK: idle-stopped hard check is passive and "
        "TNEW/CNEW/CELL_CNEW/SNEW x64 GC checks advance hard cadence");

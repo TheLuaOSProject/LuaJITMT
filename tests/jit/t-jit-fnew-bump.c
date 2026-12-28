@@ -16,6 +16,7 @@
 #include "lj_obj.h"
 #include "lj_gc.h"
 #include "lj_gc2.h"
+#include "../lib/gc2_pacing_helpers.h"
 #include "lj_arena.h"
 #include "lj_dispatch.h"
 #include "lj_func.h"
@@ -1708,8 +1709,7 @@ static void test_traced_immutable_numeric_inline(lua_State *L, global_State *g)
   assert_traced_fnew_descriptor_order(L);
   (void)lj_gc_flush_root_pending(g);
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   la_store64_rel(&tg->local_total, 0);
   lj_gcroot_pending_hint_rel(g, 0);
   pending0 = lj_tg_gcroot_pending_acq(tg);
@@ -1947,8 +1947,7 @@ static void test_traced_mark_active_white_fallback(lua_State *L,
   helper0 = gc1num_bump_helper_calls();
 
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   lj_tg_mark_active_rel(tg, 1);
   lj_tg_alloc_black_rel(tg, 0);
 
@@ -1997,8 +1996,7 @@ static void test_traced_alloc_black_inline(lua_State *L, global_State *g,
   helper0 = gc1num_bump_helper_calls();
 
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   la_store64_rel(&tg->local_total, 0);
   prime_traversable_bump_window(tg);
   lj_tg_mark_active_rel(tg, 0);
@@ -2139,9 +2137,8 @@ static void assert_nil_closed_cell(GCupval *uv)
 static void quiet_gc_for_bump(global_State *g, TGState *tg)
 {
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   lj_gc2_hard_check_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
   la_store64_rel(&tg->local_total, 0);
 }
 
@@ -3024,8 +3021,7 @@ static void test_active_black_direct_publishes_typed(lua_State *L,
   assert(pending0 == NULL);
 
   lj_gc_threshold_store(g, UINT64_MAX / 2u);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   la_store64_rel(&tg->local_total, 0);
   /* Earlier allocator fixtures may leave a bounded cycle in progress. Close
   ** it before this test opens the dedicated active-black cycle. */
@@ -3147,8 +3143,7 @@ static void test_accounting_checkpoint(lua_State *L, global_State *g,
   setnumV(&slots[slotno], 123);
 
   lj_gc_threshold_store(g, lj_gc_total_load(g) + 4u * LJ_GC2_ACCT_FLUSH);
-  lj_gc2_hard_store(g, UINT64_MAX / 2u);
-  lj_gc2_trigger_store(g, UINT64_MAX / 2u);
+  ljt_gc2_set_hard(g, UINT32_MAX);
   la_store64_rel(&tg->local_total, LJ_GC2_ACCT_FLUSH - 1u);
   fn = lj_func_newL_gc1num_forjit(L, slots, child, &parent->l, slotno, 123);
   assert_one_upvalue_result(fn, &slots[slotno], 123);
@@ -3184,8 +3179,7 @@ static void test_wide_pair_reuse(uint32_t cell)
   assert(lua_checkstack(L, 64));
   assert(lua_gc(L, LUA_GCCOLLECT, 0) == 0);
   lj_gc_threshold_store(G(L), UINT64_MAX / 2u);
-  lj_gc2_hard_store(G(L), UINT64_MAX / 2u);
-  lj_gc2_trigger_store(G(L), UINT64_MAX / 2u);
+  ljt_gc2_set_hard(G(L), UINT32_MAX);
   test_traced_immutable_numeric_inline(L, G(L));
   assert_no_unfinished_owned_constructors(L2TG(L));
   lua_close(L);

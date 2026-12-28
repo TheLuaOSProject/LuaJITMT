@@ -377,19 +377,21 @@ static LJ_AINLINE void lj_gc_auto_finalizer_resume(global_State *g, uint8_t old)
     (void)la_and64_acqrel(&g->gc.threshold, ~LJ_GC_AUTO_FINPAUSE_BIT);
 }
 
+/* The public pause keeps all 32 input bits. The hard limit fits in the
+** low word, and half of it is the ordinary GC2 allocation trigger. */
+static LJ_AINLINE uint64_t lj_gc2_pacing_pack(MSize pause, uint32_t hard)
+{
+  return ((uint64_t)pause << 32) | hard;
+}
+
 static LJ_AINLINE MSize lj_gc_pause_load(global_State *g)
 {
-  return (MSize)la_load32_acq(&g->gc.pause);
+  return (MSize)(la_load64_acq(&g->gc2.pacing) >> 32);
 }
 
-static LJ_AINLINE void lj_gc_pause_store(global_State *g, MSize pause)
+static LJ_AINLINE void lj_gc_pause_init(global_State *g, MSize pause)
 {
-  la_store32_rel(&g->gc.pause, (uint32_t)pause);
-}
-
-static LJ_AINLINE MSize lj_gc_pause_xchg(global_State *g, MSize pause)
-{
-  return (MSize)la_xchg32_acqrel(&g->gc.pause, (uint32_t)pause);
+  la_store64_rlx(&g->gc2.pacing, lj_gc2_pacing_pack(pause, 0));
 }
 
 static LJ_AINLINE MSize lj_gc_stepmul_load(global_State *g)
@@ -441,25 +443,19 @@ static LJ_AINLINE void lj_gc2_cycle_alloc_store(global_State *g,
   la_store64_rel(&g->gc2.cycle_alloc_bytes, bytes);
 }
 
-static LJ_AINLINE uint64_t lj_gc2_trigger_load(global_State *g)
-{
-  return la_load64_acq(&g->gc2.trigger_bytes);
-}
-
-static LJ_AINLINE void lj_gc2_trigger_store(global_State *g, uint64_t bytes)
-{
-  la_store64_rel(&g->gc2.trigger_bytes, bytes);
-}
-
 static LJ_AINLINE uint64_t lj_gc2_hard_load(global_State *g)
 {
-  return la_load64_acq(&g->gc2.hard_bytes);
+  return (uint32_t)la_load64_acq(&g->gc2.pacing);
 }
 
-static LJ_AINLINE void lj_gc2_hard_store(global_State *g, uint64_t bytes)
+static LJ_AINLINE uint64_t lj_gc2_trigger_for_hard(uint64_t hard)
 {
-  la_store64_rel(&g->gc2.hard_bytes, bytes);
-  la_store64_rel(&g->gc2.hard_check_bytes, bytes);
+  return hard / 2u;
+}
+
+static LJ_AINLINE uint64_t lj_gc2_trigger_load(global_State *g)
+{
+  return lj_gc2_trigger_for_hard(lj_gc2_hard_load(g));
 }
 
 static LJ_AINLINE uint64_t lj_gc2_hard_check_load(global_State *g)
@@ -482,7 +478,8 @@ static LJ_AINLINE int lj_gc2_hard_check_cas(global_State *g, uint64_t *oldp,
 
 static LJ_AINLINE int lj_gc2_hard_limit_reached(global_State *g)
 {
-  return lj_gc2_alloc_since_load(g) > lj_gc2_hard_load(g);
+  uint64_t since = lj_gc2_alloc_since_load(g);
+  return since > lj_gc2_hard_load(g);
 }
 
 LJ_FUNC int lj_gc_pending_auto_request(global_State *g);

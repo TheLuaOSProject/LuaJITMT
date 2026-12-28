@@ -20,6 +20,9 @@ and the reasons for retaining them.
 | GCobj.gch.gct | immutable after publish | plain read; written pre-publish |
 | arena bitmaps (block/mark) | atomic bitset | fetch_or rlx; sweep owns exclusive |
 | g->gc.threshold | low 62 bits hold the automatic threshold, bit 62 records STOP and bit 63 records a finalizer pause | public control and callback updates are acq_rel. Pacing uses a conditional CAS on the sampled unpaused word. Either high bit suppresses the ordinary unsigned allocation check. |
+| g->gc2.pacing | high 32 bits preserve the public pause value, low 32 bits hold the bounded hard limit | setters exchange the pair. Collector estimates use a conditional CAS. The trigger is half the hard limit. A VM hard check needs only the low word. |
+| g->gc2.hard_check_bytes | adaptive trace assist deadline in bytes | 64-bit acquire load and conditional advance. Pacing changes and allocation resets rearm from the current hard limit, retrying if it changed concurrently. |
+| g->gc.stepmul | public step multiplier | acq_rel exchange. Each assist reads it once to compute the bounded work budget. |
 | g->mt_live / mt_entering | secondary thread and admission counts | transfer the last thread's heap lifetime to an admission reservation before publishing the live decrement. The final admission decrement releases access to the heap. Neither count owns GC pacing. |
 | g->gc2.phase_leader | low 32 bits hold the phase, high 32 bits hold the request tid or GCSCAN | C uses 64-bit acquire loads and acq_rel CAS. A request changes only (IDLE, 0) to (IDLE, tid). Helpers retain the tid through MARK startup. The VM reads the named halves at their generated offsets. |
 | g->gc2.activation | veto-only typed phase mirror | stable acq snapshot; exact CX16 transitions; mismatch vetoes reclaim; no positive authority yet |
