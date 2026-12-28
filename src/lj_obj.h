@@ -484,7 +484,7 @@ typedef struct GCproto {
   uint8_t numparams;	/* Number of parameters. */
   uint8_t framesize;	/* Fixed frame size. */
   MSize sizebc;		/* Number of bytecode instructions. */
-  uint32_t flags2;	/* Extended prototype flags. */
+  uint32_t jit_control;	/* Root trace anchor and JIT mode. */
   uint32_t gc2_scan_cycle;  /* Last completed immutable GC2 payload scan. */
   GCRef gclist;
   MRef k;		/* Split constant array (points to the middle). */
@@ -494,7 +494,7 @@ typedef struct GCproto {
   MSize sizept;		/* Total size including colocated arrays. */
   uint8_t sizeuv;	/* Number of upvalues. */
   uint8_t flags;	/* Miscellaneous flags (see below). */
-  uint16_t trace;	/* Anchor for chain of root traces. */
+  uint16_t flags2;	/* Extended prototype flags. */
   /* ------ The following fields are for debugging/tracebacks only ------ */
   GCRef chunkname;	/* Name of the chunk this function was defined in. */
   BCLine firstline;	/* First line of the function definition. */
@@ -522,8 +522,6 @@ static LJ_AINLINE void proto_sizekgc_rel(GCproto *pt, MSize sizekgc)
 #define PROTO_CHILD		0x01	/* Has child prototypes. */
 #define PROTO_VARARG		0x02	/* Vararg function. */
 #define PROTO_FFI		0x04	/* Uses BC_KCDATA for FFI datatypes. */
-#define PROTO_NOJIT		0x08	/* JIT disabled for this function. */
-#define PROTO_ILOOP		0x10	/* May contain ILOOP etc. Sticky. */
 /* Only used during parsing. */
 #define PROTO_HAS_RETURN	0x20	/* Already emitted a return. */
 #define PROTO_FIXUP_RETURN	0x40	/* Need to fixup emitted returns. */
@@ -533,10 +531,27 @@ static LJ_AINLINE void proto_sizekgc_rel(GCproto *pt, MSize sizekgc)
 #define PROTO_CLC_POLY		(3*PROTO_CLCOUNT)  /* Polymorphic threshold. */
 
 /* FNEW updates the upper bits even when a reader only needs an immutable
-** language flag. JIT mode and loop patches share the byte with that counter. */
+** language flag. */
 static LJ_AINLINE uint8_t proto_flags_acq(const GCproto *pt)
 {
   return la_load8_acq(&pt->flags);
+}
+
+/* The first root publisher and a cold disable choose between a publication
+** claim and NOJIT in the same word. The low 16 bits are the root list anchor. */
+#define PROTO_TRACE_MASK	0x0000ffffu
+#define PROTO_NOJIT		0x00010000u
+#define PROTO_ILOOP		0x00020000u  /* May contain ILOOP etc. Sticky. */
+#define PROTO_TRACE_PUBLISHING	0x00040000u
+
+static LJ_AINLINE uint32_t proto_jit_control_acq(const GCproto *pt)
+{
+  return la_load32_acq(&pt->jit_control);
+}
+
+static LJ_AINLINE int proto_jit_disabled_acq(const GCproto *pt)
+{
+  return (proto_jit_control_acq(pt) & PROTO_NOJIT) != 0;
 }
 
 /* Extended prototype flags. */

@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,7 +25,9 @@
 #include "lj_err.h"
 #include "lj_jit.h"
 #include "lj_obj.h"
+#include "lj_safepoint.h"
 #include "lj_tg.h"
+#include "lj_thr.h"
 #include "lj_trace.h"
 
 #include "../lib/lua_fixture_helpers.h"
@@ -315,6 +318,154 @@ static void run_case(uint32_t stage, StopAction action)
   printf("side publication stage=%u action=%d OK\n", stage, action);
 }
 
+#if LJ_DISPATCH_TG_ONLY
+typedef struct FirstRootCtx {
+  lua_State *peer;
+  GCproto *pt;
+  MCode *oldmctop;
+  TraceNo traceno;
+  uint32_t stage;
+  uint32_t paused;
+  uint32_t resume;
+} FirstRootCtx;
+
+static FirstRootCtx *first_root_ctx;
+
+static void first_root_checkpoint(jit_State *J, uint32_t stage)
+{
+  FirstRootCtx *ctx = first_root_ctx;
+  if (ctx->pt != trace_startpt_acq(&J->cur) ||
+      la_load32_acq(&ctx->paused))
+    return;
+  if (stage == 5) {
+    ctx->traceno = J->cur.traceno;
+    ctx->oldmctop = J->mctop;
+  }
+  if (stage != ctx->stage)
+    return;
+  assert(lj_jit_token_held_l(ctx->peer, J));
+  assert(ctx->traceno != 0);
+  la_store32_rel(&ctx->paused, 1);
+  /* Stay outside native parking so this participant cannot contribute an
+  ** EXIT_TRACES acknowledgement until the test explicitly releases it. */
+  while (!la_load32_acq(&ctx->resume))
+    sched_yield();
+}
+
+static void *record_first_root(void *arg)
+{
+  FirstRootCtx *ctx = (FirstRootCtx *)arg;
+  assert(lj_threading_attach(ctx->peer));
+  lua_pushinteger(ctx->peer, 80);
+  ljt_lua_pcall(ctx->peer, 1, 1, "record first root on a managed peer");
+  assert(lua_tointeger(ctx->peer, -1) == 3240);
+  lj_threading_detach(ctx->peer, 1);
+  return NULL;
+}
+
+static void *resume_first_root_when_waiting(void *arg)
+{
+  FirstRootCtx *ctx = (FirstRootCtx *)arg;
+  global_State *g = G(ctx->peer);
+  while (!(la_load32_acq(&g->jit_owner_wait_seq) & 1u))
+    (void)lj_thr_retry_yield(NULL);
+  la_store32_rel(&ctx->resume, 1);
+  return NULL;
+}
+
+static void run_first_root_case(uint32_t stage)
+{
+  lua_State *L = ljt_lua_newstate_openlibs();
+  global_State *g = G(L);
+  jit_State *J = L2J(L);
+  FirstRootCtx ctx = {0};
+  pthread_t recorder, releaser;
+  uint32_t owner;
+  uint64_t epoch, retired;
+  int i;
+  const int func = LUAJIT_MODE_FUNC;
+
+  ctx.stage = stage;
+  lua_gc(L, LUA_GCSTOP, 0);
+  ljt_lua_dostring(L,
+    "jit.opt.start('hotloop=1', 'hotexit=1000')\n"
+    "local function sum(n)\n"
+    "  local s = 0; for i = 1, n do s = s + i end; return s\n"
+    "end\n"
+    "return sum, function(x) return x + 1 end");
+  ctx.pt = funcproto(funcV(L->base));
+  ctx.peer = lua_newthread(L);
+  lua_pushvalue(L, 1);
+  lua_xmove(L, ctx.peer, 1);
+  first_root_ctx = &ctx;
+  lj_trace_test_set_stop_hook(first_root_checkpoint);
+  alarm(15);
+  assert(pthread_create(&recorder, NULL, record_first_root, &ctx) == 0);
+  while (!la_load32_acq(&ctx.paused))
+    (void)lj_thr_retry_yield(L);
+  owner = jit_token_acq(g);
+  assert(owner != 0 && jit_owner_l_acq(J) == ctx.peer);
+  assert(proto_trace_acq(ctx.pt) == 0);
+  assert((proto_jit_control_acq(ctx.pt) & PROTO_TRACE_PUBLISHING) ==
+	 (stage == 3 ? PROTO_TRACE_PUBLISHING : 0));
+  if (stage == 3) {
+    GCtrace *T = traceref_safe(J, ctx.traceno);
+    assert(T && trace_startpt_acq(T) == ctx.pt);
+  } else {
+    assert((uintptr_t)gcref_acq(*traceslot_ref_acq(J, ctx.traceno)) ==
+	   LJ_TRACE_PENDING);
+  }
+  epoch = gc2_hs_epoch_acq(g);
+  retired = gc2_jit_scoped_slots_retired_acq(g);
+
+  assert(luaJIT_setmode(L, 2, func | LUAJIT_MODE_FLUSH));
+  assert(luaJIT_setmode(L, 2, func | LUAJIT_MODE_OFF));
+  assert(proto_jit_disabled_acq(funcproto(funcV(L->base + 1))));
+  assert(jit_token_acq(g) == owner && gc2_hs_epoch_acq(g) == epoch);
+
+  if (stage == 5) {
+    /* The off CAS precedes the recorder's publication CAS. The pending
+    ** number remains private and the paused peer is still the token owner. */
+    assert(luaJIT_setmode(L, 1, func | LUAJIT_MODE_FLUSH));
+    assert(luaJIT_setmode(L, 1, func | LUAJIT_MODE_OFF));
+    assert(proto_jit_disabled_acq(ctx.pt));
+    assert(jit_token_acq(g) == owner && gc2_hs_epoch_acq(g) == epoch);
+    assert(!(la_load32_acq(&g->jit_owner_wait_seq) & 1u));
+    la_store32_rel(&ctx.resume, 1);
+  } else {
+    /* A body already published in the directory needs ordinary retirement
+    ** even while its root anchor has yet to be published. */
+    assert(pthread_create(&releaser, NULL, resume_first_root_when_waiting,
+			  &ctx) == 0);
+    assert(luaJIT_setmode(L, 1, func | LUAJIT_MODE_OFF));
+    assert(pthread_join(releaser, NULL) == 0);
+  }
+  lj_native_enter(L2TG(L));
+  assert(pthread_join(recorder, NULL) == 0);
+  (void)lj_native_leave(L);
+  lj_trace_test_set_stop_hook(NULL);
+  first_root_ctx = NULL;
+  assert(proto_jit_disabled_acq(ctx.pt));
+  assert(proto_trace_acq(ctx.pt) == 0);
+  assert((proto_jit_control_acq(ctx.pt) & PROTO_TRACE_PUBLISHING) == 0);
+  assert(gc2_jit_scoped_slots_retired_acq(g) == retired + (stage == 3));
+  if (stage == 5) assert(J->mctop == ctx.oldmctop);
+
+  assert(luaJIT_setmode(L, 1, func | LUAJIT_MODE_ON));
+  for (i = 0; i < 8; i++) {
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, 80);
+    ljt_lua_pcall(L, 1, 1, "run a re-enabled root");
+    assert(lua_tointeger(L, -1) == 3240);
+    lua_pop(L, 1);
+  }
+  assert(proto_trace_acq(ctx.pt) != 0);
+  lua_close(L);
+  alarm(0);
+  printf("first-root publication stage=%u OK\n", stage);
+}
+#endif
+
 int main(void)
 {
   run_case(1, RECLAIM);  /* Reclaimer wins before admission. */
@@ -324,6 +475,8 @@ int main(void)
 #if LJ_DISPATCH_TG_ONLY
   run_case(2, DISABLE_ENGINE);  /* The recorder can still roll back. */
   run_case(3, DISABLE_ENGINE);  /* Finish linking committed machine code. */
+  run_first_root_case(5);  /* Cold disable wins before the first-root claim. */
+  run_first_root_case(3);  /* Published body requires the token and retirement. */
 #endif
 #ifdef LUAJIT_USE_GDBJIT
   run_case(4, GDB_FAILURE);  /* The linked trace remains published. */

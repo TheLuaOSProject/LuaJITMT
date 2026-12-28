@@ -860,7 +860,7 @@ int main(void)
   assert(luaL_dostring(L,
     "local f = function() end; jit.off(f); return f") == LUA_OK);
   assert(lua_isfunction(L, -1));
-  assert(proto_flags_acq(funcproto(funcV(L->top-1))) & PROTO_NOJIT);
+  assert(proto_jit_disabled_acq(funcproto(funcV(L->top-1))));
   assert(gc2_jit_scoped_slots_retired_acq(g) == scoped_slots0);
   lua_pop(L, 1);
   assert(g->gc2.hs_epoch == epoch0);

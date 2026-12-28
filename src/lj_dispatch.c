@@ -590,6 +590,25 @@ static cTValue *setmode_stack_slot(lua_State *L, int idx)
   return niltv(L);
 }
 
+#if LJ_HASJIT
+/* Read the target while its stack slot still roots it. An error must release
+** a disposable token that was taken before the stack claim. */
+static GCproto *setmode_claim_proto(lua_State *L, int idx, LJStateClaim *claim,
+				    int token)
+{
+  global_State *g = G(L);
+  cTValue *tv;
+  if (!lj_state_tryclaim(L, lj_thr_current_id(g), claim)) {
+    if (token) lj_jit_token_release(G2J(g));
+    lj_err_callermsg(setmode_errstate(L), "thread busy");
+  }
+  tv = idx == 0 ? frame_prev(L->base-1)-LJ_FR2 : setmode_stack_slot(L, idx);
+  if ((idx == 0 || tvisfunc(tv)) && isluafunc(&gcval(tv)->fn))
+    return funcproto(&gcval(tv)->fn);  /* Cannot use funcV() for frame slot. */
+  return tvisproto(tv) ? protoV(tv) : NULL;
+}
+#endif
+
 /* Public API function: control the JIT engine. */
 int luaJIT_setmode(lua_State *L, int idx, int mode)
 {
@@ -631,34 +650,31 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
   case LUAJIT_MODE_ALLFUNC:
   case LUAJIT_MODE_ALLSUBFUNC: {
     LJStateClaim claim;
-    /* Enabling a prototype only restores hot opcodes on the rooted tree.
-    ** Flushing still needs the owner of the published trace topology. */
-    int token = LJ_DISPATCH_TG_ONLY && (mode & LUAJIT_MODE_ON) ?
-      0 : lj_jit_token_acquire_wait(G2J(g));
-    cTValue *tv;
+    jit_State *J = G2J(g);
     GCproto *pt;
-    if (!lj_state_tryclaim(L, lj_thr_current_id(g), &claim)) {
-      if (token)
-	lj_jit_token_release(G2J(g));
-      lj_err_callermsg(setmode_errstate(L), "thread busy");
-    }
-    tv = idx == 0 ? frame_prev(L->base-1)-LJ_FR2 :
-		    setmode_stack_slot(L, idx);
-    if ((idx == 0 || tvisfunc(tv)) && isluafunc(&gcval(tv)->fn))
-      pt = funcproto(&gcval(tv)->fn);  /* Cannot use funcV() for frame slot. */
-    else if (tvisproto(tv))
-      pt = protoV(tv);
-    else {
+    int result;
+    int token = 0;
+#if LJ_DISPATCH_TG_ONLY
+    /* Enabling only restores hot opcodes. A cold disable or flush can also
+    ** run while the recorder is busy. Drop the probe's state claim before
+    ** waiting and resolve the target again under the subsequent claim. */
+    if (!(mode & LUAJIT_MODE_ON) && !lj_jit_token_held(J) &&
+	!(token = lj_jit_token_try(J))) {
+      pt = setmode_claim_proto(L, idx, &claim, 0);
+      result = pt ? (lj_trace_tryptmode(pt, mode) ? 1 : -1) : 0;
       lj_state_dropclaim(&claim);
-      if (token)
-	lj_jit_token_release(G2J(g));
-      return 0;  /* Failed. */
+      if (result >= 0) return result;
+      token = lj_jit_token_acquire_wait(J);
     }
-    lj_trace_setptmode(g, pt, mode);
+#else
+    token = lj_jit_token_acquire_wait(J);
+#endif
+    pt = setmode_claim_proto(L, idx, &claim, token);
+    result = pt != NULL;
+    if (pt) lj_trace_setptmode(g, pt, mode);
     lj_state_dropclaim(&claim);
-    if (token)
-      lj_jit_token_release(G2J(g));
-    break;
+    if (token) lj_jit_token_release(J);
+    return result;
     }
   case LUAJIT_MODE_TRACE:
     if (!(mode & LUAJIT_MODE_FLUSH))

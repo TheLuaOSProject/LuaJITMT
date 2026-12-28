@@ -169,6 +169,9 @@ typedef struct LJTraceFlushRequest {
   uint32_t work;
 } LJTraceFlushRequest;
 LJ_FUNC void lj_trace_setptmode(global_State *g, GCproto *pt, int mode);
+#if LJ_TARGET_X64 && LJ_TARGET_LINUX
+LJ_FUNC int lj_trace_tryptmode(GCproto *pt, int mode);
+#endif
 LJ_FUNC uint32_t lj_trace_flush_unlink(jit_State *J, TraceNo traceno);
 #define LJ_TRACE_STARTINS_RETRY	((BCIns)~(BCIns)0)
 LJ_FUNCA BCIns LJ_FASTCALL lj_trace_stale_startins(jit_State *J,

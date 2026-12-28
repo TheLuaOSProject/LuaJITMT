@@ -547,8 +547,8 @@ static void check_scoped_flush(int overlap)
   lua_pop(L, 1);
   for (i = 0; i < 3; i++) assert(proto_trace_acq(pt[i]) == tr[i]);
   assert(luaJIT_setmode(L, 1, LUAJIT_MODE_ALLSUBFUNC|LUAJIT_MODE_OFF));
-  assert(!proto_has_op(pt[1], BC_JFORL) && (proto_flags_acq(pt[1]) & PROTO_NOJIT));
-  assert(proto_trace_acq(pt[0]) == tr[0] && !(proto_flags_acq(pt[0]) & PROTO_NOJIT));
+  assert(!proto_has_op(pt[1], BC_JFORL) && proto_jit_disabled_acq(pt[1]));
+  assert(proto_trace_acq(pt[0]) == tr[0] && !proto_jit_disabled_acq(pt[0]));
   if (overlap) {
     run.target = tr[0];
     idle_flush_peer = &run;
@@ -557,12 +557,12 @@ static void check_scoped_flush(int overlap)
   lua_pushvalue(L, 5);
   lua_pushvalue(L, 1);
   ljt_lua_pcall(L, 1, 0, "flush one function");
-  assert(!proto_has_op(pt[0], BC_JFORL) && !(proto_flags_acq(pt[0]) & PROTO_NOJIT));
+  assert(!proto_has_op(pt[0], BC_JFORL) && !proto_jit_disabled_acq(pt[0]));
   assert(proto_trace_acq(pt[2]) == tr[2] && proto_has_op(pt[2], BC_JFORL));
   check_sum(L, 2, 2);
   check_sum(L, 3, 3);
   assert(luaJIT_setmode(L, 1, LUAJIT_MODE_ALLFUNC|LUAJIT_MODE_ON));
-  assert(!(proto_flags_acq(pt[1]) & PROTO_NOJIT));
+  assert(!proto_jit_disabled_acq(pt[1]));
   if (overlap) {
     assert(la_load32_acq(&run.attempted));
     lj_trace_test_set_idle_flush_hook(NULL);

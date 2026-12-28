@@ -15495,7 +15495,8 @@ static int arm64_lua_leaf_forward_source(const GCfunc *forward,
 	pt = funcproto(forward);
 	if (!(la_load8_acq(&pt->flags) & PROTO_VARARG) || pt->numparams != 0u ||
 	    pt->sizeuv != 1u || pt->sizebc != 4u ||
-	    (la_load8_acq(&pt->flags) & (PROTO_FFI|PROTO_NOJIT))) return 0;
+	    (proto_flags_acq(pt) & PROTO_FFI) || proto_jit_disabled_acq(pt))
+	  return 0;
 	bc = proto_bc(pt);
 	entry = (BCIns)la_load32_acq((const uint32_t *)&bc[0]);
 	uget = (BCIns)la_load32_acq((const uint32_t *)&bc[1]);

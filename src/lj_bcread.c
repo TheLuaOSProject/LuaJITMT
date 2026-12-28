@@ -1208,7 +1208,7 @@ static GCproto *bcread_proto_body(LexState *ls, uint32_t *anchoridx,
       (bcread_version(ls) == BCDUMP_VERSION_LOCKLESS &&
        (dump_proto_flags & BCDUMP_PF_LEGACYUV)))
     proto_setlegacyuv(pt);
-  pt->trace = 0;
+  pt->jit_control = 0;
   setgcrefrel(pt->chunkname, obj2gco(ls->chunkname));
 
   /* Close potentially uninitialized gap between bc and kgc. */

@@ -783,7 +783,7 @@ return function(add)
 
   add({
     name = "m6_jit_stop_admission",
-    description = "Linux side publication completes with a paused IDLE reclaimer",
+    description = "Linux side and first-root publication with stopped peers",
     run = function(t)
       if jit.os ~= "Linux" then
         print("M6 side-publication pause fixture requires Linux")
@@ -805,7 +805,7 @@ return function(add)
           libs = { "-lm", "-ldl", "-pthread", "-Wl,--wrap=lj_mem_new_nothrow" }
         })
       end)
-      print("M6 side-publication admission and cleanup passed")
+      print("M6 trace publication admission and cleanup passed")
     end
   })
 

@@ -279,7 +279,7 @@ static void mutate(Fixture *f, unsigned m)
   case M_LEAF_ARITY: f->leafpt->numparams=0; break;
   case M_LEAF_UPVALUE: f->leafpt->sizeuv=1; break;
   case M_LEAF_VARARG: f->leafpt->flags|=PROTO_VARARG; break;
-  case M_LEAF_DISABLED: f->leafpt->flags|=PROTO_NOJIT; break;
+  case M_LEAF_DISABLED: f->leafpt->jit_control|=PROTO_NOJIT; break;
   case M_LEAF_HEADER: setbc_op(&leafbc[0],BC_IFUNCF); break;
   case M_LEAF_EFFECT: leafbc[1]=BCINS_AD(BC_USETV,0,0); break;
   case M_RESULT_BIND: {
@@ -927,14 +927,14 @@ int main(void)
       GCproto *consumerpt=funcproto(global_function(L,"leaf_c"));
       GCproto *oracle_consumerpt=funcproto(global_function(L,"leaf_oracle_c"));
       assert(runpt != oraclept &&
-             !(la_load8_acq(&runpt->flags)&PROTO_NOJIT) &&
-             (la_load8_acq(&oraclept->flags)&PROTO_NOJIT) &&
+             !proto_jit_disabled_acq(runpt) &&
+             proto_jit_disabled_acq(oraclept) &&
              producerpt != oracle_producerpt &&
              consumerpt != oracle_consumerpt &&
-             !(la_load8_acq(&producerpt->flags)&PROTO_NOJIT) &&
-             (la_load8_acq(&oracle_producerpt->flags)&PROTO_NOJIT) &&
-             !(la_load8_acq(&consumerpt->flags)&PROTO_NOJIT) &&
-             (la_load8_acq(&oracle_consumerpt->flags)&PROTO_NOJIT));
+             !proto_jit_disabled_acq(producerpt) &&
+             proto_jit_disabled_acq(oracle_producerpt) &&
+             !proto_jit_disabled_acq(consumerpt) &&
+             proto_jit_disabled_acq(oracle_consumerpt));
     }
     for (unsigned attempt=0; attempt<8 && !T; attempt++) {
       lua_Number expected=invoke(L,"leaf_oracle","leaf_oracle_a",96);

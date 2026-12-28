@@ -886,7 +886,7 @@ static void test_disabled_unsupported_funcf_hotpatch(void)
   pt = global_proto(L, name);
   bc = proto_bc(pt);
   assert(bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[0])) == BC_FUNCF);
-  assert((pt->flags & PROTO_NOJIT) != 0);
+  assert(proto_jit_disabled_acq(pt));
   bucket = (u32ptr(bc+1) >> 2) & (HOTCOUNT_SIZE-1u);
   assert(hotcount_setl(G(L), L, bc+1, 1));
 
@@ -911,7 +911,7 @@ static void test_disabled_unsupported_funcf_hotpatch(void)
             (unsigned)gc2_phase_acq(G(L)),
             (unsigned)lj_trace_state_load(J), (unsigned)jit_token_acq(G(L)));
   assert(bc_op((BCIns)la_load32_acq((const uint32_t *)&bc[0])) == BC_IFUNCF);
-  assert((pt->flags & PROTO_ILOOP) != 0);
+  assert((proto_jit_control_acq(pt) & PROTO_ILOOP) != 0);
   after_patch = L2TG(L)->hotcount[bucket];
   for (i = 0; i < 8; i++) {
     lua_getglobal(L, name);

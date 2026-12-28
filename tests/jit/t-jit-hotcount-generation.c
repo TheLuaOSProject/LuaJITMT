@@ -182,7 +182,8 @@ static void test_shared_proto_flags(void)
   assert(pthread_join(thread, NULL) == 0);
   assert(luaJIT_setmode(L, 1, LUAJIT_MODE_FUNC|LUAJIT_MODE_OFF));
   assert(proto_flags_acq(pt) ==
-         (uint8_t)(7u * PROTO_CLCOUNT | PROTO_VARARG | PROTO_CHILD | PROTO_NOJIT));
+         (uint8_t)(7u * PROTO_CLCOUNT | PROTO_VARARG | PROTO_CHILD));
+  assert(proto_jit_disabled_acq(pt));
   lua_close(L);
 }
 
@@ -365,10 +366,10 @@ int main(void)
     /* There is no trace to retire. This peer cannot acknowledge a
     ** scoped flush, including for the uncompiled child. */
     assert(luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_OFF));
-    assert(proto_flags_acq(pt) & PROTO_NOJIT);
+    assert(proto_jit_disabled_acq(pt));
     assert(luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_FLUSH));
     assert(luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON));
-    assert(!(proto_flags_acq(pt) & PROTO_NOJIT));
+    assert(!proto_jit_disabled_acq(pt));
     assert(gc2_hs_epoch_acq(g) == epoch);
     lua_pop(L, 1);
   }

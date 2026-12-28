@@ -669,8 +669,23 @@ static LJ_AINLINE int traceno16_cas_acqrel(uint16_t *p, uint16_t *traceno,
   return la_cas16(p, traceno, (uint16_t)next, LA_ACQ_REL, LA_ACQ);
 }
 
-#define proto_trace_acq(pt)	traceno16_acq(&(pt)->trace)
-#define proto_trace_rel(pt, tr)	traceno16_rel(&(pt)->trace, (tr))
+static LJ_AINLINE TraceNo proto_trace_acq(const GCproto *pt)
+{
+  return (TraceNo)(proto_jit_control_acq(pt) & PROTO_TRACE_MASK);
+}
+
+/* The recorder token serializes root topology. A competing mode change can
+** still touch the same word, so preserve the flags as the claim becomes a
+** published root or as retirement updates the anchor. */
+static LJ_AINLINE void proto_trace_rel(GCproto *pt, TraceNo tr)
+{
+  uint32_t old = proto_jit_control_acq(pt);
+  while (!la_cas32(&pt->jit_control, &old,
+		   (old & ~(PROTO_TRACE_MASK|PROTO_TRACE_PUBLISHING)) | tr,
+		   LA_ACQ_REL, LA_ACQ))
+    ;
+}
+
 #define trace_traceno_acq(T)	traceno16_acq(&(T)->traceno)
 #define trace_traceno_rel(T, tr)	traceno16_rel(&(T)->traceno, (tr))
 #define trace_link_acq(T)	traceno16_acq(&(T)->link)

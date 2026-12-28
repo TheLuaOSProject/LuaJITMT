@@ -1692,7 +1692,7 @@ static GCproto *fs_finish(LexState *ls, BCLine line, uint32_t *anchoridx)
   ** FIXED/SFIXED bits would otherwise make an ordinary chunk immortal. */
   newwhite(G(L), pt);
   pt->sizept = (MSize)sizept;
-  pt->trace = 0;
+  pt->jit_control = 0;
   pt->flags = (uint8_t)(fs->flags & ~(PROTO_HAS_RETURN|PROTO_FIXUP_RETURN));
   proto_initflags2(pt);
   setmref(pt->jit_startins,

@@ -741,16 +741,16 @@ static void expect_enable_without_token(lua_State *L)
   assert(lua_gettop(L) == base + 2);
   outer = funcproto(funcV(L->top-2));
   leaf = funcproto(funcV(L->top-1));
-  assert(proto_flags_acq(outer) & PROTO_NOJIT);
-  assert(proto_flags_acq(leaf) & PROTO_NOJIT);
+  assert(proto_jit_disabled_acq(outer));
+  assert(proto_jit_disabled_acq(leaf));
   assert(proto_contains_op(leaf, BC_IFORL));
 
   /* No releasing thread. Re-enable a child without the parent, then
   ** finish a stopped scan whose NOJIT bit was already cleared. */
   jit_owner_test_rel(g, owner, 0);
   assert(luaJIT_setmode(L, -2, LUAJIT_MODE_ALLSUBFUNC | LUAJIT_MODE_ON));
-  assert(proto_flags_acq(outer) & PROTO_NOJIT);
-  assert(!(proto_flags_acq(leaf) & PROTO_NOJIT));
+  assert(proto_jit_disabled_acq(outer));
+  assert(!proto_jit_disabled_acq(leaf));
   assert(proto_contains_op(leaf, BC_FORL));
   assert(!proto_contains_op(leaf, BC_IFUNCF));
   assert(jit_token_acq(g) == owner);
@@ -763,7 +763,7 @@ static void expect_enable_without_token(lua_State *L)
     assert(bc_load_acq(pc) == expected);
   }
   assert(luaJIT_setmode(L, -2, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON));
-  assert(!(proto_flags_acq(outer) & PROTO_NOJIT));
+  assert(!proto_jit_disabled_acq(outer));
   assert(jit_token_acq(g) == owner);
   assert(!(la_load32_acq(&g->jit_owner_wait_seq) & 1u));
   jit_owner_test_rel(g, 0, 0);

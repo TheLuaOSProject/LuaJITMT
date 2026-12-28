@@ -12788,8 +12788,8 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
 ** trace number where FORL would expect a branch displacement. */
 static void trace_reenableproto(GCproto *pt)
 {
-  uint8_t flags = la_and8_acqrel(&pt->flags, (uint8_t)~PROTO_NOJIT);
-  if (flags & PROTO_ILOOP) {
+  uint32_t control = la_and32_acqrel(&pt->jit_control, ~PROTO_NOJIT);
+  if (control & PROTO_ILOOP) {
     BCIns *bc = proto_bc(pt);
     BCPos i, sizebc = pt->sizebc;
     BCIns ins = bc_load_acq(bc);
@@ -14251,12 +14251,35 @@ static uint32_t setptmode(jit_State *J, GCproto *pt, int mode)
     return 0;
   } else {  /* Flush and/or disable JIT compilation. */
     if (!(mode & LUAJIT_MODE_FLUSH))
-      (void)la_or8_acqrel(&pt->flags, PROTO_NOJIT);
+      (void)la_or32_acqrel(&pt->jit_control, PROTO_NOJIT);
     /* The token excludes a new root. Changing NOJIT alone has no native
     ** edge to unlink and needs no EXIT_TRACES acknowledgement. */
     return trace_flushproto(J, pt);
   }
 }
+
+#if LJ_DISPATCH_TG_ONLY
+/* The caller holds the state claim that roots pt. A selection with live
+** topology, a publishing root or multiple prototypes needs the normal
+** transaction. Never change NOJIT on a failed fast path. */
+int lj_trace_tryptmode(GCproto *pt, int mode)
+{
+  int target = mode & LUAJIT_MODE_MASK;
+  uint32_t old = proto_jit_control_acq(pt);
+  if (target != LUAJIT_MODE_FUNC && (proto_flags_acq(pt) & PROTO_CHILD))
+    return 0;
+  if (target == LUAJIT_MODE_ALLSUBFUNC)
+    return 1;  /* No children in the selection. */
+  do {
+    if (old & (PROTO_TRACE_MASK|PROTO_TRACE_PUBLISHING))
+      return 0;
+    if (mode & LUAJIT_MODE_FLUSH)
+      return 1;
+  } while (!la_cas32(&pt->jit_control, &old, old | PROTO_NOJIT,
+		     LA_ACQ_REL, LA_ACQ));
+  return 1;
+}
+#endif
 
 /* Recursively set the JIT mode for all children of a prototype. */
 static uint32_t setptmode_all(jit_State *J, GCproto *pt, int mode)
@@ -15227,7 +15250,7 @@ static void blacklist_pc(GCproto *pt, BCIns *pc)
 	     op == BC_FUNCF) {
     BCOp disabled = (BCOp)((int)op + (int)BC_ILOOP - (int)BC_LOOP);
     if (bc_publish_op_cas(pc, (uint32_t *)&ins, disabled))
-      (void)la_or8_acqrel(&pt->flags, PROTO_ILOOP);
+      (void)la_or32_acqrel(&pt->jit_control, PROTO_ILOOP);
   }
 }
 
@@ -15502,7 +15525,7 @@ static TraceStartResult trace_start(jit_State *J)
     return TRACE_START_RESULT_IDLE;
   }
   trace_mark_active_startpt(J);
-  if ((proto_flags_acq(J->pt) & PROTO_NOJIT)) {  /* JIT disabled for this proto? */
+  if (proto_jit_disabled_acq(J->pt)) {
     if (J->parent == 0 && J->exitno == 0) {
       /* Lazy bytecode patching to disable hotcount events. */
       BCOp op = bc_op(root_startins);
@@ -15513,11 +15536,10 @@ static TraceStartResult trace_start(jit_State *J)
 	  (BCOp)((int)op + (int)BC_ILOOP - (int)BC_LOOP);
 	/* Advertise a possible patch before installing it. Order the
 	** completed instruction against jit.on's fetch-and on the same
-	** flag byte. Either its scan sees the patch or we undo it here.
-	** The recorder token excludes a new jit.off during this sequence. */
-	if ((la_or8_acqrel(&J->pt->flags, PROTO_ILOOP) & PROTO_NOJIT) &&
+	** control word. Either its scan sees the patch or we undo it here. */
+	if ((la_or32_acqrel(&J->pt->jit_control, PROTO_ILOOP) & PROTO_NOJIT) &&
 	    bc_publish_op_cas(J->pc, &expected, disabled) &&
-	    !(la_or8_acqrel(&J->pt->flags, 0) & PROTO_NOJIT)) {
+	    !(la_or32_acqrel(&J->pt->jit_control, 0) & PROTO_NOJIT)) {
 	  setbc_op(&expected, disabled);
 	  (void)bc_publish_cas(J->pc, &expected, root_startins);
 	}
@@ -15640,6 +15662,34 @@ static void trace_stop_admit(jit_State *J, TraceNo parentno, TraceNo rootno,
 
 #define TRACE_STOP_PARKED (-1)
 
+#if LJ_DISPATCH_TG_ONLY
+/* Keep the cold prototype available through protection changes and the
+** native instruction sync. The CAS after those actions orders the actual
+** publication against a token-free jit.off on the same prototype. */
+static void trace_commit_first_root(jit_State *J, GCproto *pt)
+{
+  LJMCodeCommitPlan plan;
+  uint32_t old;
+  if (LJ_UNLIKELY(!lj_mcode_commit_prepare(J, J->cur.mcode, &plan))) {
+    lj_assertJ(0, "invalid mcode commit reservation");
+    abort();
+  }
+  lj_mcode_sync_core(J);
+  if (!(jit_flags_acq(J) & JIT_F_ON) ||
+      lj_trace_state_aborted(lj_trace_state_load(J)))
+    lj_trace_err(J, LJ_TRERR_RETRY);
+  trace_test_stop_checkpoint(J, 5);  /* Before first-root publication claim. */
+  old = proto_jit_control_acq(pt);
+  if ((old & (PROTO_NOJIT|PROTO_TRACE_MASK|PROTO_TRACE_PUBLISHING)) ||
+      !la_cas32(&pt->jit_control, &old, old | PROTO_TRACE_PUBLISHING,
+		LA_ACQ_REL, LA_ACQ))
+    lj_trace_err(J, LJ_TRERR_RETRY);
+  /* The token excludes retirement and the claim is visible until the anchor
+  ** is published. Everything up to that publication is nonthrowing. */
+  lj_mcode_commit_publish(J, &plan);
+}
+#endif
+
 /* Stop tracing. Return the GC pressure hint or TRACE_STOP_PARKED. */
 static int trace_stop(jit_State *J)
 {
@@ -15722,10 +15772,15 @@ static int trace_stop(jit_State *J)
   if (!(jit_flags_acq(J) & JIT_F_ON) ||
       lj_trace_state_aborted(lj_trace_state_load(J)))
     lj_trace_err(J, LJ_TRERR_RETRY);
+  if (addroot && J->cur.nextroot == 0)
+    trace_commit_first_root(J, pt);
+  else
 #endif
   /* Commit and publish the final trace before enabling bytecode/exits. */
-  lj_mcode_commit(J, J->cur.mcode);
-  lj_mcode_sync_core(J);
+  {
+    lj_mcode_commit(J, J->cur.mcode);
+    lj_mcode_sync_core(J);
+  }
   J->postproc = LJ_POST_NONE;
   trace_save(J, T);
   trace_test_stop_checkpoint(J, 3);  /* Before the runnable parent link. */
@@ -16573,7 +16628,8 @@ static int trace_arm64_lua_leaf_forward_source(const GCfunc *fn,
 	pt = funcproto(fn);
 	if (!(la_load8_acq(&pt->flags) & PROTO_VARARG) || pt->numparams != 0 ||
 	    pt->sizeuv != 1u || pt->sizebc != 4u ||
-	    (la_load8_acq(&pt->flags) & (PROTO_FFI|PROTO_NOJIT))) return 0;
+	    (proto_flags_acq(pt) & PROTO_FFI) || proto_jit_disabled_acq(pt))
+	  return 0;
 	bc = proto_bc(pt);
 	uget = (BCIns)la_load32_acq((const uint32_t *)&bc[1]);
 	varg = (BCIns)la_load32_acq((const uint32_t *)&bc[2]);
@@ -16628,7 +16684,8 @@ int lj_trace_arm64_lua_leaf(const GCfunc *fn)
   pt = funcproto(fn);
   if (!checkptrGC(obj2gco((GCproto *)pt)) ||
       pt->gct != (uint32_t)~LJ_TPROTO || proto_sizekgc_acq(pt) ||
-      (proto_flags_acq(pt) & (PROTO_CHILD|PROTO_FFI|PROTO_NOJIT)))
+      (proto_flags_acq(pt) & (PROTO_CHILD|PROTO_FFI)) ||
+      proto_jit_disabled_acq(pt))
     return 0;
   isvararg = (proto_flags_acq(pt) & PROTO_VARARG) != 0;
   if (isvararg && pt->numparams != 0) return 0;
@@ -17561,7 +17618,7 @@ static int trace_arm64_root_recorder_preflight(jit_State *J,
     ** dispatcher before trace_start() can lazily patch it to IFUNCF. Let
     ** only the exact function-entry generation reach that existing patch
     ** path; JIT-enabled functions still need the full source proof here. */
-    if ((pt->flags & PROTO_NOJIT) != 0 && bc_op(ins) == BC_FUNCF) {
+    if (proto_jit_disabled_acq(pt) && bc_op(ins) == BC_FUNCF) {
       if (pc != proto_bc(pt))
 	return 0;
     } else if (!trace_root_arm64_generation_valid(pt, pc, ins)) {
