@@ -25,9 +25,6 @@
 #include "lj_tg.h"
 #include "lj_thr.h"
 #include "lj_trace.h"
-#if LJ_HASFFI
-#include "lj_cdata.h"
-#endif
 
 #define LJ_TAB_MAXCHAIN		8u
 
@@ -208,11 +205,6 @@ static LJ_AINLINE int tab_nextnode_cas(Node *n, Node **expect, Node *want)
   if (!ok)
     *expect = (Node *)(void *)(uintptr_t)old;
   return ok;
-}
-
-static LJ_AINLINE int tab_val_isclaim(cTValue *tv, cTValue *claim)
-{
-  return tv_rawload(tv) == tv_rawload(claim);
 }
 
 static LJ_AINLINE int tab_key_islocked(cTValue *key)
@@ -450,7 +442,7 @@ static LJ_AINLINE int tab_private_mutation_allowed(lua_State *L)
   global_State *g = G(L);
   TGState *tg = L2TG(L);
   /*
-  ** KEYLOCK/CAS publication and structural ownership are needed once another
+  ** Key CAS publication and structural ownership are needed once another
   ** Lua thread, an attaching thread, or GC2 workers can observe table vectors.
   ** Active marking also keeps the shared path responsible for publication
   ** barriers. Outside those windows the mutator is the only table observer.
@@ -629,16 +621,6 @@ static LJ_AINLINE int tab_tv_forjit_loadable(cTValue *tv)
   ** table-internal sentinels or stale GC snapshots as ordinary Lua values.
   */
   return !tvistabinternal(tv) && tab_tv_snapshot_valid(tv);
-}
-
-static LJ_AINLINE int tab_val_is_publish_claim(cTValue *val)
-{
-#if LJ_HASFFI
-  return lj_cdata_fin_isclaim_inline(val);
-#else
-  UNUSED(val);
-  return 0;
-#endif
 }
 
 static LJ_AINLINE int tab_slot_absent_acq(const TValue *slot)
@@ -1258,16 +1240,6 @@ static int tab_freeze_forward(lua_State *L, GCtab *t, int weak,
     lj_tv_load_acq(oldp, slot);
     if (tvisforward(oldp))
       return 0;
-    /* A FINREG claim is the keyed writer's logical slot pin. Moving it would
-    ** strand an indistinguishable claim in the retired generation and let the
-    ** claimant publish its result outside the table. The claim owner performs
-    ** no resize-dependent work, so leave the slot and retry only after it has
-    ** resolved. A later tranche replaces this cooperative retry with the
-    ** table-wide nonblocking claim descriptor. */
-    if (tab_val_is_publish_claim(oldp)) {
-      lj_tab_wait_no_l();
-      continue;
-    }
     if (tvisnil(oldp))
       return 0;
     /*
@@ -1625,13 +1597,6 @@ static uint32_t tab_rehash_hashcount(Node *oldnode, MSize oldhmask,
 	return 0;
       }
       lj_tv_load_acq(&val, &n->val);
-      /* Claims pin both nil-key construction slots and established FINREG
-      ** entries. Detect either before the resize publishes RETIRING; a claim
-      ** racing after this scan is caught again by tab_freeze_forward(). */
-      if (tab_val_is_publish_claim(&val)) {
-	*retryp = 1;
-	return 0;
-      }
       if (tvisnil(&key)) {
 	continue;
       }
@@ -2667,7 +2632,7 @@ static int tab_hash_move_source(TabResizeDesc *desc, MSize idx,
     setnumV(key, (lua_Number)source);
     lj_tv_load_acq(val, &desc->oldarray[source]);
   }
-  if (tab_key_islocked(key) || tab_val_is_publish_claim(val))
+  if (tab_key_islocked(key))
     return 0;
   if (tvisnil(key) || tvistabinternal(key) ||
       tvisnil(val) || tvistabinternal(val))
@@ -2833,8 +2798,6 @@ static int tab_hash_move_forward(Node *source)
     lj_tv_load_acq(&old, &source->val);
     if (tvisnil(&old) || tvisforward(&old))
       return 1;
-    if (tab_val_is_publish_claim(&old))
-      return 0;
     if (lj_tv_cas(&source->val, &old, &forward))
       return 1;
   }
@@ -5242,8 +5205,7 @@ static int tab_getstr_snapshot_try(GCtab *t, const GCstr *key, Node *node,
     if (tvisstr(&nk) && strV(&nk) == key) {
       TValue val;
       lj_tv_load_acq(&val, &n->val);
-      if (LJ_UNLIKELY(tvisforward(&val) ||
-		      tab_val_is_publish_claim(&val)))
+      if (LJ_UNLIKELY(tvistabinternal(&val)))
 	return LJ_TAB_GC_LOOKUP_RETRY;
       if (LJ_UNLIKELY(lj_tab_node_acq(t) != node ||
 		      lj_tab_node_is_retiring(node)))
@@ -5579,7 +5541,7 @@ static int tab_resolve_keyed_snapshot(GCtab *t, cTValue *key,
       result = TAB_RESOLVE_FORWARD_ARRAY;
       goto validate;
     }
-    if (tab_val_is_publish_claim(&val) ||
+    if (tvistabinternal(&val) ||
 	(!out && !tab_tv_snapshot_valid(&val)))
       return TAB_RESOLVE_RETRY;
     slot = candidate;
@@ -5602,8 +5564,7 @@ static int tab_resolve_keyed_snapshot(GCtab *t, cTValue *key,
 		    visited++ > snap->hmask))
       return TAB_RESOLVE_RETRY;
     lj_tv_load_acq(&nk, &n->key);
-    if (tab_key_islocked(&nk) || tvisforward(&nk) ||
-	tab_val_is_publish_claim(&nk))
+    if (tvistabinternal(&nk))
       return TAB_RESOLVE_RETRY;
     if (tab_hash_key_equal_held(&nk, hkeyp)) {
       TValue val;
@@ -5613,7 +5574,7 @@ static int tab_resolve_keyed_snapshot(GCtab *t, cTValue *key,
 	result = TAB_RESOLVE_FORWARD_HASH;
 	goto validate;
       }
-      if (tab_val_is_publish_claim(&val) ||
+      if (tvistabinternal(&val) ||
 	  (!out && !tab_tv_snapshot_valid(&val)))
 	return TAB_RESOLVE_RETRY;
       if (matchp) *matchp = n;
@@ -5665,8 +5626,7 @@ static int tab_resolve_current_keyed_held(GCtab *t, cTValue *key,
 
 static LJ_AINLINE int tab_keyed_slot_key_valid(cTValue *key)
 {
-  return key && !tab_hash_key_hidden(key) && !tvisforward(key) &&
-	 !tab_val_is_publish_claim(key) &&
+  return key && !tvisnil(key) && !tvistabinternal(key) &&
 	 key->u32.hi != LJ_KEYINDEX &&
 	 !(tvisnum(key) && tvisnan(key)) && tab_tv_snapshot_valid(key);
 }
@@ -5960,8 +5920,7 @@ static LJ_AINLINE int tab_rooted_get_key_valid(cTValue *key)
   ** encodings and malformed GC snapshots which must never reach hashing or
   ** become Lua-visible output. A collectable key must have an exact lease
   ** before its header can be inspected here. */
-  return key && !tvistabinternal(key) &&
-	 !tab_val_is_publish_claim(key) && key->u32.hi != LJ_KEYINDEX &&
+  return key && !tvistabinternal(key) && key->u32.hi != LJ_KEYINDEX &&
 	 tab_tv_snapshot_valid(key);
 }
 
@@ -6122,8 +6081,7 @@ int lj_tab_getscalar_rooted_try(lua_State *L, cTValue *tabroot,
 	  visited++ > snap.hmask)
 	goto leave;
       lj_tv_load_acq(&nk, &n->key);
-      if (tab_key_islocked(&nk) || tvistabinternal(&nk) ||
-	  tab_val_is_publish_claim(&nk) || nk.u32.hi == LJ_KEYINDEX)
+      if (tvistabinternal(&nk) || nk.u32.hi == LJ_KEYINDEX)
 	goto leave;
       /* Unrelated collision keys are opaque words. Only the requested string
       ** can match, and its exact body lease already authorizes its header.
@@ -6935,8 +6893,7 @@ static LJ_AINLINE int tab_gettv_jit_idle_hit(lua_State *L, cTValue *tabroot,
       if (LJ_UNLIKELY(!tab_node_in_snapshot(snap.node, snap.hmask, n)))
 	return 0;
       lj_tv_load_acq(&nk, &n->key);
-      if (tvistabinternal(&nk) || tab_val_is_publish_claim(&nk) ||
-	  nk.u32.hi == LJ_KEYINDEX)
+      if (tvistabinternal(&nk) || nk.u32.hi == LJ_KEYINDEX)
 	return 0;
       /* Shared deletion changes only the value. A published key stays
       ** bound to its slot until this node generation is retired. */
@@ -6992,16 +6949,6 @@ LJ_FUNCA TValue *lj_tab_gettv_forjit(lua_State *L, GCtab *t, cTValue *key,
 }
 
 /* -- Table setters ------------------------------------------------------- */
-
-static int tab_try_claim_nil_key(TValue *dst)
-{
-  TValue expect, keylock;
-  setnilV(&expect);
-  setkeylockV(&keylock);
-  if (lj_tv_cas(dst, &expect, &keylock))
-    return 1;
-  return tviskeylock(&expect) ? -1 : 0;
-}
 
 static LJ_AINLINE int tab_hash_generation_current(GCtab *t, const Node *nodebase)
 {
@@ -7079,7 +7026,7 @@ static TValue *tab_newkey_private_empty_anchor(lua_State *L, GCtab *t,
   ** A private empty anchor with no collision chain can be claimed before the
   ** generic duplicate scan: no chain means there is no duplicate key to skip.
   ** Reload everything after the private/current-generation predicate so active
-  ** MT, GC workers, active marking, KEYLOCK claims, resize, tombstones, and
+  ** MT, GC workers, active marking, internal sentinels, resize, tombstones, and
   ** collision chains still fall through to the normal protocol below.
   */
   if (!tab_private_table_mutation_allowed(L, t) ||
@@ -7113,7 +7060,7 @@ static TValue *tab_newkey_private(lua_State *L, GCtab *t, cTValue *key,
     return NULL;
   /*
   ** Private single-mutator insertion has no racing key publisher, so scan the
-  ** stable collision chain here instead of entering the shared KEYLOCK/CAS
+  ** stable collision chain here instead of entering the shared key CAS
   ** lookup first. Still reload after the private predicate and keep the normal
   ** chain limit, generation check, key canonicalization, and GC key barriers.
   */
@@ -7334,27 +7281,6 @@ static LJ_AINLINE void tab_test_store_post_cas(lua_State *L, GCtab *t,
   ((void)(enabled), (void)(t))
 #endif
 
-static void tab_release_claimed_anchor(Node *nodebase, Node *n)
-{
-  lj_tab_storenilraw(&n->key);
-  lj_tab_node_free_release(nodebase);
-}
-
-static void tab_release_claimed_anchor_value(Node *nodebase, Node *n)
-{
-  lj_tab_storenilraw(&n->val);
-  lj_tab_storenilraw(&n->key);
-  lj_tab_node_free_release(nodebase);
-}
-
-static void tab_release_claimed_free(Node *nodebase, Node *n)
-{
-  lj_tab_nextnode_set(n, NULL);
-  lj_tab_storenilraw(&n->val);
-  lj_tab_storenilraw(&n->key);
-  lj_tab_node_free_release(nodebase);
-}
-
 /*
 ** Publish a canonical ordinary key directly into a nil node.  A successful
 ** CAS is deliberately irreversible: the key and its freecount debit remain
@@ -7477,7 +7403,7 @@ static LJ_AINLINE int tab_newkey_existing_status(GCtab *t, Node *nodebase,
     return TAB_NEWKEY_EXISTING_RETRY;
   if (tvisforward(&val))
     return TAB_NEWKEY_EXISTING_FORWARD;
-  if (tab_val_is_publish_claim(&val) || tvistabinternal(&val))
+  if (tvistabinternal(&val))
     return TAB_NEWKEY_EXISTING_RETRY;
   return TAB_NEWKEY_EXISTING_FOUND;
 }
@@ -7753,7 +7679,7 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   TabRootAnchor anchor;
   TValue *slot;
   /*
-  ** Missing-key insertion can wait on a key lock, publish weak-key barriers, or
+  ** Missing-key insertion can race an append, publish weak-key barriers, or
   ** lose a generation race before the key reaches the table. Keep the key in
   ** TG-owned root storage for the whole slow path; L->top can lag the running
   ** interpreter frame and is not reliable scratch storage here. Keep the old
@@ -7764,237 +7690,6 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   slot = tab_newkey_impl(L, t, key, 0);
   tab_unanchor_rehash_key(&anchor);
   return slot;
-}
-
-int lj_tab_try_newkey_anchor(lua_State *L, GCtab *t, cTValue *key,
-			     cTValue *claim, TValue **slot)
-{
-  global_State *g = G(L);
-retry_attempt:
-  if (LJ_UNLIKELY(!lj_gc2_smr_read_try(g))) {
-    lj_tab_wait_l(L);
-    goto retry_attempt;
-  }
-  for (;;) {
-    MSize hmask;
-    Node *nodebase = lj_tab_node_snapshot_acq(t, &hmask);
-    Node *n;
-    TValue nk, nv, expect;
-    if (hmask == 0) {
-      lj_gc2_smr_read_leave(g);
-      return 0;
-    }
-    n = hashkey_node(nodebase, hmask, key);
-    lj_tv_load_acq(&nk, &n->key);
-    if (lj_obj_equal(&nk, key)) {
-      lj_gc2_smr_read_leave(g);
-      return -1;  /* A racing inserter published the key; retry lookup. */
-    }
-    if (tviskeylock(&nk)) {
-      lj_gc2_smr_read_leave(g);
-      lj_tab_wait_no_l();  /* Claimed anchor is publishing key. */
-      goto retry_attempt;
-    }
-    if (!tvisnil(&nk)) {
-      lj_gc2_smr_read_leave(g);
-      return 0;  /* Caller handles collision-chain or resize fallback. */
-    }
-    lj_tv_load_acq(&nv, &n->val);
-    if (!tvisnil(&nv)) {
-      lj_gc2_smr_read_leave(g);
-      lj_tab_wait_no_l();  /* Claimed anchor value is publishing. */
-      goto retry_attempt;
-    }
-    {
-      int reserved = lj_tab_node_free_reserve(nodebase);
-      if (reserved <= 0) {
-	lj_gc2_smr_read_leave(g);
-	return 0;
-      }
-    }
-    tab_test_newkey_anchor_after_reserve(L, t, nodebase);
-    if (!tab_hash_generation_current(t, nodebase)) {
-      lj_tab_node_free_release(nodebase);
-      lj_gc2_smr_read_leave(g);
-      return -1;
-    }
-    {
-      int claimed = tab_try_claim_nil_key(&n->key);
-      if (claimed < 0) {
-	lj_tab_node_free_release(nodebase);
-	lj_gc2_smr_read_leave(g);
-	lj_tab_wait_no_l();
-	goto retry_attempt;
-      }
-      if (claimed == 0) {
-	lj_tab_node_free_release(nodebase);
-	lj_gc2_smr_read_leave(g);
-	lj_tab_wait_no_l();
-	goto retry_attempt;
-      }
-    }
-    if (!tab_hash_generation_current(t, nodebase)) {
-      tab_release_claimed_anchor(nodebase, n);
-      lj_gc2_smr_read_leave(g);
-      return -1;
-    }
-    setnilV(&expect);
-    if (lj_tv_cas(&n->val, &expect, claim)) {
-      if (!tab_hash_generation_current(t, nodebase)) {
-	tab_release_claimed_anchor_value(nodebase, n);
-	lj_gc2_smr_read_leave(g);
-	return -1;
-      }
-      tab_storekeyrel(L, &n->key, key);
-      *slot = &n->val;
-      lj_gc2_smr_read_leave(g);
-      return 1;
-    }
-    tab_release_claimed_anchor(nodebase, n);
-    lj_gc2_smr_read_leave(g);
-    lj_tab_wait_no_l();
-    goto retry_attempt;
-  }
-}
-
-int lj_tab_try_newkey_chain(lua_State *L, GCtab *t, cTValue *key,
-			    cTValue *claim, TValue **slot)
-{
-  global_State *g = G(L);
-retry_attempt:
-  if (LJ_UNLIKELY(!lj_gc2_smr_read_try(g))) {
-    lj_tab_wait_l(L);
-    goto retry_attempt;
-  }
-  {
-    MSize hmask;
-    Node *nodebase = lj_tab_node_snapshot_acq(t, &hmask);
-    Node *anchor, *reserved = NULL;
-    if (hmask == 0) {
-      lj_gc2_smr_read_leave(g);
-      return 0;
-    }
-    anchor = hashkey_node(nodebase, hmask, key);
-  for (;;) {
-    Node *n, *tail = NULL;
-    MSize i;
-    for (n = anchor; n != NULL; ) {
-      TValue nk, nv;
-      Node *next;
-      lj_tv_load_acq(&nv, &n->val);
-      lj_tv_load_acq(&nk, &n->key);
-      if (lj_obj_equal(&nk, key)) {
-	if (reserved)
-	  tab_release_claimed_free(nodebase, reserved);
-	lj_gc2_smr_read_leave(g);
-	return -1;  /* Existing or racing insert for this key; retry lookup. */
-      }
-      if (tviskeylock(&nk) || (tvisnil(&nk) && tab_val_isclaim(&nv, claim))) {
-	if (reserved)
-	  tab_release_claimed_free(nodebase, reserved);
-	lj_gc2_smr_read_leave(g);
-	lj_tab_wait_no_l();  /* Linked insert is publishing key. */
-	goto retry_attempt;
-      }
-      next = lj_tab_nextnode_acq(n);
-      if (next == NULL)
-	tail = n;
-      n = next;
-    }
-    if (!reserved) {
-      int reserve = lj_tab_node_free_reserve(nodebase);
-      if (reserve <= 0) {
-	lj_gc2_smr_read_leave(g);
-	return 0;
-      }
-      tab_test_newkey_chain_after_reserve(L, t, nodebase);
-      if (!tab_hash_generation_current(t, nodebase)) {
-	lj_tab_node_free_release(nodebase);
-	lj_gc2_smr_read_leave(g);
-	return -1;
-      }
-      for (i = 0; i <= hmask; i++) {
-	TValue nk, nv, expect;
-	n = &nodebase[i];
-	if (n == anchor)
-	  continue;
-	lj_tv_load_acq(&nk, &n->key);
-	if (tviskeylock(&nk)) {
-	  lj_tab_node_free_release(nodebase);
-	  lj_gc2_smr_read_leave(g);
-	  lj_tab_wait_no_l();  /* Free-node key is publishing. */
-	  goto retry_attempt;
-	}
-	if (!tvisnil(&nk))
-	  continue;
-	lj_tv_load_acq(&nv, &n->val);
-	if (!tvisnil(&nv) || lj_tab_nextnode_acq(n) != NULL) {
-	  if (tab_val_isclaim(&nv, claim)) {
-	    lj_tab_node_free_release(nodebase);
-	    lj_gc2_smr_read_leave(g);
-	    lj_tab_wait_no_l();  /* Free-node value is publishing. */
-	    goto retry_attempt;
-	  }
-	  continue;
-	}
-	{
-	  int claimed = tab_try_claim_nil_key(&n->key);
-	  if (claimed < 0) {
-	    lj_tab_node_free_release(nodebase);
-	    lj_gc2_smr_read_leave(g);
-	    lj_tab_wait_no_l();  /* Free-node key is publishing. */
-	    goto retry_attempt;
-	  }
-	  if (claimed == 0)
-	    continue;
-	}
-	if (!tab_hash_generation_current(t, nodebase)) {
-	  tab_release_claimed_free(nodebase, n);
-	  lj_gc2_smr_read_leave(g);
-	  return -1;
-	}
-	setnilV(&expect);
-	if (lj_tv_cas(&n->val, &expect, claim)) {
-	  if (!tab_hash_generation_current(t, nodebase)) {
-	    tab_release_claimed_free(nodebase, n);
-	    lj_gc2_smr_read_leave(g);
-	    return -1;
-	  }
-	  reserved = n;  /* Claimed free node; not visible until CAS-append. */
-	  break;
-	}
-	lj_tab_storenilraw(&n->key);
-      }
-      if (!reserved) {
-	lj_tab_node_free_release(nodebase);
-	lj_gc2_smr_read_leave(g);
-	return 0;  /* No free node in this hash generation: resize fallback. */
-      }
-      continue;  /* Re-scan chain before publishing the claimed node. */
-    }
-    if (LJ_UNLIKELY(anchor == NULL)) {
-      tab_release_claimed_free(nodebase, reserved);
-      lj_gc2_smr_read_leave(g);
-      return 0;
-    }
-    if (!tab_hash_generation_current(t, nodebase)) {
-      tab_release_claimed_free(nodebase, reserved);
-      lj_gc2_smr_read_leave(g);
-      return -1;
-    }
-    lj_assertL(tail != NULL, "missing FINREG collision-chain tail");
-    n = NULL;
-    if (tab_nextnode_cas(tail, &n, reserved)) {
-      tab_storekeyrel(L, &reserved->key, key);
-      *slot = &reserved->val;
-      lj_gc2_smr_read_leave(g);
-      return 1;  /* 11.4 FINREG collision insert exact-tail CAS. */
-    }
-    /* All shared chain publishers append.  Keep the exact claim across a
-    ** successful rival append and let the next scan arbitrate duplicates. */
-    continue;
-  }
-  }
 }
 
 static LJ_NOINLINE TValue *tab_repair_current_forward(lua_State *L, GCtab *t,
@@ -8244,7 +7939,7 @@ static LJ_AINLINE int tab_trystoretv_cas_expected(lua_State *L, TValue *dst,
 {
   if (tvisforward(expected))
     return LJ_TAB_STORE_CAS_FORWARD;
-  if (tab_val_is_publish_claim(expected))
+  if (tvistabinternal(expected))
     return LJ_TAB_STORE_CAS_CHANGED;
   if (mode == TAB_STORE_MODE_NIL) {
     if (!tab_store_observed(L, observed, dst, expected, observed_rooted))
@@ -8259,7 +7954,7 @@ static LJ_AINLINE int tab_trystoretv_cas_expected(lua_State *L, TValue *dst,
     return LJ_TAB_STORE_CAS_OK;  /* 06 section 6.3.2: semantic store LP. */
   if (tvisforward(expected))
     return LJ_TAB_STORE_CAS_FORWARD;
-  if (tab_val_is_publish_claim(expected))
+  if (tvistabinternal(expected))
     return LJ_TAB_STORE_CAS_CHANGED;
   if (mode == TAB_STORE_MODE_NIL) {
     if (!tab_store_observed(L, observed, dst, expected, observed_rooted))
@@ -8687,14 +8382,12 @@ static int tab_keyed_store_txn_lease_expected(lua_State *L,
 
 static LJ_AINLINE int tab_keyed_store_value_valid(cTValue *value)
 {
-  return !tvistabinternal(value) && !tab_val_is_publish_claim(value) &&
-	 tab_tv_snapshot_valid(value);
+  return !tvistabinternal(value) && tab_tv_snapshot_valid(value);
 }
 
 static LJ_AINLINE int tab_keyed_store_key_valid(cTValue *key)
 {
-  return !tab_hash_key_hidden(key) && !tvisforward(key) &&
-	 !tab_val_is_publish_claim(key) &&
+  return !tvisnil(key) && !tvistabinternal(key) &&
 	 key->u32.hi != LJ_KEYINDEX &&
 	 !(tvisnum(key) && tvisnan(key)) && tab_tv_snapshot_valid(key);
 }
@@ -8715,12 +8408,10 @@ static int tab_keyed_store_prepare(lua_State *L, LJTabKeyedStoreTxn *txn,
   txn->dst_addr = dst_addr;
   lj_tv_load_acq(&txn->key, key);
   lj_tv_load_acq(&txn->desired, desired);
-  if (tab_hash_key_hidden(&txn->key) || tvisforward(&txn->key) ||
-      tab_val_is_publish_claim(&txn->key) ||
+  if (tvisnil(&txn->key) || tvistabinternal(&txn->key) ||
       txn->key.u32.hi == LJ_KEYINDEX ||
       (tvisnum(&txn->key) && tvisnan(&txn->key)) ||
-      tvistabinternal(&txn->desired) ||
-      tab_val_is_publish_claim(&txn->desired))
+      tvistabinternal(&txn->desired))
     return tab_keyed_store_txn_fail(L, txn,
 	 tvisforward(&txn->desired) ? LJ_TAB_STORE_CAS_FORWARD :
 	 LJ_TAB_STORE_CAS_STALE);
@@ -8728,8 +8419,7 @@ static int tab_keyed_store_prepare(lua_State *L, LJTabKeyedStoreTxn *txn,
     if (!expected)
       return tab_keyed_store_txn_fail(L, txn, LJ_TAB_STORE_CAS_STALE);
     lj_tv_load_acq(&txn->expected, expected);
-    if (tvistabinternal(&txn->expected) ||
-	tab_val_is_publish_claim(&txn->expected))
+    if (tvistabinternal(&txn->expected))
       return tab_keyed_store_txn_fail(L, txn,
 	 tvisforward(&txn->expected) ? LJ_TAB_STORE_CAS_FORWARD :
 	 LJ_TAB_STORE_CAS_STALE);
@@ -8978,7 +8668,7 @@ static int tab_trystoretv_cas_keyed_once_mode(lua_State *L,
     rc = LJ_TAB_STORE_CAS_FORWARD;
     goto leave;
   }
-  if (tab_val_is_publish_claim(&expected)) {
+  if (tvistabinternal(&expected)) {
     rc = LJ_TAB_STORE_CAS_CHANGED;
     goto leave;
   } else if (mode == TAB_STORE_MODE_NIL) {
@@ -9265,7 +8955,7 @@ static int tab_clear_slot_shared(TValue *slot, cTValue *nilv)
   lj_tv_load_acq(&old, slot);
   if (tvisnil(&old))
     return 1;
-  if (tvisforward(&old) || tab_val_is_publish_claim(&old))
+  if (tvistabinternal(&old))
     return 0;
   return lj_tv_cas(slot, &old, nilv);
 }
@@ -10993,9 +10683,7 @@ static int tab_next_snapshot(global_State *g, const TabForjitSnapshot *snap,
     TValue *slot = node ? &node->val : &snap->array[i];
     int keystatus, valstatus;
     lj_tv_load_acq(nextval, slot);
-    if (tvisforward(nextval))
-      return TAB_ROOTED_NEXT_RETRY;
-    if (tvisnil(nextval) || tab_val_is_publish_claim(nextval))
+    if (tvisnil(nextval))
       continue;
     if (tvistabinternal(nextval))
       return TAB_ROOTED_NEXT_RETRY;
@@ -11003,7 +10691,7 @@ static int tab_next_snapshot(global_State *g, const TabForjitSnapshot *snap,
       lj_tv_load_acq(nextkey, &node->key);
       if (tab_hash_key_hidden(nextkey))
         continue;
-      if (tvistabinternal(nextkey) || tab_val_is_publish_claim(nextkey))
+      if (tvistabinternal(nextkey))
         return TAB_ROOTED_NEXT_RETRY;
     } else {
       setintV(nextkey, (int32_t)i);
@@ -11207,7 +10895,7 @@ static int tab_len_slot_present(global_State *g, const TValue *slot, int *presen
 {
   TValue val;
   lj_tv_load_acq(&val, slot);
-  if (tvistabinternal(&val) || tab_val_is_publish_claim(&val))
+  if (tvistabinternal(&val))
     return 0;
   if (g && tvisgcv(&val)) {
     LJGC2Lease lease;
@@ -11249,8 +10937,7 @@ static int tab_len_snapshot_present(global_State *g,
 		      visited++ > snap->hmask))
 	return 0;
       lj_tv_load_acq(&nodekey, &n->key);
-      if (LJ_UNLIKELY(tvistabinternal(&nodekey) ||
-                      tab_val_is_publish_claim(&nodekey)))
+      if (LJ_UNLIKELY(tvistabinternal(&nodekey)))
 	return 0;
       if ((tvisint(&nodekey) && intV(&nodekey) == (int32_t)key) ||
 	  (tvisnum(&nodekey) && numV(&nodekey) == numV(&numkey))) {
@@ -11389,9 +11076,7 @@ static LJ_AINLINE int tab_len_dense_current_held(GCtab *t, MSize *lenp,
     if (!snap.array)
       return TAB_LEN_DENSE_RETRY;
     lj_tv_load_acq(&val, &snap.array[hi]);
-    if (LJ_UNLIKELY(tvisforward(&val) ||
-		    tab_val_is_publish_claim(&val) ||
-		    !tab_tv_forjit_loadable(&val)))
+    if (LJ_UNLIKELY(!tab_tv_forjit_loadable(&val)))
       return TAB_LEN_DENSE_RETRY;
     if (tvisnil(&val))
       return TAB_LEN_DENSE_FALLBACK;

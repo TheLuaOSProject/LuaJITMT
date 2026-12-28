@@ -119,34 +119,6 @@ LJ_FUNC void LJ_FASTCALL lj_cdata_free(global_State *g, GCcdata *cd);
 LJ_FUNC int lj_cdata_fin_native_pending(global_State *g, GCobj *o);
 LJ_FUNC void lj_cdata_setfin(lua_State *L, GCcdata *cd, GCobj *obj,
 			     uint32_t it);
-LJ_FUNC int lj_cdata_fin_isclaim(cTValue *tv);
-/* FINCLAIM is checked by every shared table snapshot, including generated
-** numeric reads. Keep the raw-tag test inline for those hot readers while the
-** external helper remains available to cold translation units. */
-#define LJ_CDATA_FINCLAIM_U64 \
-  ((((uint64_t)LJ_TLIGHTUD) << 47) | (((uint64_t)1 << 47) - 1u))
-/* Kind 7 shares the reserved internal segment with resize markers. The
-** all-ones ID remains the opaque FINCLAIM used before publication is ready. */
-#define LJ_CDATA_FIN_READY_KIND 7u
-static LJ_AINLINE int lj_cdata_fin_isready(cTValue *tv)
-{
-#if LJ_64
-  uint64_t bits = tv_rawload(tv);
-  return (bits & ~LJ_LIGHTUD_INTERNAL_LO_MASK) == LJ_LIGHTUD_INTERNAL_BASE &&
-         (bits & LJ_TAB_RESIZE_MARK_KIND_MASK) == LJ_CDATA_FIN_READY_KIND &&
-         bits != LJ_CDATA_FINCLAIM_U64;
-#else
-  UNUSED(tv);
-  return 0;
-#endif
-}
-
-static LJ_AINLINE int lj_cdata_fin_isclaim_inline(cTValue *tv)
-{
-  return tv_rawload(tv) == LJ_CDATA_FINCLAIM_U64 ||
-         lj_cdata_fin_isready(tv);
-}
-
 #if defined(LJ_CDATA_TEST_HELPERS)
 enum {
   LJ_CDATA_FIN_PAUSE_ENABLE_ORDER = 1,

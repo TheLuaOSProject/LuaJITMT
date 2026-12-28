@@ -209,11 +209,6 @@ void LJ_FASTCALL lj_cdata_free(global_State *g, GCcdata *cd)
   }
 }
 
-int lj_cdata_fin_isclaim(cTValue *tv)
-{
-  return lj_cdata_fin_isclaim_inline(tv);
-}
-
 #if defined(LJ_CDATA_TEST_HELPERS)
 static uint32_t cdata_fin_test_fail_order;
 static uint32_t cdata_fin_test_pause_armed[LJ_CDATA_FIN_PAUSE__MAX];

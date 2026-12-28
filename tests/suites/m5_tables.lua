@@ -299,18 +299,6 @@ return function(add)
   })
 
   add({
-    name = "m5_tab_finreg_newkey_stale",
-    description = "FINREG new-key helpers abandon stale table generations",
-    run = function(t)
-      t:build(build.tab_helper_build_opts({ jobs = false, quiet = true }))
-      build.compile_and_run_c(t, t:tmp("lj_t-tab-finreg-newkey-stale"),
-                              "table/t-tab-finreg-newkey-stale.c",
-                              build.tab_helper_c_opts({ timeout = "20s" }))
-      print("M5 FINREG new-key stale-generation behavior passed")
-    end
-  })
-
-  add({
     name = "m5_tab_next_snapshot",
     description = "table next cursor scans stay generation-bound across resize",
     run = function(t)

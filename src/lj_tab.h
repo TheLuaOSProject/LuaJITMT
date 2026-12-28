@@ -576,10 +576,6 @@ LJ_FUNCA int32_t LJ_FASTCALL lj_tab_vmnext_forward(GCtab *t, uint32_t idx,
 /* Caveat: all setters require a write barrier for the stored value. */
 
 LJ_FUNCA TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key);
-LJ_FUNC int lj_tab_try_newkey_anchor(lua_State *L, GCtab *t, cTValue *key,
-				     cTValue *claim, TValue **slot);
-LJ_FUNC int lj_tab_try_newkey_chain(lua_State *L, GCtab *t, cTValue *key,
-				    cTValue *claim, TValue **slot);
 #ifdef LJ_TAB_TEST_HELPERS
 typedef void (*LJTabNewkeyReserveHook)(lua_State *L, GCtab *t,
 				       Node *nodebase);

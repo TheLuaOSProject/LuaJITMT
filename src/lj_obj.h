@@ -6514,8 +6514,14 @@ static LJ_AINLINE uint64_t lj_tab_resize_marker_id(cTValue *o)
 #define lj_tab_resize_marker_kind(o)	0
 #define lj_tab_resize_marker_id(o)	0
 #endif
+/* No public lightuserdata, including NULL, uses this segment. Filter its
+** entire range at Lua boundaries, including retired and unassigned tags. */
+#if LJ_64
 #define tvistabinternal(o) \
-  (tvisforward(o) || tviskeylock(o) || tvisresizemarker(o))
+  (((o)->u64 & ~LJ_LIGHTUD_INTERNAL_LO_MASK) == LJ_LIGHTUD_INTERNAL_BASE)
+#else
+#define tvistabinternal(o)	0
+#endif
 #define tvisstr(o)	(itype(o) == LJ_TSTR)
 #define tvisfunc(o)	(itype(o) == LJ_TFUNC)
 #define tvisthread(o)	(itype(o) == LJ_TTHREAD)

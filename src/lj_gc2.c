@@ -19873,8 +19873,7 @@ static GC2TabProofResult gc2_traverse_tab_rec(
 	if (ffi_fin) {
 	  lj_tv_load_acq(&key, &n->key);
 	  key_loaded = 1;
-	  if (LJ_UNLIKELY(lj_cdata_fin_isclaim(&val) ||
-			  tviskeylock(&key)))
+	  if (LJ_UNLIKELY(tviskeylock(&key)))
 	    goto retry_scan;
 	}
 #endif

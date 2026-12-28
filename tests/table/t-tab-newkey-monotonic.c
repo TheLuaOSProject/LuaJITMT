@@ -9,11 +9,6 @@
 **    then make the claimant converge on that inserter's live slot; and
 **  * preserve a collision chain concurrently appended through the claimed
 **    node while the claimant publishes into its own target chain.
-**
-** The FINREG collision helper uses the same exact-tail CAS. A third schedule
-** pauses an ordinary publisher after its tail snapshot, lets FINREG win that
-** tail, and proves the ordinary publisher converges instead of linking a
-** duplicate live slot.
 */
 
 #include <assert.h>
@@ -552,7 +547,7 @@ static void exercise_anchor_same_key_resize(lua_State *L)
   assert_quiescent_string_graph(t);
 }
 
-static void exercise_same_key_convergence(lua_State *L)
+static void exercise_same_key_convergence(lua_State *L, uint32_t pause)
 {
   const MSize target_bucket = 7u;
   GCtab *t;
@@ -585,8 +580,7 @@ static void exercise_same_key_convergence(lua_State *L)
 
   init_worker(&a, new_child_with_table(L), t, shared_key, 101);
   init_worker(&b, new_child_with_table(L), t, shared_key, 202);
-  init_race(&race, t, nodebase, hmask, &a, &b,
-	    LJ_TAB_NEWKEY_HOOK_COLLISION_KEY);
+  init_race(&race, t, nodebase, hmask, &a, &b, pause);
   assert(pthread_create(&a_thread, NULL, insert_worker, &a) == 0);
   assert(pthread_create(&b_thread, NULL, insert_worker, &b) == 0);
   assert(wait_for_flag(&a.ready, 1));
@@ -595,7 +589,7 @@ static void exercise_same_key_convergence(lua_State *L)
   store_flag(&a.start, 1);
   assert(wait_for_flag(&race.pause_reached, 1));
   assert(load_flag(&race.stage_mask[0]) ==
-	 STAGE_BIT(LJ_TAB_NEWKEY_HOOK_COLLISION_KEY));
+	 (STAGE_BIT(LJ_TAB_NEWKEY_HOOK_COLLISION_KEY) | STAGE_BIT(pause)));
   assert(race.anchor[0] == hashstr_node(nodebase, hmask, shared_key));
   assert(lj_tab_nextnode_acq(race.claimed[0]) == NULL);
 
@@ -723,80 +717,6 @@ static void exercise_tail_cas_loss_reuses_claim(lua_State *L)
   tabfwd_assert_str_i32(t, a_key, 303);
   tabfwd_assert_str_i32(t, b_key, 404);
   assert(tabfwd_count_next_visible(t) == 3);
-  assert_quiescent_string_graph(t);
-}
-
-static void exercise_finreg_tail_arbitration(lua_State *L)
-{
-  const MSize target_bucket = 19u;
-  GCtab *t;
-  Node *nodebase;
-  MSize hmask, freecount0, freecount1;
-  GCstr *anchor_key, *shared_key;
-  TValue key, claim, *fin_slot = NULL;
-  KeyStats stats;
-  InsertCtx ordinary, unused;
-  PublishRace race;
-  pthread_t ordinary_thread;
-  uint32_t seq = 0;
-  int rc;
-
-  lua_settop(L, 0);
-  assert(lua_checkstack(L, 32));
-  lua_createtable(L, 0, HASH_SLOTS);
-  t = tabV(L->top-1);
-  nodebase = lj_tab_node_snapshot_acq(t, &hmask);
-  assert(hmask == HASH_SLOTS-1u);
-
-  anchor_key = new_bucket_key(L, "newkey-monotonic-finreg-anchor", hmask,
-			      target_bucket, &seq);
-  shared_key = new_bucket_key(L, "newkey-monotonic-finreg-key", hmask,
-			      target_bucket, &seq);
-  assert(anchor_key != shared_key);
-  tabfwd_set_str_i32(L, t, anchor_key, 43);
-  freecount0 = lj_tab_node_freecount_acq(nodebase);
-  assert(freecount0 > 2u);
-
-  init_worker(&ordinary, new_child_with_table(L), t, shared_key, 505);
-  init_worker(&unused, L, t, shared_key, 0);
-  init_race(&race, t, nodebase, hmask, &ordinary, &unused,
-	    LJ_TAB_NEWKEY_HOOK_COLLISION_NEXT);
-  assert(pthread_create(&ordinary_thread, NULL, insert_worker, &ordinary) == 0);
-  assert(wait_for_flag(&ordinary.ready, 1));
-
-  store_flag(&ordinary.start, 1);
-  assert(wait_for_flag(&race.pause_reached, 1));
-  assert(load_flag(&race.stage_mask[0]) ==
-	 (STAGE_BIT(LJ_TAB_NEWKEY_HOOK_COLLISION_KEY) |
-	  STAGE_BIT(LJ_TAB_NEWKEY_HOOK_COLLISION_NEXT)));
-  assert(!node_in_chain(race.anchor[0], race.claimed[0], hmask));
-
-  setstrV(L, &key, shared_key);
-  setintV(&claim, 0x533);
-  rc = lj_tab_try_newkey_chain(L, t, &key, &claim, &fin_slot);
-  assert(rc == 1);
-  assert(fin_slot != NULL && tabfwd_tv_i32(fin_slot) == 0x533);
-  assert((TValue *)lj_tab_getstr(t, shared_key) == fin_slot);
-  assert(!node_in_chain(race.anchor[0], race.claimed[0], hmask));
-
-  store_flag(&race.pause_release, 1);
-  assert(pthread_join(ordinary_thread, NULL) == 0);
-  finish_race(&race);
-  assert(ordinary.status == 0);
-  assert_unlinked_duplicate_stages(&race, 0);
-  assert(ordinary.slot == fin_slot);
-
-  assert_generation_unchanged(t, nodebase, hmask);
-  assert(lj_tv_isnil_acq(&race.claimed[0]->val));
-  stats = scan_string_key(nodebase, hmask, shared_key);
-  assert(stats.physical == 2u);
-  assert(stats.live == 1u && stats.nil == 1u);
-  assert(&stats.live_node->val == fin_slot);
-  freecount1 = lj_tab_node_freecount_acq(nodebase);
-  assert(freecount0 - freecount1 == stats.physical);
-  tabfwd_assert_str_i32(t, anchor_key, 43);
-  tabfwd_assert_str_i32(t, shared_key, 505);
-  assert(tabfwd_count_next_visible(t) == 2);
   assert_quiescent_string_graph(t);
 }
 
@@ -1004,9 +924,9 @@ int main(void)
   assert(L != NULL);
   exercise_private_to_shared_tail(L);
   exercise_anchor_same_key_resize(L);
-  exercise_same_key_convergence(L);
+  exercise_same_key_convergence(L, LJ_TAB_NEWKEY_HOOK_COLLISION_KEY);
+  exercise_same_key_convergence(L, LJ_TAB_NEWKEY_HOOK_COLLISION_NEXT);
   exercise_tail_cas_loss_reuses_claim(L);
-  exercise_finreg_tail_arbitration(L);
   exercise_claimed_node_anchor(L);
   exercise_claimed_node_resize(L);
   lua_close(L);

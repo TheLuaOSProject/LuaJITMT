@@ -44,6 +44,22 @@ int main(void)
   assert(!tvisforward(&keylock));
   assert(forward.u64 != keylock.u64);
 
+#if LJ_64
+  {
+    TValue reserved;
+    unsigned kind;
+    for (kind = 0; kind < 8; kind++) {
+      reserved.u64 = LJ_TAB_RESIZE_MARK_BITS(45u, kind);
+      assert_common_sentinel(&reserved);
+      assert(tvisresizemarker(&reserved) ==
+	     (kind >= LJ_TAB_RESIZE_MARK_SRC &&
+	      kind <= LJ_TAB_RESIZE_MARK_NIL_DONE));
+    }
+    reserved.u64 = LJ_LIGHTUD_INTERNAL_BASE | LJ_LIGHTUD_INTERNAL_LO_MASK;
+    assert_common_sentinel(&reserved);
+  }
+#endif
+
   L = luaL_newstate();
   assert(L != NULL);
   lua_pushlightuserdata(L, NULL);
