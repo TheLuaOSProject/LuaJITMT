@@ -330,6 +330,7 @@ static void test_spawn_preserves_active_gc_cycle(void)
   lua_State *L = ljt_lua_newstate_openlibs();
   global_State *g = G(L);
   uint32_t cycle;
+  uint64_t aborts;
   static const char script[] =
     "local threading = require('threading')\n"
     "local th = threading.spawn(function() return true end)\n"
@@ -339,12 +340,14 @@ static void test_spawn_preserves_active_gc_cycle(void)
   require_threading(L);
   lua_pop(L, 1);
   cycle = start_active_gc_cycle(L);
+  aborts = gc2_preserve_abort_to_idle_acq(g);
   assert(luaL_loadbuffer(L, script, sizeof(script) - 1, "spawn-active-gc") ==
 	 LUA_OK);
   assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
   /* Background GC2 may advance or complete this cycle while the child runs,
   ** but spawn must not replace it with a new collection cycle. */
   assert(gc2_cycle_acq(g) == cycle);
+  assert(gc2_preserve_abort_to_idle_acq(g) == aborts);
 
   g->gc.stepmul = 200;
   g->gc.threshold = 0;
@@ -352,6 +355,38 @@ static void test_spawn_preserves_active_gc_cycle(void)
   assert(g->gc.state == GCSpause);
   assert(gc2_phase_acq(g) == LJ_GC2_IDLE);
   lua_gc(L, LUA_GCCOLLECT, 0);
+  lua_close(L);
+}
+
+static void test_spawn_allocation_progress(int generational)
+{
+  lua_State *L = ljt_lua_newstate_openlibs();
+  global_State *g = G(L);
+  uint64_t completed, aborts;
+  assert(lj_gc2_workers_count(g) == 0);
+  lj_gc2_set_generational(g, generational);
+  ljt_lua_dostring(L,
+    "local th = require('threading')\n"
+    "local function worker(value) return value, nil, value end\n"
+    "local payload = {42}\n"
+    "function churn()\n"
+    "  for i=1,128 do\n"
+    "    local job = th.spawn(worker, payload)\n"
+    "    local ok, a, hole, b = job:join()\n"
+    "    assert(ok and a == payload and b == a and hole == nil)\n"
+    "    if i == 1 then retained = job end\n"
+    "  end\n"
+    "  local ok, a, hole, b = retained:join(0)\n"
+    "  assert(ok and a == payload and b[1] == 42 and hole == nil)\n"
+    "end");
+  lua_gc(L, LUA_GCCOLLECT, 0);
+  completed = gc2_sweep_to_idle_acq(g);
+  aborts = gc2_preserve_abort_to_idle_acq(g);
+  /* With no other allocation loop, starting each child used to abandon
+  ** the preceding MARK before it could ever reach physical collection. */
+  ljt_lua_dostring(L, "churn()");
+  assert(gc2_sweep_to_idle_acq(g) > completed);
+  assert(gc2_preserve_abort_to_idle_acq(g) == aborts);
   lua_close(L);
 }
 
@@ -464,6 +499,8 @@ int main(void)
   test_fresh_stopreq_aborts_before_child_runs(0);
   test_fresh_stopreq_aborts_before_child_runs(1);
   test_spawn_preserves_active_gc_cycle();
+  test_spawn_allocation_progress(0);
+  test_spawn_allocation_progress(1);
   test_create_failure_retains_retry_tg_until_joined_close();
   printf("t-threading-spawn-native OK: STOPREQ and retry teardown verified\n");
   return 0;

@@ -7106,6 +7106,8 @@ void lj_gc2_sweep_bridge_boundary_reached(global_State *g)
   lj_gc2_sweep_bridge_ready(g);
 }
 
+/* Explicit cancellation for phase-transition and recovery fixtures. No
+** production root publisher cancels another owner's collection. */
 void lj_gc2_preserve_abort_to_idle(global_State *g)
 {
   uint32_t phase;
@@ -7222,35 +7224,22 @@ void lj_gc2_preserve_abort_to_idle(global_State *g)
   gc2_phase_gate_release(g);
 }
 
-void lj_gc2_preserve_root(global_State *g, GCobj *o)
+/* A native root is already linked and its publisher still retains the
+** source. IDLE activation will scan that link. During MARK and WEAK the
+** ordinary typed barrier marks or reschedules the container, including a
+** SWEEP rescue if the phase changes during admission. Aborting the cycle
+** here can starve collection under repeated spawn or handle publication
+** and forces the publisher through an unrelated IDLE handshake. */
+void lj_gc2_preserve_root(global_State *g, GCobj *o, uint32_t tag)
 {
-  uint32_t phase;
-  if (!g || !o)
-    return;
-  phase = gc2_phase_acq(g);
-  if (phase == LJ_GC2_SWEEP) {
-    /* Quarantine makes SWEEP resurrection a normal state transition. Aborting
-    ** to IDLE here would strand detached gcw links and NEEDSWEEP arenas. */
-    (void)lj_gc2_trace_sweep_root(g, o);
-    return;
-  }
-  if (phase != LJ_GC2_IDLE)
-    lj_gc2_preserve_abort_to_idle(g);
-  phase = gc2_phase_acq(g);
-  if (phase == LJ_GC2_IDLE) {
+  TValue root;
+  if (gc2_phase_acq(g) == LJ_GC2_IDLE) {
+    /* A native publisher need not have a TG with mark_active set. */
     lj_gc2_remember_root(g, o);
-  } else if (phase == LJ_GC2_SWEEP) {
-    /* A WEAK->SWEEP actor can own the phase gate after the abort attempt. Its
-    ** rescue barrier is already authoritative for this exact late root. */
-    (void)lj_gc2_trace_sweep_root(g, o);
-  } else if (phase == LJ_GC2_MARK || phase == LJ_GC2_WEAK) {
-    /* Losing the phase gate is not permission to drop an ephemeral native
-    ** root. Mark/enqueue it in the active cycle; the transition predicates and
-    ** post-SWEEP drain account for the resulting SSB/mark publication. */
-    gc2_mark_thread_root_obj(g, o);
-  } else {
-    gc2_recovery_fail_closed(g);
+    return;
   }
+  setgcVraw(&root, o, tag);
+  lj_gc2_barrier_tv_g(g, &root);
 }
 
 static int gc2_sweep_close_ready(global_State *g, int flushed)

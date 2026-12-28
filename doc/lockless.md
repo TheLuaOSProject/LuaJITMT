@@ -18,6 +18,11 @@ particular thread clears a flag is a wait, even if it only calls
   records with release operations. Readers acquire the publication and
   protect the body with its existing root, epoch or lease. A retired pointer
   needs a lifetime guarantee even if the pointer load was atomic.
+* **Native roots.** A spawn, result handoff or table resize retains the
+  source through publication and applies the typed GC barrier to the new
+  root. An active collection can mark or revisit it and SWEEP can rescue
+  it. The publisher need not take phase ownership or ask other threads
+  to return to IDLE. A suspended owner can still delay phase completion.
 * **Exclusive ownership.** `la_lock_try` in `src/lj_atomic.h` claims one
   32-bit word. A loser can leave immediately. A caller that must wait marks
   the same word contended before sleeping. `la_lock_release` wakes all only
@@ -95,6 +100,8 @@ Useful checks include the following.
 * `tests/threading/t-threading-spawn-native.c` stops a released worker
   before its user call. The parent must return from spawn and observe a
   timed-out join. It also cancels startup on either side of READY.
+  Repeated spawns must allow collection to complete in both GC modes,
+  including when no background workers are configured.
 * `tests/gc/t-gc2-worker-scheduler.c` covers release before registration,
   several sleepers and a timeout on the same word.
 * `tests/gc/t-auto-control-peer-transitions.c` pauses a first attach or

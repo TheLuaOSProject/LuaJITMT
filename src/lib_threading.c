@@ -183,13 +183,11 @@ static LJThreadLive *threading_live_reserve(lua_State *L)
 static void threading_live_set_root(lua_State *L, GCudata *ud,
                                     LJThreadLive *node)
 {
-  TValue tv;
   /* The caller's stack still roots ud. A cycle that already scanned this
-  ** slot must see the new occupant through the publication barrier. */
+  ** slot must see the new occupant through the publication barrier. The
+  ** slot remains linked through admission, including any retries. */
   lj_thread_live_udata_ref_rel(node, obj2gco(ud));
-  setudataV(L, &tv, ud);
-  (void)lj_gc2_markobj(G(L), obj2gco(ud));
-  lj_gc_pubroot(L, &tv);
+  lj_gc2_preserve_root(G(L), obj2gco(ud), LJ_TUDATA);
 }
 
 static void threading_live_publish(lua_State *L, GCudata *ud,
@@ -262,7 +260,7 @@ static void threading_root_table(lua_State *L, GCRootID id, GCtab *t)
   ** Threading's private library tables are not registry entries. Store them on
   ** fixed roots before userdata/function lifetimes can separate from the
   ** registration frame. Fixed-root stores are raw pointer publications, so also
-  ** publish the table body and side storage to both collectors for any active
+  ** publish the table body and side storage to GC2 for any active
   ** cycle that has already seen the table body.
   */
   if (t) {
@@ -273,7 +271,7 @@ static void threading_root_table(lua_State *L, GCRootID id, GCtab *t)
     MSize asize, acap, hmask;
     Node *node;
     lj_gcroot_rel(g, id, o);
-    lj_gc_pubobjroot(L, o);
+    lj_gc2_preserve_root(g, o, LJ_TTAB);
     /* Reclaim is opportunistic. Root publication must not yield waiting for
     ** its SMR writer: the retained table is sufficient for the later GC2
     ** traversal, and a successful tactical reader only preserves the current
@@ -293,7 +291,6 @@ static void threading_root_table(lua_State *L, GCRootID id, GCtab *t)
       }
       lj_gc2_smr_read_leave(g);
     }
-    lj_gc2_preserve_root(g, o);
   }
 }
 
@@ -404,20 +401,6 @@ static void threading_start_roots_clear(lua_State *L, LJThread *th)
     copyTVrel(L, &roots[i], &nilv);
 }
 
-static void threading_spawn_gc_handoff(lua_State *L, GCudata *ud)
-{
-  global_State *g = G(L);
-  /*
-  ** The thread userdata is published to the live-thread list before the child
-  ** can run. Use the same GC2 root-publication barrier as other native root
-  ** lists so the cycle sees the userdata and its startup roots. GC2 has a
-  ** snapshot-style root set, so preserving a late root may still abort the
-  ** current cycle to idle and let the next cycle rescan from roots.
-  */
-  lj_gc_pubobjroot(L, obj2gco(ud));
-  lj_gc2_preserve_root(g, obj2gco(ud));
-}
-
 static void threading_result_gc_handoff(lua_State *L, LJThread *th)
 {
   global_State *g = G(L);
@@ -438,13 +421,12 @@ static void threading_result_gc_handoff(lua_State *L, LJThread *th)
     if (external) (void)lj_gc2_markmem_registered_publish_try(g, values);
     lj_thread_results_rel(th, values);
     if (external) (void)lj_gc2_markmem_registered_publish_try(g, values);
-    lj_udata_rescan(L, ud);
   }
   /* A collector can already have visited both the live handle and the
   ** child. Publish the new payload and the final stack before DONE. */
   (void)lj_tg_stack_dirty_epoch_add_rlx(L2TG(L), 1);
-  lj_gc2_preserve_root(g, obj2gco(ud));
-  lj_gc2_preserve_root(g, obj2gco(L));
+  lj_gc2_preserve_root(g, obj2gco(ud), LJ_TUDATA);
+  lj_gc2_preserve_root(g, obj2gco(L), LJ_TTHREAD);
 }
 
 static int64_t threading_timeout_ns(lua_State *L, int narg, int has_default,
@@ -747,8 +729,7 @@ static void threading_mt_active_finish_traces(lua_State *L, int token)
   (UNUSED(L), UNUSED(token))
 #endif
 
-static int threading_gc_enter_counted(lua_State *L, GCudata *rootud,
-				      int retain_entering)
+static int threading_gc_enter_counted(lua_State *L, int retain_entering)
 {
   global_State *g = G(L);
   for (;;) {
@@ -780,8 +761,6 @@ static int threading_gc_enter_counted(lua_State *L, GCudata *rootud,
     expect = 0;
     (void)mt_active_cas(g, &expect, 1);
     threading_mt_active_finish_traces(L, token);
-    if (rootud)
-      threading_spawn_gc_handoff(L, rootud);
     (void)mt_live_add_rlx(g, 1);
     /* Pair live publication with the string collector's post-gate recheck.
     ** mt_entering remains held until after this test, so either counter also
@@ -801,12 +780,12 @@ static int threading_gc_enter_counted(lua_State *L, GCudata *rootud,
   }
 }
 
-static int threading_gc_enter(lua_State *L, GCudata *rootud)
+static int threading_gc_enter(lua_State *L)
 {
   global_State *g = G(L);
   if (!threading_entering_begin(g))
     return 0;
-  return threading_gc_enter_counted(L, rootud, 0);
+  return threading_gc_enter_counted(L, 0);
 }
 
 static void threading_gc_leave(global_State *g)
@@ -1170,7 +1149,7 @@ static TValue *threading_attach_cp(lua_State *L, lua_CFunction dummy,
   ** protected failure cleanup. The successful path transitions to mt_live;
   ** the failed path must remain visible to lua_close until its final access to
   ** L, g and the private TG has completed. */
-  if (threading_gc_enter_counted(L, NULL, 1) <= 0) {
+  if (threading_gc_enter_counted(L, 1) <= 0) {
     return NULL;
   }
   ctx->gc_entered = 1;
@@ -2020,7 +1999,7 @@ static lua_State *threading_spawn_core(lua_State *L, GCtab *env, TValue *base,
   /* The parent stack roots both Lua objects during construction. Shutdown
   ** may traverse a live handle as soon as its node becomes visible. */
   threading_live_publish(L, ud, live);
-  rc = threading_gc_enter(L, ud);
+  rc = threading_gc_enter(L);
   if (rc <= 0) {
     threading_unstarted_tg_finish(L, th, tg);
     lj_err_callermsg(L, rc < 0 ?
