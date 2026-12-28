@@ -426,6 +426,7 @@ struct TGState {
   ** spins after losing its single CAS. Keeping this after every published
   ** VM/JIT field preserves all established TG offsets. */
   uint32_t gcroot_pending_owner;
+  uint32_t poll_waiters;  /* Registered waits on a consumed poll. */
   /* The collector advances through the detached owner's PLAIN list via the
   ** previous retained arena. Only the SWEEP worker owns this cursor. */
   GCArena *dead_plain_prev;
@@ -1359,12 +1360,12 @@ static LJ_AINLINE void lj_tg_poll_rel(TGState *tg, uint32_t poll)
 static LJ_AINLINE void lj_tg_poll_futex_wait(TGState *tg, uint32_t poll,
 					     int timeout_ns)
 {
-  la_futex_wait(&tg->poll, poll, timeout_ns);
+  la_futex_wait_counted(&tg->poll, &tg->poll_waiters, poll, timeout_ns);
 }
 
 static LJ_AINLINE void lj_tg_poll_futex_wake(TGState *tg, int n)
 {
-  la_futex_wake(&tg->poll, n);
+  la_futex_wake_counted(&tg->poll, &tg->poll_waiters, n);
 }
 
 /* The x64 loop poll already checks both adjacent words. A detached-worker

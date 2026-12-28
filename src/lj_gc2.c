@@ -1793,6 +1793,7 @@ int lj_gc2_init(global_State *g)
   gc2_hs_pending_store_rlx(g, 0);
   gc2_hs_actions_store_rlx(g, 0);
   gc2_hs_leader_store_rlx(g, 0);
+  la_store32_rlx(&g->gc2.hs_leader_waiters, 0);
   la_store32_rlx(&g->gc2.mark_activation_request, 0);
   la_store32_rlx(&g->gc2.fixpoint_epoch_actions, 0);
   la_store64_rlx(&g->gc2.idle_retire_epoch, 0);

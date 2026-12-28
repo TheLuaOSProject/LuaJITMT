@@ -1396,12 +1396,11 @@ static uint32_t safepoint_leader_enter(global_State *g)
 static void safepoint_leader_leave(global_State *g, uint32_t id)
 {
   uint32_t expect = id;
-  if (gc2_hs_leader_cas(g, &expect, 0))
-    gc2_hs_leader_futex_wake(g, 1);
-  else {
-    gc2_hs_leader_rel(g, 0);
-    gc2_hs_leader_futex_wake(g, 1);
+  if (LJ_UNLIKELY(!gc2_hs_leader_cas(g, &expect, 0))) {
+    lj_assertG(0, "releasing foreign handshake leader %u as %u", expect, id);
+    return;
   }
+  gc2_hs_leader_futex_wake(g, 0x7fffffff);
 }
 
 static void safepoint_finish_leader(global_State *g, uint32_t id, uint64_t epoch)
@@ -1488,8 +1487,9 @@ int lj_safepoint_resumable_epoch_try(global_State *g, uint32_t actions, int star
   ** through a second admission check and leave further work to another turn. */
   if (safepoint_signal_late(g, actions, epoch) != 0)
     safepoint_ack_native(g, actions);
-  if (gc2_hs_pending_sub_acqrel(g, 1) == 1)
-    gc2_hs_pending_futex_wake(g, 1);
+  /* Only the synchronous leader waits on pending. A resumable epoch owns
+  ** leadership here and never sleeps on its own publication sentinel. */
+  (void)gc2_hs_pending_sub_acqrel(g, 1);
   if (gc2_hs_pending_acq(g) != 0)
     return 0;
   /* Live owners finish private bin rotation before clearing poll. Detached
@@ -1510,7 +1510,7 @@ static uint32_t safepoint_handshake(global_State *g, uint32_t actions,
 {
   uint64_t epoch;
   uint32_t leader;
-  uint32_t signaled, oldpending;
+  uint32_t signaled, pending;
   int flush_only;
   if (!g || (actions == 0 && !idle_policy))
     return 0;
@@ -1542,15 +1542,16 @@ static uint32_t safepoint_handshake(global_State *g, uint32_t actions,
     signaled += late;
   }
 
-  oldpending = gc2_hs_pending_sub_acqrel(g, 1);  /* Drop sentinel. */
-  if (oldpending == 1)
-    gc2_hs_pending_futex_wake(g, 1);
+  /* We are the sole pending waiter. Dropping our own sentinel cannot
+  ** require a wake. Peers still notify us on the final acknowledgement. */
+  (void)gc2_hs_pending_sub_acqrel(g, 1);
   while (gc2_hs_pending_acq(g) != 0) {
     signaled += safepoint_signal_late(g, actions, epoch);
     safepoint_ack_native(g, actions);
-    if (gc2_hs_pending_acq(g) == 0)
+    pending = gc2_hs_pending_acq(g);
+    if (pending == 0)
       break;
-    gc2_hs_pending_futex_wait(g, gc2_hs_pending_rlx(g), 1000000);
+    gc2_hs_pending_futex_wait(g, pending, 1000000);
   }
   safepoint_apply_dead_allocators(g, actions);
   if (actions & LJ_GC2_HS_SCAN_ROOTS) {

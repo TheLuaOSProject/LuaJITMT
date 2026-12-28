@@ -340,6 +340,28 @@ LA_INLINE int la_futex_wake(uint32_t *p, int n)
 }
 #endif /* _WIN32 */
 
+/* Keep the futex address and its full expected value intact. A waiter
+** registers before its last check and stays counted across the syscall,
+** including same-value wakes, timeouts and rearming. The zero-add after
+** publishing the new value pairs with registration in modification order.
+** Either the notifier sees a waiter or the registering thread acquires
+** the publication before checking the word. Two plain loads after stores
+** could miss each other. */
+LA_INLINE void la_futex_wait_counted(uint32_t *p, uint32_t *waiters,
+                                     uint32_t val, int64_t ns)
+{
+  (void)la_add32_acqrel(waiters, 1);
+  if (la_load32_acq(p) == val)
+    la_futex_wait(p, val, ns);
+  (void)la_sub32_acqrel(waiters, 1);
+}
+
+LA_INLINE void la_futex_wake_counted(uint32_t *p, uint32_t *waiters, int n)
+{
+  if (la_add32_acqrel(waiters, 0) != 0)
+    la_futex_wake(p, n);
+}
+
 /* ---- compile-time checks ------------------------------------------- */
 typedef char la_assert_ptr8[sizeof(void *) == 8 ? 1 : -1];
 /* x86-64: build with -mcx16 so la_cas128 lowers to cmpxchg16b; without it

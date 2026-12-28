@@ -2028,6 +2028,7 @@ typedef struct GC2State {
   uint32_t fixpoint_epoch_actions;  /* Root/SSB epoch holding the phase. */
   uint32_t mark_activation_request;  /* Exact MARK request awaiting ACKs. */
   uint32_t hs_leader;	/* Serializes safepoint handshake leaders. */
+  uint32_t hs_leader_waiters;  /* Contenders registered to sleep. */
   uint64_t hs_signal_ns;  /* Current handshake publication timestamp. */
   uint64_t hs_ack_latency_samples;  /* Safepoint ack latency samples. */
   uint64_t hs_ack_latency_sum_ns;  /* Total safepoint ack latency. */
@@ -4778,11 +4779,6 @@ static LJ_AINLINE void gc2_hs_leader_store_rlx(global_State *g,
   la_store32_rlx(&g->gc2.hs_leader, leader);
 }
 
-static LJ_AINLINE void gc2_hs_leader_rel(global_State *g, uint32_t leader)
-{
-  la_store32_rel(&g->gc2.hs_leader, leader);
-}
-
 static LJ_AINLINE int gc2_hs_leader_cas(global_State *g, uint32_t *oldp,
 					uint32_t leader)
 {
@@ -4791,14 +4787,15 @@ static LJ_AINLINE int gc2_hs_leader_cas(global_State *g, uint32_t *oldp,
 
 static LJ_AINLINE void gc2_hs_leader_futex_wake(global_State *g, int n)
 {
-  la_futex_wake(&g->gc2.hs_leader, n);
+  la_futex_wake_counted(&g->gc2.hs_leader, &g->gc2.hs_leader_waiters, n);
 }
 
 static LJ_AINLINE void gc2_hs_leader_futex_wait(global_State *g,
 						uint32_t leader,
 						int timeout_ns)
 {
-  la_futex_wait(&g->gc2.hs_leader, leader, timeout_ns);
+  la_futex_wait_counted(&g->gc2.hs_leader, &g->gc2.hs_leader_waiters,
+			leader, timeout_ns);
 }
 
 static LJ_AINLINE uint64_t gc2_hs_epoch_acq(global_State *g)
@@ -4825,11 +4822,6 @@ static LJ_AINLINE void gc2_hs_epoch_rel(global_State *g, uint64_t epoch)
 static LJ_AINLINE uint32_t gc2_hs_pending_acq(global_State *g)
 {
   return la_load32_acq(&g->gc2.hs_pending);
-}
-
-static LJ_AINLINE uint32_t gc2_hs_pending_rlx(global_State *g)
-{
-  return la_load32_rlx(&g->gc2.hs_pending);
 }
 
 static LJ_AINLINE void gc2_hs_pending_store_rlx(global_State *g,

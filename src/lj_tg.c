@@ -302,6 +302,7 @@ void lj_tg_fini_ssb(TGState *tg)
 static void tg_init_common(global_State *g, TGState *tg, lua_State *L)
 {
   tg->gl = g;
+  la_store32_rlx(&tg->poll_waiters, 0);
   la_storeptr_rlx((void **)&tg->vmevent_regkey, NULL);
 #if LJ_HASJIT
   /* Tail-only callback ownership is private until this TG is published. */

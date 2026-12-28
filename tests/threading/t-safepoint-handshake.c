@@ -1189,6 +1189,51 @@ static void test_reset_alloc_handshake(lua_State *L)
   lj_arena_free(&tg->alloc, trav_reset, 64);
 }
 
+static void *wait_for_leader(void *arg)
+{
+  global_State *g = (global_State *)arg;
+  while (gc2_hs_leader_acq(g) == LJ_SAFEPOINT_RESUMABLE_LEADER)
+    gc2_hs_leader_futex_wait(g, LJ_SAFEPOINT_RESUMABLE_LEADER, -1);
+  return NULL;
+}
+
+static void *wait_for_poll(void *arg)
+{
+  TGState *tg = (TGState *)arg;
+  while (lj_tg_poll_acq(tg))
+    lj_tg_poll_futex_wait(tg, 1, -1);
+  return NULL;
+}
+
+static void test_waiter_registration(global_State *g)
+{
+  TGState *tg = g->main_tg;
+  pthread_t leader[3], poll;
+  int i;
+  /* Publication before registration cannot park even an infinite wait. */
+  assert(!gc2_hs_leader_acq(g) && !lj_tg_poll_acq(tg));
+  gc2_hs_leader_futex_wait(g, LJ_SAFEPOINT_RESUMABLE_LEADER, -1);
+  lj_tg_poll_futex_wait(tg, 1, -1);
+  assert(lj_safepoint_resumable_epoch_reserve(g));
+  lj_tg_poll_rel(tg, 1);
+  for (i = 0; i < 3; i++)
+    assert(pthread_create(&leader[i], NULL, wait_for_leader, g) == 0);
+  assert(pthread_create(&poll, NULL, wait_for_poll, tg) == 0);
+  while (la_load32_acq(&g->gc2.hs_leader_waiters) != 3 ||
+         la_load32_acq(&tg->poll_waiters) != 1)
+    lj_thr_sched_yield();
+  /* A fourth peer can time out without consuming another registration. */
+  gc2_hs_leader_futex_wait(g, LJ_SAFEPOINT_RESUMABLE_LEADER, 0);
+  lj_safepoint_resumable_epoch_cancel(g);
+  lj_tg_poll_rel(tg, 0);
+  lj_tg_poll_futex_wake(tg, 1);
+  for (i = 0; i < 3; i++)
+    assert(pthread_join(leader[i], NULL) == 0);
+  assert(pthread_join(poll, NULL) == 0);
+  assert(!la_load32_acq(&g->gc2.hs_leader_waiters));
+  assert(!la_load32_acq(&tg->poll_waiters));
+}
+
 int main(void)
 {
   lua_State *L = luaL_newstate();
@@ -1209,6 +1254,7 @@ int main(void)
   ASMFunction saved_dispatch;
 
   assert(L != NULL);
+  test_waiter_registration(G(L));
   test_reset_alloc_handshake(L);
   luaL_openlibs(L);
   lua_pushcfunction(L, publish_alloc_white_c);
